@@ -1,0 +1,138 @@
+"""Gate engine: pure functions, no database. Rules follow docs/spec/data-model.md (Gate policy)."""
+
+import re
+import sqlite3
+from dataclasses import asdict, dataclass, field
+
+# Stricter first: deny > human > lead > reviewer > auto.
+STRICTNESS = {"deny": 4, "human": 3, "lead": 2, "reviewer": 1, "auto": 0}
+
+
+@dataclass(frozen=True)
+class Rule:
+    gate: str
+    mode: str
+    role_id: str | None = None
+    action_pattern: str | None = None
+    reviewer_role: str | None = None
+
+
+@dataclass
+class Policy:
+    rules: list[Rule] = field(default_factory=list)
+    default_mode: str = "human"
+    lead_role: str | None = "lead"
+    budget_cap: dict | None = None
+
+
+@dataclass
+class Decision:
+    configured_mode: str  # from the rules, before guard and autonomy
+    mode: str  # effective: human, lead, auto or deny (reviewer counts as human in v0)
+    level: int  # rule level 1 to 4, 0 when the project default applied
+    reviewer_role: str | None = None
+    refused: bool = False  # deny caused by the self-approval guard or the budget cap
+    reason: str = ""
+
+    def to_dict(self) -> dict:
+        return {**asdict(self), "decider": self.mode}
+
+
+def load_policy(conn: sqlite3.Connection, project_id: str) -> tuple[Policy, str]:
+    """Build the Policy and the autonomy state from the cached project and gate_rule rows."""
+    import json
+
+    p = conn.execute("SELECT * FROM project WHERE id = ?", (project_id,)).fetchone()
+    rows = conn.execute("SELECT * FROM gate_rule WHERE project_id = ?", (project_id,)).fetchall()
+    rules = [Rule(r["gate"], r["mode"], r["role_id"], r["action_pattern"], r["reviewer_role"]) for r in rows]
+    cap = json.loads(p["budget_cap"]) if p["budget_cap"] else None
+    return Policy(rules, p["default_gate_mode"], p["lead_role"], cap), p["autonomy"]
+
+
+def _tool(action: str) -> str:
+    return action.split("(", 1)[0]
+
+
+def match_action(pattern: str, action: str | None) -> bool:
+    """Claude Code permission syntax. `Bash` matches any Bash call, `Bash(git push*)` uses * wildcards."""
+    if action is None:
+        return False
+    if "(" not in pattern:
+        return _tool(action) == pattern
+    pat = pattern.replace(":*", "*")
+    regex = ".*".join(re.escape(part) for part in pat.split("*"))
+    return re.fullmatch(regex, action, re.DOTALL) is not None
+
+
+def _specificity(pattern: str) -> tuple[int, int]:
+    return ("(" in pattern, len(pattern.replace("*", "")))
+
+
+def _pick(rules: list[Rule]) -> Rule | None:
+    """Most specific pattern wins; on a tie the stricter mode wins."""
+    if not rules:
+        return None
+    top = max(_specificity(r.action_pattern or "") for r in rules)
+    best = [r for r in rules if _specificity(r.action_pattern or "") == top]
+    return max(best, key=lambda r: STRICTNESS[r.mode])
+
+
+def _resolve(policy: Policy, gate: str, role: str | None, action: str | None) -> tuple[str, int, str | None]:
+    rules = [r for r in policy.rules if r.gate == gate]
+    steps = (
+        (1, [r for r in rules if r.role_id and r.role_id == role and r.action_pattern
+             and match_action(r.action_pattern, action)]),
+        (2, [r for r in rules if not r.role_id and r.action_pattern and match_action(r.action_pattern, action)]),
+        (3, [r for r in rules if r.role_id and r.role_id == role and not r.action_pattern]),
+        (4, [r for r in rules if not r.role_id and not r.action_pattern]),
+    )
+    for level, found in steps:
+        hit = _pick(found)
+        if hit:
+            return hit.mode, level, hit.reviewer_role
+    return policy.default_mode, 0, None
+
+
+def _over_cap(cap: dict | None, amount: dict | None) -> list[str]:
+    if not cap or not amount:
+        return []
+    return [k for k, v in amount.items() if k in cap and v > cap[k]]
+
+
+def decide_mode(policy: Policy, gate: str, *, role: str | None = None, action: str | None = None,
+                autonomy: str = "supervised", amount: dict | None = None) -> Decision:
+    """Who decides. `role` is the role of the requesting agent (None for a human or moshpit)."""
+    configured, level, reviewer = _resolve(policy, gate, role, action)
+    if configured == "deny":
+        return Decision("deny", "deny", level, reason="denied by rule")
+    mode = "human" if configured == "reviewer" else configured  # v0: reviewer is treated as human
+    is_lead = role is not None and role == policy.lead_role
+    autonomous = autonomy == "autonomous"
+
+    def refuse(reason: str) -> Decision:
+        return Decision(configured, "deny", level, reviewer, True, reason)
+
+    # 5. self-approval guard
+    if is_lead and mode == "lead":
+        if autonomous:
+            return refuse("the lead agent cannot decide its own request")
+        mode = "human"
+    # 6. autonomy
+    if autonomous and mode == "human":
+        if is_lead:
+            return refuse("the lead agent cannot decide its own request")
+        mode = "lead"
+    # budget cap for lead decisions
+    if gate == "budget" and mode == "lead":
+        over = _over_cap(policy.budget_cap, amount)
+        if over:
+            if autonomous:
+                return refuse(f"raise above the cap ({', '.join(over)})")
+            mode = "human"
+    return Decision(configured, mode, level, reviewer)
+
+
+def preview(policy: Policy, *, gate: str, role: str | None = None, action: str | None = None,
+            autonomy: str = "supervised", amount: dict | None = None) -> dict:
+    """Who decides for `role` doing `action` at `gate`. Used by the UI before anything happens."""
+    return decide_mode(policy, gate, role=role, action=action, autonomy=autonomy, amount=amount).to_dict()
