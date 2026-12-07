@@ -17,6 +17,10 @@ class RunTools(Protocol):
     async def decide(self, approval_id: str, decision: str, reason: str) -> str: ...
     async def escalate(self, approval_id: str, recommendation: str) -> str: ...
     async def propose_role(self, role: dict) -> str: ...
+    async def brief_update(self, section: str, text: str | None, complete: bool | None) -> str: ...
+    async def design_write(self, screen: str, html: str, title: str | None) -> str: ...
+    async def plan_write(self, plan: dict) -> str: ...
+    async def review_report(self, verdict: str, summary: str, findings: list[dict]) -> str: ...
 
 
 def _text(text: str, is_error: bool = False) -> dict[str, Any]:
@@ -26,17 +30,24 @@ def _text(text: str, is_error: bool = False) -> dict[str, Any]:
     return out
 
 
-def tool_names(lead: bool) -> list[str]:
+# Flow tools, only for the role that needs them (the project flow: Intake, Design, Build).
+ROLE_TOOLS = {"analyst": ["brief_update"], "designer": ["design_write"], "planner": ["plan_write"],
+              "reviewer": ["review_report"]}
+ALL_NAMES = ["status", "ask", "handoff", "done", "decide", "escalate", "propose_role",
+             "brief_update", "design_write", "plan_write", "review_report"]
+
+
+def tool_names(lead: bool, role_id: str | None = None) -> list[str]:
     names = ["status", "ask", "handoff", "done"] + (["decide", "escalate", "propose_role"] if lead else [])
-    return [f"moshpit_{n}" for n in names]
+    return [f"moshpit_{n}" for n in names + ROLE_TOOLS.get(role_id or "", [])]
 
 
-def build_server(tools: RunTools, lead: bool = False):
+def build_server(tools: RunTools, lead: bool = False, role_id: str | None = None):
     """Return an SDK MCP server config named `moshpit`. Tools show up as mcp__moshpit__<name>."""
-    return create_sdk_mcp_server("moshpit", tools=build_tools(tools, lead))
+    return create_sdk_mcp_server("moshpit", tools=build_tools(tools, lead, role_id))
 
 
-def build_tools(tools: RunTools, lead: bool = False) -> list:
+def build_tools(tools: RunTools, lead: bool = False, role_id: str | None = None) -> list:
 
     async def guarded(fn, *args) -> dict[str, Any]:
         try:
@@ -96,5 +107,56 @@ def build_tools(tools: RunTools, lead: bool = False) -> list:
             return await guarded(tools.propose_role, args["role"])
 
         all_tools += [decide, escalate, propose_role]
+
+    wanted = ROLE_TOOLS.get(role_id or "", [])
+
+    if "brief_update" in wanted:
+        @tool("moshpit_brief_update",
+              "Write or update one section of the brief, and set whether it is complete. section is one of "
+              "vision, users, scope, non_goals, constraints, acceptance, open_questions. Give text (the full new "
+              "text of the section, Markdown), complete, or both.",
+              {"type": "object", "properties": {
+                  "section": {"type": "string"}, "text": {"type": "string"}, "complete": {"type": "boolean"}},
+               "required": ["section"]})
+        async def brief_update(args):
+            return await guarded(tools.brief_update, args["section"], args.get("text"), args.get("complete"))
+
+        all_tools.append(brief_update)
+
+    if "design_write" in wanted:
+        @tool("moshpit_design_write",
+              "Save one screen of the mockup as a single self-contained HTML page (inline CSS, no external "
+              "resources). moshpit renders a desktop and a phone screenshot. Call again with the same screen to replace it.",
+              {"type": "object", "properties": {
+                  "screen": {"type": "string"}, "html": {"type": "string"}, "title": {"type": "string"}},
+               "required": ["screen", "html"]})
+        async def design_write(args):
+            return await guarded(tools.design_write, args["screen"], args["html"], args.get("title"))
+
+        all_tools.append(design_write)
+
+    if "plan_write" in wanted:
+        @tool("moshpit_plan_write",
+              "Write the roadmap, specs and tasks. plan = {milestones: [{id, name, items: [{id, title, spec "
+              "(Markdown with a numbered list of testable acceptance criteria), tasks: [{title, description, "
+              "role}]}]}]}. role is a builder role id; use agentic-engineer for AI-feature tasks (LLM calls, "
+              "prompts, agents, RAG, evals), otherwise backend-dev or frontend-dev. Each new task gets a spec gate.",
+              {"type": "object", "properties": {"plan": {"type": "object"}}, "required": ["plan"]})
+        async def plan_write(args):
+            return await guarded(tools.plan_write, args["plan"])
+
+        all_tools.append(plan_write)
+
+    if "review_report" in wanted:
+        @tool("moshpit_review_report",
+              "Report the review of the task branch. verdict is approve or changes. findings is a list of "
+              "{severity (blocking or advisory), file, line, text}. Any blocking finding means verdict changes.",
+              {"type": "object", "properties": {
+                  "verdict": {"type": "string"}, "summary": {"type": "string"},
+                  "findings": {"type": "array", "items": {"type": "object"}}}, "required": ["verdict", "summary"]})
+        async def review_report(args):
+            return await guarded(tools.review_report, args["verdict"], args["summary"], args.get("findings") or [])
+
+        all_tools.append(review_report)
 
     return all_tools

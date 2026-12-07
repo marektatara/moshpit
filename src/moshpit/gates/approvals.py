@@ -7,6 +7,7 @@ the bus (after commit), so the UI and waiting workers can react.
 import asyncio
 import json
 import sqlite3
+import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable
@@ -134,6 +135,15 @@ def _side_effects_approved(conn, bus, a: dict, actor_type: str, actor_id: str) -
             out = tasks.apply_transition(conn, a["project_id"], a["task_id"], "ready", actor_type=actor_type,
                                          actor_id=actor_id, note=f"spec approved in {a['id']}", via="gate")
             tasks.publish_task(bus, a["project_id"], out)
+            if t["item_id"]:  # the spec of the item is approved at the current commit
+                repo = conn.execute("SELECT repo_path FROM project WHERE id = ?", (a["project_id"],)).fetchone()[0]
+                conn.execute("UPDATE spec SET status = 'approved', approved_commit = ? WHERE project_id = ? AND item_id = ?",
+                             (_head(repo), a["project_id"], t["item_id"]))
+
+
+def _head(repo: str) -> str | None:
+    r = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "HEAD"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
 
 
 def _side_effects_rejected(conn, a: dict, actor_type: str, actor_id: str) -> None:

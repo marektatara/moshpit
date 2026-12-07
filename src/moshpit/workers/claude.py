@@ -31,6 +31,7 @@ from claude_agent_sdk import (
 )
 
 from moshpit.db import now
+from moshpit.workers.mcp import ALL_NAMES
 from moshpit.workers.base import (
     AuthStatus,
     Capabilities,
@@ -174,8 +175,7 @@ class ClaudeAdapter:
         servers = dict(spec.mcp_servers)
         if spec.moshpit_server is not None:
             servers["moshpit"] = spec.moshpit_server
-        moshpit_tools = [f"mcp__moshpit__{n}" for n in ("status", "ask", "handoff", "done", "decide",
-                                                        "escalate", "propose_role")]
+        moshpit_tools = [f"mcp__moshpit__{n}" for n in ALL_NAMES]
 
         async def keepalive(_input, _tool_use_id, _ctx):  # the Python SDK needs a PreToolUse hook
             return {"continue_": True}

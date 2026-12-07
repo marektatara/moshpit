@@ -39,6 +39,8 @@ HANDOFF_PROMPT = (
     "decisions taken and why, open problems, next steps, files touched, commands to run. "
     "Keep it under 1,000 words. Do not do other work."
 )
+# Roles that work on the project, not on a task: they run in the project repo, in plan mode.
+TASKLESS_ROLES = ("analyst", "designer", "planner")
 RESUME_PROMPT = "The rate limit has reset. Continue where you left off."
 HANDOFF_MAX_WORDS = 1500
 RULES_FOOTER = (
@@ -167,6 +169,7 @@ class RunManager:
         self._seq = 0
         self._timers: dict[str, asyncio.Task] = {}
         self._launching = 0
+        self.flow: Any = None  # FlowService, set by the app (flow/service.py); tools and hooks call it
 
     # database --------------------------------------------------------------------------------
 
@@ -239,6 +242,19 @@ class RunManager:
         entry = self._entry(project_id, agent_id, run_id, text, None, True, agent)
         return await self._enqueue(entry, resolve_setup(role, agent)["mode"])
 
+    async def start_phase_run(self, project_id: str, agent_id: str, prompt: str, actor_id: str = "moshpit") -> dict:
+        """Start an analyst, designer or planner run: no task, the project repo is its workdir."""
+        with self._db() as c:
+            _, agent, _, role = self._load(c, project_id, agent_id, None)
+            if role["id"] not in TASKLESS_ROLES:
+                raise RunError(422, "NOT_A_PHASE_ROLE", f"role '{role['id']}' works on tasks; start it with a task")
+            self._check_free(project_id, agent_id)
+            c.execute("UPDATE agent SET task_id = NULL WHERE project_id = ? AND id = ?", (project_id, agent_id))
+            run_id = f"{agent_id}.{db.next_id(c, project_id, 'run:' + agent_id)}"
+            c.commit()
+        entry = self._entry(project_id, agent_id, run_id, prompt, None, False, agent)
+        return await self._enqueue(entry, resolve_setup(role, agent)["mode"])
+
     def lead_runs(self, project_id: str | None = None) -> list[tuple[str, str]]:
         """(project id, run id) of live lead sessions, of one project or of all."""
         return [k for k, v in self.live.items() if v.lead and (project_id is None or k[0] == project_id)]
@@ -286,7 +302,7 @@ class RunManager:
         role = c.execute("SELECT * FROM role WHERE project_id = ? AND id = ?", (pid, agent["role_id"])).fetchone()
         tid = task_id or agent["task_id"]
         task = c.execute("SELECT * FROM task WHERE project_id = ? AND id = ?", (pid, tid)).fetchone() if tid else None
-        if not task and role["id"] != project["lead_role"]:  # only the lead agent can run without a task
+        if not task and role["id"] != project["lead_role"] and role["id"] not in TASKLESS_ROLES:
             raise RunError(404, "TASK_NOT_FOUND", f"task '{tid}' not found")
         agent, role, task = dict(agent), dict(role), dict(task) if task else None
         if resolve_setup(role, agent)["worker"] != "claude":
@@ -429,7 +445,7 @@ class RunManager:
             model=setup["model"], mode=setup["mode"],
             allowed_tools=list(setup["tools"].get("allow", [])), disallowed_tools=list(setup["tools"].get("deny", [])),
             max_turns=budget.get("max_turns"), budget=Budget(max_usd=budget.get("usd_per_task")),
-            resume_session_id=e.resume_session_id, seat=seat, moshpit_server=build_server(tools, e.lead),
+            resume_session_id=e.resume_session_id, seat=seat, moshpit_server=build_server(tools, e.lead, role["id"]),
             mcp_servers=extra, cost_baseline_usd=baseline)
         with self._db() as c:
             n_def = c.execute("SELECT synced_commit FROM project WHERE id = ?", (e.project_id,)).fetchone()[0]
@@ -699,9 +715,11 @@ class RunManager:
             c.commit()
         if task:
             prompt = build_prompt(task, note)
-        else:  # the lead: a fresh digest plus its own note
+        elif live.lead:  # the lead: a fresh digest plus its own note
             with self._db() as c:
                 prompt = lead_prompt(c, live.project_id, note)
+        else:  # analyst, designer, planner: the first prompt again plus the note
+            prompt = live.entry.prompt + "\n\nYou continue earlier work of another session. Its handoff note:\n\n" + note
         e = self._entry(live.project_id, live.agent_id, f"{live.agent_id}.{n}", prompt, task, live.lead, agent)
         e.handoff_from, e.handoff_note_ref, e.resuming = live.run_id, live.note_path, True
         self._event(live, None, "system", {"event": "handoff", "to": e.run_id, "note": live.note_path})
@@ -853,7 +871,32 @@ class _Tools:
                                       actor_id=lv.agent_id, actor_type="agent", note=summary[:200])
             except GateError as e:
                 self.m._event(lv, None, "system", {"event": "task_not_moved", "reason": e.message})
+                return "ok. Stop now."
+        if self.m.flow:
+            self.m.flow.on_task_review(lv.project_id, lv.task_id, lv.agent_id, lv.run_id)
         return "ok. The task is marked ready for review. Stop now."
+
+    # project flow tools: the work is in flow/service.py -----------------------------------------
+
+    def _flow(self):
+        if not self.m.flow:
+            raise RuntimeError("the project flow is not available")
+        return self.m.flow
+
+    async def brief_update(self, section: str, text: str | None, complete: bool | None) -> str:
+        return await self._flow().brief_update(self.lv.project_id, self.lv.agent_id, section, text, complete)
+
+    async def design_write(self, screen: str, html: str, title: str | None) -> str:
+        return await self._flow().design_write(self.lv.project_id, self.lv.agent_id, screen, html, title)
+
+    async def plan_write(self, plan: dict) -> str:
+        return await self._flow().plan_write(self.lv.project_id, self.lv.agent_id, plan)
+
+    async def review_report(self, verdict: str, summary: str, findings: list[dict]) -> str:
+        out = await self._flow().review_report(self.lv.project_id, self.lv.agent_id, self.lv.run_id,
+                                               self.lv.task_id, verdict, summary, findings)
+        self.lv.done = True  # the review is the reviewer's whole job: the run ends at the turn end
+        return out
 
     async def decide(self, approval_id: str, decision: str, reason: str) -> str:
         if decision not in ("approve", "reject"):

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from moshpit import audit, db
 from moshpit.events import EventBus, event_stream
+from moshpit.flow.routes import install as install_flow_routes
 from moshpit.gates.client import EngineGate
 from moshpit.gates.routes import install as install_gate_routes
 from moshpit.loader import LoadError
@@ -69,6 +70,7 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False) -> Fa
     install_gate_routes(app)
     app.state.gate_client = EngineGate(path, app.state.bus)  # workers ask the real gate engine
     install_run_routes(app, lead_auto=lead_auto)
+    install_flow_routes(app)
 
     def get_conn() -> Iterator[sqlite3.Connection]:
         conn = db.connect(path)

@@ -85,8 +85,11 @@ def decide(pid: str, aid: str, body: Decide, request: Request, conn: sqlite3.Con
     if body.decider_kind != "human":
         raise GateError(403, "LEAD_SESSION_ONLY", "the HTTP API decides as the human; the lead agent decides "
                         "through moshpit_decide in its own session")
-    return approvals.decide(conn, request.app.state.bus, pid, aid, body.outcome, decider_kind="human",
-                            decider_id=request.app.state.actor, note=body.note, answer=body.answer)
+    a = approvals.decide(conn, request.app.state.bus, pid, aid, body.outcome, decider_kind="human",
+                         decider_id=request.app.state.actor, note=body.note, answer=body.answer)
+    flow = getattr(request.app.state, "flow", None)
+    fx = flow.after_decision(conn, a) if flow else {}  # project flow: accept design, write vision, merge
+    return {**a, "effects": fx} if fx else a
 
 
 @router.post("/approvals/{aid}/reverse")
@@ -148,7 +151,7 @@ def install(app: FastAPI) -> None:
 
     @app.exception_handler(GateError)
     async def _gate_error(_: Request, e: GateError):
-        return JSONResponse({"error": {"code": e.code, "message": e.message, "details": []}},
+        return JSONResponse({"error": {"code": e.code, "message": e.message, "details": getattr(e, "files", [])}},
                             status_code=e.status)
 
     app.include_router(router)

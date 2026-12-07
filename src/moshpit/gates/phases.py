@@ -44,6 +44,10 @@ def on_approved(conn, approval: dict, actor_type: str, actor_id: str) -> None:
         conn.execute("UPDATE phase SET status = 'active', started_at = COALESCE(started_at, ?), ended_at = NULL"
                      " WHERE project_id = ? AND id = ?", (ts, pid, nxt["id"]))
         conn.execute("UPDATE project SET current_phase = ? WHERE id = ?", (nxt["id"], pid))
+    version = approval["payload"].get("version")
+    if ph["id"] == "design" and version:  # the approved design version is the accepted one
+        conn.execute("UPDATE design_version SET accepted = 0 WHERE project_id = ?", (pid,))
+        conn.execute("UPDATE design_version SET accepted = 1 WHERE project_id = ? AND version = ?", (pid, version))
     audit.record(conn, pid, "advanced phase", "phase", ph["id"],
                  {"next": nxt["id"] if nxt else None, "approval": approval["id"]},
                  actor_type=actor_type, actor_id=actor_id)

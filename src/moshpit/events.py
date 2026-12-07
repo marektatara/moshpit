@@ -68,7 +68,7 @@ def append_run_event(conn: sqlite3.Connection, bus: EventBus | None, project_id:
 
 
 def sse_format(event: dict) -> str:
-    if event.get("kind") in ("approval", "task", "project"):  # project events, not run events
+    if "seq" not in event:  # project events (approval, task, agent, brief, design, ...), not run events
         return f"event: {event['kind']}\ndata: {json.dumps(event)}\n\n"
     return f"id: {event['run_id']}:{event['seq']}\nevent: run_event\ndata: {json.dumps(event)}\n\n"
 
