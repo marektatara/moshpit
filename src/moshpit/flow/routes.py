@@ -37,6 +37,10 @@ class PastedLinks(BaseModel):
     fetch: bool = True
 
 
+class AskAdvisor(BaseModel):
+    note: str = Field(default="", max_length=2000)
+
+
 class Override(BaseModel):
     answer: str = Field(min_length=1, max_length=2000)
     note: str = Field(default="", max_length=500)
@@ -102,6 +106,19 @@ def inbox(pid: str, request: Request, c: sqlite3.Connection = Conn):
     """The PO inbox: business questions and advisor proposals (open first), and the decisions file."""
     _proj(request, c, pid)
     return _flow(request).inbox(c, pid)
+
+
+@router.get("/advisor")
+def advisor_state(pid: str, request: Request, c: sqlite3.Connection = Conn):
+    """The live advisor run, the triggers that fired and the proposals."""
+    _proj(request, c, pid)
+    return _flow(request).advisor_view(c, pid)
+
+
+@router.post("/advisor", status_code=201)
+async def ask_advisor(pid: str, body: AskAdvisor, request: Request):
+    """Ask the advisor to look now."""
+    return await _flow(request).run_advisor(pid, body.note.strip() or None)
 
 
 @router.get("/decisions")
@@ -378,4 +395,6 @@ def install(app: FastAPI, **flow_kw) -> FlowService:
     if gate is not None and hasattr(gate, "flow"):
         gate.flow = flow  # lead decisions trigger the same flow effects as human ones
     app.include_router(router)
+    app.router.on_startup.append(flow.start_watch)
+    app.router.on_shutdown.append(flow.stop_watch)
     return flow

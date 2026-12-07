@@ -39,7 +39,7 @@ def tools_of(client):
 def role_of(client) -> str:
     m = re.search(r"You are the (.+?) on this project", client.options.system_prompt["append"])
     name = m.group(1).replace(" ", "-") if m else "?"
-    return {"backend-developer": "backend-dev", "frontend-developer": "frontend-dev", "source-fetcher": "fetcher"}.get(name, name)
+    return {"backend-developer": "backend-dev", "frontend-developer": "frontend-dev", "source-fetcher": "fetcher", "business-advisor": "advisor"}.get(name, name)
 
 
 class Script:
@@ -241,6 +241,7 @@ def make_api(tmp_path, repo, monkeypatch, *, eval_command=None, auto_review=True
                                 tmp_path / "data", auth_check=False, idle_nudge=False)
     app.state.flow.auto_review = auto_review
     app.state.flow.feasibility_delay_s = 0.05
+    app.state.flow.advisor_auto = False  # tests that need the advisor triggers turn them on
     for k, v in flow_kw.items():
         setattr(app.state.flow, k, v)
     app.state.runs.flow = app.state.flow

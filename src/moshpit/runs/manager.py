@@ -41,7 +41,7 @@ HANDOFF_PROMPT = (
     "Keep it under 1,000 words. Do not do other work."
 )
 # Roles that work on the project, not on a task: they run in the project repo, in plan mode.
-TASKLESS_ROLES = ("analyst", "architect", "designer", "planner", "fetcher")
+TASKLESS_ROLES = ("analyst", "architect", "designer", "planner", "fetcher", "advisor")
 CONNECTOR_ROLES = ("fetcher",)  # runs that load the seat's claude.ai connectors (read tools only)
 
 
@@ -1025,6 +1025,31 @@ class _Tools:
             return (f"{aid} blocks this task. End your turn now and wait; moshpit sends the answer as a message. "
                     "Do not work around the question.")
         return f"Recorded as {aid}. Go on with your recommendation; the answer comes as a message."
+
+    async def propose(self, kind: str, title: str, why: str, effect_goal: str, effect_cost: str, effect_risk: str,
+                      changes: str) -> str:
+        if self.lv.role_id != "advisor":
+            raise PermissionError("only the advisor proposes")
+        a = self._flow().propose(self.lv.project_id, self.lv.agent_id, self.lv.run_id, kind, title, why, effect_goal,
+                                 effect_cost, effect_risk, changes)
+        return f"Recorded as {a['id']} for the PO. You change nothing yourself."
+
+    async def brief_amend(self, proposal_id: str, section: str, text: str) -> str:
+        self._lead_only()
+        return await self._flow().brief_amend(self.lv.project_id, self.lv.agent_id, proposal_id, section, text)
+
+    async def replan(self, proposal_id: str, note: str) -> str:
+        self._lead_only()
+        return await self._flow().replan(self.lv.project_id, self.lv.agent_id, proposal_id, note)
+
+    async def proposal_applied(self, proposal_id: str, note: str) -> str:
+        self._lead_only()
+        return await self._flow().proposal_applied(self.lv.project_id, self.lv.agent_id, proposal_id, note)
+
+    async def task_cancel(self, task_id: str, reason: str) -> str:
+        if self.lv.role_id != "planner":
+            raise PermissionError("only the planner cancels tasks, during a replan")
+        return await self._flow().task_cancel(self.lv.project_id, self.lv.agent_id, task_id, reason)
 
     async def answer(self, approval_id: str, answer: str, reason: str) -> str:
         self._lead_only()

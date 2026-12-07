@@ -16,7 +16,7 @@ import anyio
 
 from moshpit import audit, db
 from moshpit.events import append_run_event
-from moshpit.flow import checks, design, discovery, merge, plan, po, sources
+from moshpit.flow import advisor, checks, design, discovery, merge, plan, po, sources
 from moshpit.flow.discovery import publish
 from moshpit.flow.gitio import commit_paths, git
 from moshpit.digest import lead_prompt
@@ -42,6 +42,11 @@ class FlowService:
         self.fetch_wait_s = fetch_wait_s  # Discovery waits this long at most for the source fetcher
         self._feas: dict[tuple[str, int], asyncio.Task] = {}
         self.background: set[asyncio.Task] = set()
+        self.advisor_auto = True  # start the advisor on triggers (task, test and review events)
+        self.watch_debounce_s = 0.5
+        self._watch: asyncio.Task | None = None
+        self._watch_q = None
+        self._replans: dict[str, str] = {}  # project -> proposal id of the open replan
 
     # helpers ---------------------------------------------------------------------------------
 
@@ -1000,6 +1005,187 @@ class FlowService:
                 "open": sum(1 for a in rows if a["status"] == "open"),
                 "blocking": sum(1 for a in rows if a["status"] == "open" and a["payload"].get("blocking"))}
 
+    # business advisor (M5) -------------------------------------------------------------------
+
+    async def start_watch(self) -> None:
+        """Listen for task, test and review events and check the advisor triggers (debounced per project)."""
+        self._watch_q = self.bus.subscribe()
+        self._watch = asyncio.create_task(self._watch_loop(self._watch_q))
+
+    async def stop_watch(self) -> None:
+        if self._watch:
+            self._watch.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._watch
+        if self._watch_q:
+            self.bus.unsubscribe(self._watch_q)
+        self._watch = self._watch_q = None
+
+    async def _watch_loop(self, q) -> None:
+        due: dict[str, asyncio.Task] = {}
+        while True:
+            ev = await q.get()
+            pid = ev.get("project_id")
+            if not pid or not self.advisor_auto:
+                continue
+            if ev.get("kind") in ("task", "review") or (ev.get("kind") == "discovery" and ev.get("section")):
+                if pid not in due or due[pid].done():
+                    due[pid] = asyncio.create_task(self._check_later(pid))
+
+    async def _check_later(self, pid: str) -> None:
+        await asyncio.sleep(self.watch_debounce_s)
+        with contextlib.suppress(Exception):
+            await self.advisor_check(pid)
+
+    async def advisor_check(self, pid: str) -> dict:
+        """Fire the triggers that hold now: one advisor run (or a message to the live one) for all of them."""
+        with self.conn() as c:
+            p = self.project(c, pid)
+            found = advisor.check(c, p)
+            if not found:
+                return {"fired": [], "run_id": None}
+            if not c.execute("SELECT 1 FROM agent WHERE project_id = ? AND role_id = 'advisor' AND def_status = 'active'",
+                             (pid,)).fetchone():
+                return {"fired": [], "run_id": None, "reason": "no advisor agent"}
+            advisor.record(c, pid, found)
+            c.commit()
+        run = await self._advise(pid, found)
+        return {"fired": [t["key"] for t in found], "run_id": run}
+
+    async def run_advisor(self, pid: str, note: str | None = None) -> dict:
+        """On demand: the PO asks the advisor to look now."""
+        t = {"key": f"demand:{db.now()}", "kind": "demand", "reason": "the PO asked"}
+        with self.conn() as c:
+            self.project(c, pid)
+            advisor.record(c, pid, [t])
+            audit.record(c, pid, "asked the advisor", "advisor", t["key"], {"note": note}, actor_id=self.actor)
+            c.commit()
+        return {"run_id": await self._advise(pid, [t], note), "trigger": t["key"]}
+
+    async def _advise(self, pid: str, triggers: list[dict], note: str | None = None) -> str | None:
+        live = self.live_run(pid, "advisor")
+        if live:
+            text = "New reason to look: " + "; ".join(t["reason"] for t in triggers) + (f". The PO asks: {note}" if note else "")
+            return await self._deliver(pid, "advisor", text, fresh=False)
+        with self.conn() as c:
+            prompt = advisor.prompt(c, self.project(c, pid), triggers, note)
+        run = await self._start(pid, "advisor", prompt)
+        with self.conn() as c:
+            for t in triggers:
+                c.execute("UPDATE advisor_trigger SET run_id = ? WHERE project_id = ? AND key = ?", (run["id"], pid, t["key"]))
+            c.commit()
+        publish(self.bus, pid, "advisor", event="started", run_id=run["id"])
+        return run["id"]
+
+    def propose(self, pid: str, agent_id: str, run_id: str, kind: str, title: str, why: str, effect_goal: str,
+                effect_cost: str, effect_risk: str, changes: str) -> dict:
+        payload = advisor.check_proposal(kind, title, why, (effect_goal, effect_cost, effect_risk), changes)
+        with self.conn() as c:
+            n = c.execute("SELECT COUNT(*) AS n FROM approval WHERE project_id = ? AND gate = 'proposal' AND run_id = ?",
+                          (pid, run_id)).fetchone()["n"]
+            if n >= 3:
+                raise ValueError("at most 3 proposals per advisor run")
+            res = approvals.raise_gate(c, self.bus, pid, "proposal", f"{kind.capitalize()}: {payload['title']}"[:200],
+                                       role="advisor", agent_id=agent_id, run_id=run_id, payload=payload)
+        return res.approval
+
+    def proposal_decided(self, c, a: dict) -> dict:
+        """The PO accepted or rejected a proposal: write it down; an accepted one goes to the lead to apply."""
+        p, pl = self.project(c, a["project_id"]), a["payload"]
+        ok = a["status"] == "approved"
+        d = po.add(c, p, f"{pl.get('kind', 'change').capitalize()}: {pl.get('title') or a['title']}",
+                   pl.get("changes", "") if ok else ("Rejected: " + (a["decision_note"] or "no reason given")),
+                   kind="proposal accepted" if ok else "proposal rejected", by="human", asked_by="advisor",
+                   approval_id=a["id"], context=pl.get("why", ""), note=a["decision_note"] or "")
+        c.commit()
+        publish(self.bus, p["id"], "inbox", event="decided", approval_id=a["id"], decision=d["id"])
+        if ok:
+            self._later(self._ask_lead, p["id"], self.apply_message(a))
+        return {"decision": d["id"], "lead": ok}
+
+    @staticmethod
+    def apply_message(a: dict) -> str:
+        pl = a["payload"]
+        return (f"The PO accepted advisor proposal {a['id']} ({pl.get('kind')}): {pl.get('title')}\n"
+                f"Why: {pl.get('why')}\nEffect on the goal: {pl.get('effect_goal')}\nCost: {pl.get('effect_cost')}\n"
+                f"Risk: {pl.get('effect_risk')}\nWhat changes: {pl.get('changes')}\n"
+                + (f"PO note: {a['decision_note']}\n" if a.get("decision_note") else "") +
+                f"Apply it: change the brief sections it touches with moshpit_brief_amend({a['id']}, section, text), "
+                f"start the planner with moshpit_replan({a['id']}, note) if the plan changes, then call "
+                f"moshpit_proposal_applied({a['id']}, note). Do not change anything the proposal does not cover.")
+
+    def _approved_proposal(self, c, pid: str, aid: str) -> dict:
+        a = approvals.get(c, pid, aid)
+        if a["gate"] != "proposal" or a["status"] != "approved":
+            raise GateError(409, "PROPOSAL_NOT_APPROVED", f"{aid} is not an approved proposal")
+        if advisor.applied(c, pid, aid):
+            raise GateError(409, "PROPOSAL_APPLIED", f"{aid} is already applied")
+        return a
+
+    async def brief_amend(self, pid: str, agent_id: str, aid: str, section: str, text: str) -> str:
+        with self.conn() as c:
+            self._approved_proposal(c, pid, aid)
+            p = self.project(c, pid)
+            discovery.update_section(c, self.bus, p, section, text, None, actor_type="agent", actor_id=agent_id)
+            audit.record(c, pid, "amended brief for proposal", "approval", aid, {"section": section}, actor_type="agent",
+                         actor_id=agent_id)
+            c.commit()
+        return f"ok. Section {section} rewritten for {aid}."
+
+    async def replan(self, pid: str, agent_id: str, aid: str, note: str) -> str:
+        with self.conn() as c:
+            a = self._approved_proposal(c, pid, aid)
+            p = self.project(c, pid)
+            rm = (Path(p["repo_path"]) / ".moshpit" / "roadmap.yaml")
+            current = rm.read_text() if rm.is_file() else "(no roadmap yet)"
+            open_tasks = [f"- {t['id']} [{t['status']}] {t['title']} (item {t['item_id']})" for t in c.execute(
+                "SELECT * FROM task WHERE project_id = ? AND status NOT IN ('done','cancelled') ORDER BY rowid", (pid,))]
+            audit.record(c, pid, "started replan", "approval", aid, {"note": note}, actor_type="agent", actor_id=agent_id)
+            c.commit()
+        self._replans[pid] = aid
+        text = "\n".join([
+            f"Replan for project '{p['name']}' after the PO accepted proposal {aid}. You are the planner.",
+            self.apply_message(a).split("Apply it:")[0].strip(), f"The lead's note: {note}", "",
+            "The current roadmap (.moshpit/roadmap.yaml):", current, "", "Open tasks:", *(open_tasks or ["- none"]), "",
+            "Write the whole new roadmap with moshpit_plan_write: keep the items that stay (same ids and task titles, so "
+            "no task is made twice), add new ones, leave out cut ones. Cancel the open tasks of cut items with "
+            "moshpit_task_cancel(task_id, reason). Then call moshpit_done."])
+        run = await self._start(pid, "planner", text)
+        return f"ok. The planner ({run['agent_id']}, run {run['id']}) is replanning for {aid}."
+
+    async def task_cancel(self, pid: str, agent_id: str, tid: str, reason: str) -> str:
+        aid = self._replans.get(pid)
+        if not aid:
+            raise GateError(409, "NO_REPLAN", "tasks are cancelled only during a replan for an accepted proposal")
+        with self.conn() as c:
+            t = tasks.get(c, pid, tid)
+            if t["status"] in ("building", "review"):
+                raise GateError(409, "TASK_ACTIVE", f"{tid} is {t['status']}; ask the lead to stop it first")
+            out = tasks.apply_transition(c, pid, tid, "cancelled", actor_type="agent", actor_id=agent_id,
+                                         note=f"cut by proposal {aid}: {reason}"[:200], via="gate")
+            c.commit()
+        tasks.publish_task(self.bus, pid, out)
+        return f"ok. {tid} cancelled."
+
+    async def proposal_applied(self, pid: str, agent_id: str, aid: str, note: str) -> str:
+        with self.conn() as c:
+            self._approved_proposal(c, pid, aid)
+            audit.record(c, pid, "applied proposal", "approval", aid, {"note": note}, actor_type="agent", actor_id=agent_id)
+            c.commit()
+        if self._replans.get(pid) == aid:
+            self._replans.pop(pid, None)
+        publish(self.bus, pid, "advisor", event="applied", approval_id=aid)
+        return f"ok. {aid} is applied."
+
+    def advisor_view(self, c, pid: str) -> dict:
+        self.project(c, pid)
+        props = [approvals.get(c, pid, r["id"]) for r in c.execute(
+            "SELECT id FROM approval WHERE project_id = ? AND gate = 'proposal' ORDER BY rowid DESC LIMIT 50", (pid,))]
+        for a in props:
+            a["applied"] = advisor.applied(c, pid, a["id"])
+        return {"run_id": self.live_run(pid, "advisor"), "triggers": advisor.fired(c, pid)[:50], "proposals": props,
+                "spend": advisor.spend(c, pid)}
+
     # gate side effects of the flow -----------------------------------------------------------
 
     def _gate_out(self, c, res) -> dict:
@@ -1012,6 +1198,8 @@ class FlowService:
         """Called after an approval was approved over HTTP (or by auto): do what the flow needs next."""
         if a["gate"] == "question" and a["status"] in ("answered", "rejected"):
             return self.question_decided(c, a)
+        if a["gate"] == "proposal" and a["status"] in ("approved", "rejected"):
+            return self.proposal_decided(c, a)
         if a["status"] == "rejected" and a["gate"] == "phase" and a["payload"].get("phase_id") == "discovery":
             return self.discovery_rejected(c, a)  # the note goes to both agents, the stage goes back to working
         if a["status"] != "approved":

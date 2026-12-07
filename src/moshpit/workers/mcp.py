@@ -15,6 +15,12 @@ class RunTools(Protocol):
     async def ask_po(self, question: str, context: str, options: list[str], recommendation: str | None,
                      blocking: bool) -> str: ...
     async def answer(self, approval_id: str, answer: str, reason: str) -> str: ...
+    async def propose(self, kind: str, title: str, why: str, effect_goal: str, effect_cost: str, effect_risk: str,
+                      changes: str) -> str: ...
+    async def brief_amend(self, proposal_id: str, section: str, text: str) -> str: ...
+    async def replan(self, proposal_id: str, note: str) -> str: ...
+    async def proposal_applied(self, proposal_id: str, note: str) -> str: ...
+    async def task_cancel(self, task_id: str, reason: str) -> str: ...
     async def handoff(self, note: str) -> str: ...
     async def done(self, summary: str, commits: list[str]) -> str: ...
     async def decide(self, approval_id: str, decision: str, reason: str) -> str: ...
@@ -45,13 +51,13 @@ def _text(text: str, is_error: bool = False) -> dict[str, Any]:
 ROLE_TOOLS = {"analyst": ["brief_update", "discovery_ready", "challenge_write"],
               "architect": ["architecture_update", "estimate_write", "discovery_ready", "challenge_write",
                             "feasibility_write"],
-              "designer": ["design_write"], "planner": ["plan_write"], "reviewer": ["review_report"],
-              "fetcher": ["source_save", "source_failed"]}
-LEAD_TOOLS = ["decide", "escalate", "propose_role", "verdict_write", "answer"]
+              "designer": ["design_write"], "planner": ["plan_write", "task_cancel"], "reviewer": ["review_report"],
+              "fetcher": ["source_save", "source_failed"], "advisor": ["propose"]}
+LEAD_TOOLS = ["decide", "escalate", "propose_role", "verdict_write", "answer", "brief_amend", "replan", "proposal_applied"]
 NO_PO = ("fetcher",)  # roles that never ask the PO
 ALL_NAMES = ["status", "ask", "ask_po", "handoff", "done", *LEAD_TOOLS, "brief_update", "architecture_update", "estimate_write",
              "discovery_ready", "challenge_write", "feasibility_write", "design_write", "plan_write", "review_report",
-             "source_save", "source_failed"]
+             "source_save", "source_failed", "propose", "task_cancel"]
 
 
 def tool_names(lead: bool, role_id: str | None = None) -> list[str]:
@@ -153,7 +159,25 @@ def build_tools(tools: RunTools, lead: bool = False, role_id: str | None = None)
         async def answer(args):
             return await guarded(tools.answer, args["approval_id"], args["answer"], args["reason"])
 
-        all_tools += [decide, escalate, propose_role, verdict_write, answer]
+        @tool("moshpit_brief_amend",
+              "Lead only: rewrite one brief or architecture section to apply a proposal the PO accepted. Give the "
+              "proposal id, the section key and the full new text.",
+              {"proposal_id": str, "section": str, "text": str})
+        async def brief_amend(args):
+            return await guarded(tools.brief_amend, args["proposal_id"], args["section"], args["text"])
+
+        @tool("moshpit_replan",
+              "Lead only: start the planner to change the roadmap for a proposal the PO accepted. The note says what "
+              "to change.", {"proposal_id": str, "note": str})
+        async def replan(args):
+            return await guarded(tools.replan, args["proposal_id"], args["note"])
+
+        @tool("moshpit_proposal_applied", "Lead only: mark an accepted proposal as applied, with a short note.",
+              {"proposal_id": str, "note": str})
+        async def proposal_applied(args):
+            return await guarded(tools.proposal_applied, args["proposal_id"], args["note"])
+
+        all_tools += [decide, escalate, propose_role, verdict_write, answer, brief_amend, replan, proposal_applied]
 
     wanted = ROLE_TOOLS.get(role_id or "", [])
 
@@ -280,5 +304,28 @@ def build_tools(tools: RunTools, lead: bool = False, role_id: str | None = None)
             return await guarded(tools.review_report, args["verdict"], args["summary"], args.get("findings") or [])
 
         all_tools.append(review_report)
+
+    if "propose" in wanted:
+        @tool("moshpit_propose",
+              "Advisor only: propose a change for the PO to decide. kind is change, add, cut or pivot. why says what you "
+              "saw, with numbers. effect_goal, effect_cost and effect_risk give the expected effect on each. changes "
+              "says what would change in the brief and the plan. At most 3 per run.",
+              {"type": "object", "properties": {
+                  "kind": {"type": "string", "enum": ["change", "add", "cut", "pivot"]}, "title": {"type": "string"},
+                  "why": {"type": "string"}, "effect_goal": {"type": "string"}, "effect_cost": {"type": "string"},
+                  "effect_risk": {"type": "string"}, "changes": {"type": "string"}},
+               "required": ["kind", "title", "why", "effect_goal", "effect_cost", "effect_risk", "changes"]})
+        async def propose(args):
+            return await guarded(tools.propose, args["kind"], args["title"], args["why"], args["effect_goal"],
+                                 args["effect_cost"], args["effect_risk"], args["changes"])
+        all_tools.append(propose)
+
+    if "task_cancel" in wanted:
+        @tool("moshpit_task_cancel",
+              "Planner only, during a replan for an accepted proposal: cancel an open task of a cut item.",
+              {"task_id": str, "reason": str})
+        async def task_cancel(args):
+            return await guarded(tools.task_cancel, args["task_id"], args["reason"])
+        all_tools.append(task_cancel)
 
     return all_tools
