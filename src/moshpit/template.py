@@ -1,0 +1,63 @@
+"""Default project template: writes .moshpit/ into a repo and commits it."""
+
+import json
+import re
+import subprocess
+from importlib import resources
+from pathlib import Path
+
+
+class TemplateError(Exception):
+    pass
+
+
+def slugify(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    if not slug:
+        raise TemplateError(f"cannot make a project id from name {name!r}")
+    return slug
+
+
+def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=check)
+
+
+def head_commit(repo: Path) -> str | None:
+    r = git(repo, "rev-parse", "--verify", "HEAD", check=False)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def _copy(src, dest: Path, subst: dict[str, str]) -> None:
+    if src.is_dir():
+        dest.mkdir(parents=True, exist_ok=True)
+        for child in src.iterdir():
+            _copy(child, dest / child.name, subst)
+    else:
+        text = src.read_text()
+        for k, v in subst.items():
+            text = text.replace(k, v)
+        dest.write_text(text)
+
+
+def write_template(repo: Path | str, name: str, project_id: str | None = None, commit: bool = True) -> str:
+    """Write the default template into <repo>/.moshpit. Returns the project id.
+
+    Refuses to overwrite an existing .moshpit folder. Commits the files when asked.
+    """
+    repo = Path(repo).resolve()
+    if not (repo / ".git").exists():
+        raise TemplateError(f"{repo} is not a git repository")
+    target = repo / ".moshpit"
+    if target.exists():
+        raise TemplateError(f"{target} already exists")
+    pid = project_id or slugify(name)
+    src = resources.files("moshpit").joinpath("template", "default")
+    _copy(src, target, {"__PROJECT_ID__": pid, "__PROJECT_NAME__": json.dumps(name)})
+    if commit:
+        git(repo, "add", ".moshpit")
+        msg = "Add moshpit project definition"
+        if git(repo, "commit", "-q", "-m", msg, "--", ".moshpit", check=False).returncode != 0:
+            # No git identity configured: fall back to a local one for this commit only.
+            git(repo, "-c", "user.name=moshpit", "-c", "user.email=moshpit@localhost",
+                "commit", "-q", "-m", msg, "--", ".moshpit")
+    return pid

@@ -1,0 +1,26 @@
+id: __PROJECT_ID__
+name: __PROJECT_NAME__
+main_branch: main
+worktree_dir: .worktrees
+# setup_command: uv sync
+template: default
+phases:
+  - id: intake
+    name: Intake
+    roles: [analyst, lead]
+    outputs: [brief]
+    exit_gate: phase
+  - id: design
+    name: Design
+    roles: [designer, lead]
+    outputs: [design]
+    exit_gate: phase
+  - id: build
+    name: Build
+    roles: [planner, backend-dev, frontend-dev, reviewer, qa, lead]
+    outputs: [roadmap, code]
+    exit_gate: none
+current_phase: intake
+limits:
+  max_parallel_agents: 30
+  queue_at: 0.85

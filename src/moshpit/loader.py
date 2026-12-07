@@ -1,0 +1,302 @@
+"""Load and validate a project's .moshpit/ folder. Pure file reading, no database."""
+
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+SLUG = r"^[a-z0-9][a-z0-9-]*$"
+Status = Literal["proposed", "active", "retired"]
+GateName = Literal["phase", "spec", "risky", "merge", "budget", "stuck", "role"]
+GateMode = Literal["human", "lead", "reviewer", "auto", "deny"]
+
+
+class LoadError(Exception):
+    """One or more definition files are invalid. `problems` is a list of 'file: message'."""
+
+    def __init__(self, problems: list[str]):
+        self.problems = problems
+        super().__init__("; ".join(problems))
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Tools(Strict):
+    allow: list[str] = []
+    deny: list[str] = []
+
+
+class Context(Strict):
+    warn_at: float = 0.6
+    handoff_at: float = 0.75
+    max_sessions_per_task: int = 3
+
+
+class Budget(Strict):
+    usd_per_task: float | None = None
+    gpu_hours_per_task: float | None = None
+    max_turns: int | None = None
+
+
+class Phase(Strict):
+    id: str = Field(pattern=SLUG)
+    name: str
+    roles: list[str] = []
+    outputs: list[str] = []
+    exit_gate: Literal["phase", "none"] = "none"
+
+
+class Limits(Strict):
+    max_parallel_agents: int = Field(30, ge=1)
+    queue_at: float = Field(0.85, gt=0, le=1)
+
+
+class ProjectDef(Strict):
+    id: str = Field(pattern=SLUG)
+    name: str
+    main_branch: str = "main"
+    worktree_dir: str = ".worktrees"
+    setup_command: str | None = None
+    template: str = "default"
+    phases: list[Phase] = Field(min_length=1)
+    current_phase: str | None = None
+    limits: Limits = Limits()
+
+
+class AvatarFamily(Strict):
+    base: str
+    color: str
+    glyph: str
+
+
+class GateOverride(Strict):
+    mode: GateMode
+    reviewer_role: str | None = None
+
+
+class RoleDef(Strict):
+    id: str = Field(pattern=SLUG)
+    name: str
+    label: str
+    band_name: str | None = None
+    status: Status = "active"
+    created_by: str = "moshpit"
+    avatar_family: AvatarFamily
+    worker: Literal["claude", "local"] = "claude"
+    model: str
+    purpose: str
+    mode: Literal["plan", "build"] = "build"
+    tools: Tools = Tools()
+    mcp_servers: list[str] = []
+    budget: Budget = Budget()
+    rule_sets: list[str] = []
+    context: Context = Context()
+    gates: dict[str, GateOverride] = {}
+    prompt: str = ""
+
+
+class AgentSetup(Strict):
+    worker: Literal["claude", "local"] | None = None
+    model: str | None = None
+    mode: Literal["plan", "build"] | None = None
+    tools: Tools | None = None
+    mcp_servers: list[str] | None = None
+    rule_sets: list[str] | None = None
+    budget: Budget | None = None
+    context: Context | None = None
+
+
+class AgentDef(Strict):
+    id: str = Field(pattern=r"^A-\d{2,}$")
+    stage_name: str
+    role: str
+    status: Status = "active"
+    created_by: str = "moshpit"
+    setup: AgentSetup = AgentSetup()
+    avatar: dict = {}
+    prompt_additions: str = ""
+
+
+class GateDef(Strict):
+    mode: GateMode | None = None
+    reviewer_role: str | None = None
+    cap: dict[str, float] | None = None
+    default: GateMode | None = None  # risky only
+    actions: dict[str, GateMode] = {}  # risky only
+
+
+class GatesFile(Strict):
+    autonomy: Literal["supervised", "autonomous"] = "supervised"
+    lead_role: str = "lead"
+    default: Literal["human", "reviewer", "auto"] = "human"
+    gates: dict[GateName, GateDef] = {}
+    roles: dict[str, dict[GateName, GateDef]] = {}
+
+
+class Definition(BaseModel):
+    project: ProjectDef
+    roles: dict[str, RoleDef]
+    agents: dict[str, AgentDef]
+    rule_sets: dict[str, str]
+    gates: GatesFile
+    gate_rules: list[dict] = []
+
+
+def _read_yaml(path: Path) -> dict:
+    try:
+        data = yaml.safe_load(path.read_text())
+    except yaml.YAMLError as e:
+        raise LoadError([f"{path.name}: invalid YAML: {e}"]) from e
+    if not isinstance(data, dict):
+        raise LoadError([f"{path.name}: expected a mapping at the top level"])
+    return data
+
+
+def _read_front_matter(path: Path) -> tuple[dict, str]:
+    text = path.read_text()
+    if not text.startswith("---"):
+        raise LoadError([f"{path.parent.name}/{path.name}: missing YAML front matter (file must start with ---)"])
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        raise LoadError([f"{path.parent.name}/{path.name}: front matter is not closed with ---"])
+    try:
+        meta = yaml.safe_load(parts[1]) or {}
+    except yaml.YAMLError as e:
+        raise LoadError([f"{path.parent.name}/{path.name}: invalid YAML in front matter: {e}"]) from e
+    if not isinstance(meta, dict):
+        raise LoadError([f"{path.parent.name}/{path.name}: front matter must be a mapping"])
+    return meta, parts[2].strip()
+
+
+def _fmt(name: str, e: ValidationError) -> list[str]:
+    return [f"{name}: {'.'.join(str(p) for p in err['loc']) or '(root)'}: {err['msg']}" for err in e.errors()]
+
+
+def _parse(model, name: str, data: dict, problems: list[str]):
+    try:
+        return model(**data)
+    except ValidationError as e:
+        problems.extend(_fmt(name, e))
+    return None
+
+
+def _gate_rules(g: GatesFile, problems: list[str]) -> list[dict]:
+    """Flatten gates.yaml into gate_rule rows. Level follows the resolution order in data-model.md."""
+    rules: list[dict] = []
+
+    def add(gate, role, pattern, mode, reviewer, level):
+        if mode == "deny" and gate != "risky":
+            problems.append(f"gates.yaml: mode deny is only allowed for the risky gate (got {gate})")
+        if mode == "reviewer" and not reviewer:
+            problems.append(f"gates.yaml: {gate} has mode reviewer but no reviewer_role")
+        rules.append({"gate": gate, "role_id": role, "action_pattern": pattern, "mode": mode,
+                      "reviewer_role": reviewer, "level": level})
+
+    def walk(gates: dict, role: str | None):
+        for gate, d in gates.items():
+            if gate == "risky":
+                if d.default or d.mode:
+                    add(gate, role, None, d.default or d.mode, d.reviewer_role, 3 if role else 4)
+                for pattern, mode in d.actions.items():
+                    add(gate, role, pattern, mode, None, 1 if role else 2)
+            elif d.mode:
+                add(gate, role, None, d.mode, d.reviewer_role, 3 if role else 4)
+
+    walk(g.gates, None)
+    for role, gates in g.roles.items():
+        walk(gates, role)
+    return rules
+
+
+def load_definition(repo: Path | str) -> Definition:
+    root = Path(repo) / ".moshpit"
+    if not root.is_dir():
+        raise LoadError([f".moshpit: folder not found in {repo}"])
+    problems: list[str] = []
+
+    def guarded(fn, *a):
+        try:
+            return fn(*a)
+        except LoadError as e:
+            problems.extend(e.problems)
+        return None
+
+    project = gates = None
+    if not (root / "project.yaml").is_file():
+        problems.append("project.yaml: file not found")
+    else:
+        data = guarded(_read_yaml, root / "project.yaml")
+        if data is not None:
+            project = _parse(ProjectDef, "project.yaml", data, problems)
+    if not (root / "gates.yaml").is_file():
+        problems.append("gates.yaml: file not found")
+    else:
+        data = guarded(_read_yaml, root / "gates.yaml")
+        if data is not None:
+            gates = _parse(GatesFile, "gates.yaml", data, problems)
+
+    roles: dict[str, RoleDef] = {}
+    for f in sorted((root / "roles").glob("*.md")):
+        fm = guarded(_read_front_matter, f)
+        if fm:
+            r = _parse(RoleDef, f"roles/{f.name}", {**fm[0], "prompt": fm[1]}, problems)
+            if r:
+                if r.id != f.stem:
+                    problems.append(f"roles/{f.name}: id '{r.id}' must match the file name")
+                roles[r.id] = r
+
+    agents: dict[str, AgentDef] = {}
+    for f in sorted((root / "agents").glob("*.md")):
+        fm = guarded(_read_front_matter, f)
+        if fm:
+            a = _parse(AgentDef, f"agents/{f.name}", {**fm[0], "prompt_additions": fm[1]}, problems)
+            if a:
+                if a.id != f.stem:
+                    problems.append(f"agents/{f.name}: id '{a.id}' must match the file name")
+                agents[a.id] = a
+
+    rule_sets = {f.stem: f.read_text().strip() for f in sorted((root / "rules").glob("*.md"))}
+
+    if problems:
+        raise LoadError(problems)
+    assert project and gates
+    _check_refs(project, roles, agents, rule_sets, gates, problems)
+    rules = _gate_rules(gates, problems)
+    if problems:
+        raise LoadError(problems)
+    return Definition(project=project, roles=roles, agents=agents, rule_sets=rule_sets,
+                      gates=gates, gate_rules=rules)
+
+
+def _check_refs(project, roles, agents, rule_sets, gates, problems):
+    ids = [p.id for p in project.phases]
+    if len(set(ids)) != len(ids):
+        problems.append("project.yaml: phase ids must be unique")
+    if project.current_phase and project.current_phase not in ids:
+        problems.append(f"project.yaml: current_phase '{project.current_phase}' is not a phase")
+    for p in project.phases:
+        for r in p.roles:
+            if r not in roles:
+                problems.append(f"project.yaml: phase '{p.id}' uses unknown role '{r}'")
+    for r in roles.values():
+        for rs in r.rule_sets:
+            if rs not in rule_sets:
+                problems.append(f"roles/{r.id}.md: unknown rule set '{rs}'")
+    names: dict[str, str] = {}
+    for a in agents.values():
+        if a.role not in roles:
+            problems.append(f"agents/{a.id}.md: unknown role '{a.role}'")
+        for rs in a.setup.rule_sets or []:
+            if rs not in rule_sets:
+                problems.append(f"agents/{a.id}.md: unknown rule set '{rs}'")
+        if a.stage_name in names:
+            problems.append(f"agents/{a.id}.md: stage_name '{a.stage_name}' already used by {names[a.stage_name]}")
+        names[a.stage_name] = a.id
+    if gates.lead_role not in roles:
+        problems.append(f"gates.yaml: lead_role '{gates.lead_role}' is not a role")
+    for role in gates.roles:
+        if role not in roles:
+            problems.append(f"gates.yaml: roles.{role} is not a role")

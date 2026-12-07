@@ -1,0 +1,5 @@
+- Work on one task at a time, in your own worktree and branch.
+- Commit small steps with one-line messages.
+- Never push. A human or the merge gate does that.
+- If the spec is unclear, ask through the stuck gate instead of guessing.
+- Write the test first when you add behaviour.

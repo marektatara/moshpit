@@ -1,0 +1,16 @@
+autonomy: supervised
+lead_role: lead
+default: human
+gates:
+  phase: { mode: human }
+  spec: { mode: human }
+  merge: { mode: human }
+  budget: { mode: human, cap: { usd_per_task: 20, gpu_hours_per_task: 8 } }
+  stuck: { mode: human }
+  role: { mode: human }
+  risky:
+    default: human
+    actions:
+      "Bash(git push*)": human
+      "Bash(rm -rf*)": deny
+      "WebFetch": auto
