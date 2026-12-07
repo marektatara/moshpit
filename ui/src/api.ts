@@ -1,0 +1,194 @@
+// Typed client for the moshpit API (/v1). Shapes follow docs/m4/spec.md and the backend routes.
+// A 404 on a spec endpoint that is not built yet shows up as ApiError with status 404 (see isMissing).
+
+export class ApiError extends Error {
+  status: number
+  code: string
+  details: string[]
+  constructor(status: number, code: string, message: string, details: string[] = []) {
+    super(message)
+    this.status = status
+    this.code = code
+    this.details = details
+  }
+}
+
+export const isMissing = (e: unknown): boolean =>
+  e instanceof ApiError && (e.status === 404 || e.status === 405) && (e.code === 'HTTP_404' || e.code === 'HTTP_405')
+
+async function req<T>(method: string, path: string, body?: unknown, raw?: BodyInit, headers?: Record<string, string>): Promise<T> {
+  const init: RequestInit = { method, headers: { ...(headers || {}) } }
+  if (raw !== undefined) init.body = raw
+  else if (body !== undefined) {
+    init.body = JSON.stringify(body)
+    ;(init.headers as Record<string, string>)['Content-Type'] = 'application/json'
+  }
+  let res: Response
+  try {
+    res = await fetch(path, init)
+  } catch {
+    throw new ApiError(0, 'NETWORK', 'Cannot reach the moshpit backend. Is `moshpit serve` running?')
+  }
+  const text = await res.text()
+  let data: any = null
+  try {
+    data = text ? JSON.parse(text) : null
+  } catch {
+    data = null
+  }
+  if (!res.ok) {
+    const err = data?.error
+    if (err) throw new ApiError(res.status, err.code || `HTTP_${res.status}`, err.message || res.statusText, err.details || [])
+    throw new ApiError(res.status, `HTTP_${res.status}`, data?.detail ? String(data.detail) : res.statusText)
+  }
+  return data as T
+}
+
+const get = <T>(p: string) => req<T>('GET', p)
+const post = <T>(p: string, b?: unknown) => req<T>('POST', p, b ?? {})
+const put = <T>(p: string, b?: unknown) => req<T>('PUT', p, b ?? {})
+const patch = <T>(p: string, b?: unknown) => req<T>('PATCH', p, b ?? {})
+const q = (o: Record<string, string | number | undefined | null>) => {
+  const s = Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
+  return s ? `?${s}` : ''
+}
+const P = (pid: string) => `/v1/projects/${encodeURIComponent(pid)}`
+
+// ---- types ---------------------------------------------------------------------------------
+
+export type Autonomy = 'supervised' | 'autonomous'
+
+export interface PhaseInfo { id: string; name: string; fun?: string; status?: 'done' | 'active' | 'todo' | string }
+export interface Progress { done: number; total: number; label?: string }
+export interface NextAction {
+  kind: string; title: string; detail?: string; screen: string; count?: number; primary: string
+}
+export interface Next {
+  phase: string; phases: PhaseInfo[]; progress: Progress; action: NextAction; waiting_on?: string
+}
+export interface OverviewProject {
+  id: string; name: string; phase: string; phases: PhaseInfo[]; progress: Progress
+  pending_approvals: number; agents_running: number; agents_total: number; autonomy: Autonomy; next: NextAction
+}
+export interface MeterWindow { utilization?: number; resets_at?: number | string | null; [k: string]: unknown }
+export interface MeterSeat { seat: string; five_hour?: MeterWindow | number | null; seven_day?: MeterWindow | number | null; paused_until?: number | null; updated_at?: number | string | null; source?: string }
+export interface Overview {
+  projects: OverviewProject[]; meter?: MeterSeat[]; queue?: { cap: number; running: number }
+}
+export interface ProjectRow { id: string; name: string; repo_path: string; current_phase: string; synced_commit?: string }
+
+export interface AvatarParts { base?: string; color?: string; glyph?: string; prop?: string; family?: string; seed?: number }
+export interface Role {
+  id: string; name: string; label: string; band_name?: string | null; status: string; avatar_family: AvatarParts | string
+  worker: string; model: string; purpose: string; mode: string; gates?: Record<string, unknown>
+}
+export interface Agent {
+  id: string; role_id: string; stage_name: string; def_status: string; avatar: { seed?: number } & AvatarParts
+  status: string; step?: string | null; task_id?: string | null; model?: string | null; worker?: string | null; prompt_additions?: string
+}
+export interface GateRule { level: string; gate: string; [k: string]: unknown }
+export interface ProjectDetail {
+  id: string; name: string; repo_path: string; current_phase: string; autonomy: Autonomy; share?: number
+  max_parallel_agents: number; phases: { id: string; name: string; position: number; roles: string[]; outputs: string[]; exit_gate?: string }[]
+  roles: Role[]; agents: Agent[]; gate_rules: GateRule[]; rule_sets: { id: string }[]; lead_role?: string; default_gate_mode?: string
+}
+export interface Task { id: string; title: string; status: string; agent_id?: string | null; role_id?: string | null; phase_id: string }
+
+export interface Approval {
+  id: string; gate: string; title: string; task_id?: string | null; agent_id?: string | null; run_id?: string | null
+  payload: Record<string, any>; configured_mode: string; mode: string; status: string; decided_by?: string | null
+  decider_kind?: string | null; decision_note?: string | null; escalated: number; answer?: unknown; created_at: string; decided_at?: string | null
+}
+export interface AuditEvent { id: number; ts: string; actor_type: string; actor_id: string; action: string; object_type: string; object_id: string; detail: Record<string, any> }
+
+export interface RunSummary { id: string; agent_id: string; status: string; state?: string; mode?: string; context_used?: number | null; started_at?: string; ended_at?: string | null; position?: number; exit_reason?: string | null }
+export interface RunEvent { seq: number; ts: string; kind: string; payload: Record<string, any>; run_id?: string; project_id?: string }
+export interface RunDetail extends RunSummary { events: RunEvent[]; cost_estimate_usd_micro?: number; context_peak?: number | null }
+
+export interface Section { section: string; title: string; text: string; complete: boolean; required: boolean; updated_at?: string | null; doc?: string }
+export interface DocBlock { sections: Section[]; required_total: number; required_complete: number }
+export interface EstimateTask { id: string; title: string; role: string; hours: number; priority: string; input?: string; output?: string; refs?: string[]; blocker?: string | null; assumption?: string | null }
+export interface EstimateEpic { id: string; title: string; conditional?: boolean; tasks: EstimateTask[] }
+export interface Estimate { epics: EstimateEpic[]; totals?: Record<string, any>; problems?: string[] }
+export interface Discovery {
+  stage: string; project_type?: string; brief: DocBlock; architecture: DocBlock; estimate: Estimate | null
+  challenge?: { ba_on_architecture?: string; architect_on_brief?: string } | null
+  verdict?: { best?: boolean; summary?: string; tradeoffs?: string[] } | null
+  material?: { name: string; size: number }[]; runs?: Record<string, string | null>
+}
+export interface DiscoveryMessage {
+  id: string; run_id?: string; from: 'human' | 'agent'; role?: string; agent_id?: string; text: string; type?: string
+  questions?: { text: string; options?: unknown[] }[]; ts?: string; attachment?: { name: string }
+}
+export interface Check { id: string; ok: boolean; detail?: string }
+export interface DesignScreen { name?: string; title?: string; png_url: string; phone_png_url?: string; html_url?: string; [k: string]: unknown }
+export interface DesignVersion {
+  version: number; accepted: boolean; created_at: string; screens: DesignScreen[]; comments_open: number; comments_total: number
+  feasibility?: { verdict: string; notes: string } | null
+}
+export interface Design { current: number | null; accepted: number | null; versions: DesignVersion[] }
+export interface DesignComment { uid: string; screen: string; x: number; y: number; text: string; status: string; version: number; author?: string }
+export interface ProjectType { id: string; name: string; description: string }
+export interface CreateProjectBody {
+  name: string; repo_path: string; id?: string; create_repo?: boolean; project_type?: string; share?: number; first_message?: string
+}
+
+// ---- endpoints -----------------------------------------------------------------------------
+
+export const api = {
+  health: () => get<{ status: string }>('/v1/health'),
+  overview: () => get<Overview>('/v1/overview'),
+  projects: () => get<{ items: ProjectRow[] }>('/v1/projects'),
+  project: (pid: string) => get<ProjectDetail>(P(pid)),
+  createProject: (b: CreateProjectBody) => post<ProjectDetail>('/v1/projects', b),
+  projectTypes: () => get<ProjectType[]>('/v1/project-types'),
+  next: (pid: string) => get<Next>(`${P(pid)}/next`),
+  meter: () => get<{ seats: MeterSeat[] }>('/v1/usage/meter'),
+  queue: () => get<{ cap: number; running: number }>('/v1/queue'),
+
+  approvals: (pid: string, status?: string) => get<{ items: Approval[] }>(`${P(pid)}/approvals${q({ status })}`),
+  decide: (pid: string, aid: string, outcome: 'approve' | 'reject' | 'answer', note?: string, answer?: unknown) =>
+    post<Approval>(`${P(pid)}/approvals/${aid}/decide`, { outcome, note, answer }),
+  reverse: (pid: string, aid: string, note?: string) => post<Approval>(`${P(pid)}/approvals/${aid}/reverse`, { note }),
+  takeOver: (pid: string, aid: string) => post<Approval>(`${P(pid)}/approvals/${aid}/take-over`),
+
+  autonomy: (pid: string) => get<{ autonomy: Autonomy }>(`${P(pid)}/autonomy`),
+  setAutonomy: (pid: string, autonomy: Autonomy) => put<unknown>(`${P(pid)}/autonomy`, { autonomy }),
+  audit: (pid: string, cursor?: number | null, limit = 100) =>
+    get<{ items: AuditEvent[]; nextCursor: number | null }>(`${P(pid)}/audit${q({ cursor, limit })}`),
+  tasks: (pid: string, status?: string) => get<{ items: Task[] }>(`${P(pid)}/tasks${q({ status })}`),
+
+  runs: (pid: string, status?: string) => get<{ items: RunSummary[] }>(`${P(pid)}/runs${q({ status })}`),
+  run: (pid: string, rid: string, afterSeq = 0) => get<RunDetail>(`${P(pid)}/runs/${encodeURIComponent(rid)}${q({ after_seq: afterSeq || undefined })}`),
+  runMessage: (pid: string, rid: string, text: string) => post<unknown>(`${P(pid)}/runs/${encodeURIComponent(rid)}/messages`, { text }),
+  runInterrupt: (pid: string, rid: string) => post<unknown>(`${P(pid)}/runs/${encodeURIComponent(rid)}/interrupt`),
+  runStop: (pid: string, rid: string) => post<unknown>(`${P(pid)}/runs/${encodeURIComponent(rid)}/stop`),
+
+  discovery: (pid: string) => get<Discovery>(`${P(pid)}/discovery`),
+  discoveryMessages: (pid: string) => get<{ items: DiscoveryMessage[]; pending_questions: Approval[] }>(`${P(pid)}/discovery/messages`),
+  discoverySend: (pid: string, text: string, to: 'analyst' | 'architect' | 'both') =>
+    post<{ started: string[]; run_ids: string[] }>(`${P(pid)}/discovery/messages`, { text, to }),
+  discoveryMaterial: (pid: string, file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return req<unknown>('POST', `${P(pid)}/discovery/material`, undefined, fd)
+  },
+  discoverySection: (pid: string, key: string, b: { text?: string; complete?: boolean }) => put<unknown>(`${P(pid)}/discovery/sections/${key}`, b),
+  discoveryChecks: (pid: string) => get<{ checks: Check[]; ok: boolean }>(`${P(pid)}/discovery/checks`),
+  discoverySign: (pid: string) => post<unknown>(`${P(pid)}/discovery/sign`),
+
+  design: (pid: string) => get<Design>(`${P(pid)}/design`),
+  designStart: (pid: string) => post<unknown>(`${P(pid)}/design/start`),
+  designComments: (pid: string, version?: number) => get<{ items: DesignComment[] }>(`${P(pid)}/design/comments${q({ version })}`),
+  designAddComment: (pid: string, b: { screen: string; x: number; y: number; text: string; version?: number }) => post<DesignComment>(`${P(pid)}/design/comments`, b),
+  designCommentStatus: (pid: string, uid: string, status: 'open' | 'done' | 'wontfix') => patch<unknown>(`${P(pid)}/design/comments/${uid}`, { status }),
+  designRequestChanges: (pid: string, note?: string) => post<unknown>(`${P(pid)}/design/request-changes`, { note }),
+  designApprove: (pid: string, version?: number) => post<unknown>(`${P(pid)}/design/approve`, { version }),
+
+  planningStart: (pid: string) => post<unknown>(`${P(pid)}/planning/start`),
+  dispatch: (pid: string) => post<unknown>(`${P(pid)}/build/dispatch`),
+}
+
+/** Plain text for an error, with detail lines. */
+export const errText = (e: unknown): string =>
+  e instanceof ApiError ? [e.message, ...e.details].join(' ') : e instanceof Error ? e.message : String(e)

@@ -2,6 +2,7 @@
 
 import getpass
 import json
+import os
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -10,6 +11,8 @@ from typing import Iterator
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from pydantic import BaseModel, Field
 
 from moshpit import audit, db
@@ -23,6 +26,24 @@ from moshpit.sync import ProjectExists, sync_project
 from moshpit.project_types import PROJECT_TYPE_IDS, PROJECT_TYPES
 from moshpit.template import TemplateError, git_init, slugify, write_template
 from moshpit.worktree import WorktreeError, WorktreeManager
+
+
+class SpaFiles(StaticFiles):
+    """Static files with a single-page-app fallback: unknown paths (not /v1) get index.html."""
+
+    async def get_response(self, path, scope):
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as e:
+            if e.status_code == 404 and not path.startswith("v1") and "." not in path.rsplit("/", 1)[-1]:
+                return await super().get_response("index.html", scope)
+            raise
+
+
+def default_ui_dist() -> Path:
+    """`MOSHPIT_UI_DIST`, else ui/dist of the code repo (src/moshpit/api.py is two levels below it)."""
+    env = os.environ.get("MOSHPIT_UI_DIST")
+    return Path(env) if env else Path(__file__).resolve().parents[2] / "ui" / "dist"
 
 
 class ApiError(Exception):
@@ -67,7 +88,7 @@ def _project(conn: sqlite3.Connection, pid: str) -> sqlite3.Row:
 
 
 def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
-               meter_poll_s: float | None = None) -> FastAPI:
+               meter_poll_s: float | None = None, ui_dist: Path | str | None = None) -> FastAPI:
     path = Path(db_path) if db_path else db.default_db_path()
     db.init_db(path)
     app = FastAPI(title="moshpit", version="0.1.0")
@@ -239,5 +260,9 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
         _project(conn, pid)
         return StreamingResponse(event_stream(app.state.bus, pid, run_id), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    dist = Path(ui_dist) if ui_dist else default_ui_dist()
+    if (dist / "index.html").is_file():  # the built UI, mounted last so it never shadows /v1
+        app.mount("/", SpaFiles(directory=dist, html=True), name="ui")
 
     return app

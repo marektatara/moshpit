@@ -1,0 +1,145 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Link, Navigate, useParams } from 'react-router-dom'
+import { api, type RunEvent } from '../api'
+import { useAsync, useProjectEvents } from '../hooks'
+import { Avatar, Icon, RoleTag, specFor, stateOf } from '../lib/avatar'
+import { useProject } from '../Shell'
+import { Confirm, Empty, ErrorBox, Guard, Loading, PageHead, ago, useAction } from '../ui'
+
+export default function Runs() {
+  const { pid, detail, tick } = useProject()
+  const q = useAsync(() => api.runs(pid!), [pid], tick)
+  if (!pid) return <Navigate to="/" replace />
+  const items = q.data?.items ?? []
+  return (
+    <>
+      <PageHead title="Runs" sub="Sets: every agent session" />
+      <Guard loading={q.loading} error={q.error} what="runs">
+        {items.length === 0 ? (
+          <Empty icon="activity" title="No sets played yet">A run is one agent working on one task. Runs show up here with a live log once you send work to the crew from your move card on the project home.</Empty>
+        ) : (
+          <div className="card" style={{ padding: 6 }}>
+            <table className="t">
+              <thead><tr><th>Run</th><th>Agent</th><th>State</th><th>Mode</th><th className="num">Context</th><th>Started</th></tr></thead>
+              <tbody>
+                {items.map((r) => {
+                  const ag = detail?.agents.find((a) => a.id === r.agent_id)
+                  const role = detail?.roles.find((x) => x.id === ag?.role_id)
+                  const state = r.state || r.status
+                  return (
+                    <tr key={r.id}>
+                      <td><Link to={`/p/${pid}/runs/${encodeURIComponent(r.id)}`}><code>{r.id}</code></Link></td>
+                      <td><div className="row">{ag && <Avatar spec={specFor(role, ag)} size={28} />}<span>{ag?.stage_name ?? r.agent_id}</span>{role && <RoleTag role={role} />}</div></td>
+                      <td><span className={`pill ${state === 'running' ? 'cyan' : state === 'failed' ? 'bad' : state === 'queued' ? 'warn' : ''}`}>{state}{r.position ? ` #${r.position}` : ''}</span></td>
+                      <td>{r.mode ?? ''}</td>
+                      <td className="num">{r.context_used != null ? `${ctxPct(r.context_used)}%` : ''}</td>
+                      <td>{ago(r.started_at)}</td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Guard>
+    </>
+  )
+}
+
+const ctxPct = (u: number) => Math.round(u <= 1 ? u * 100 : u)
+
+function line(e: RunEvent): string {
+  const p = e.payload || {}
+  switch (e.kind) {
+    case 'assistant': return String(p.text ?? '')
+    case 'tool_call': return `${p.name ?? p.tool ?? 'tool'} ${typeof p.input === 'string' ? p.input : p.input ? JSON.stringify(p.input) : ''}`.slice(0, 600)
+    case 'tool_result': return String(p.text ?? p.content ?? p.summary ?? JSON.stringify(p)).slice(0, 600)
+    case 'question': return String(p.question ?? (p.questions ? JSON.stringify(p.questions) : ''))
+    case 'error': return String(p.message ?? p.error ?? JSON.stringify(p))
+    case 'turn_end': return `turn ended${p.reason ? `: ${p.reason}` : ''}`
+    case 'usage': return `usage ${p.context_used != null ? `context ${ctxPct(Number(p.context_used))}%` : JSON.stringify(p)}`.slice(0, 200)
+    default: return JSON.stringify(p).slice(0, 400)
+  }
+}
+
+export function RunView() {
+  const { pid, detail } = useProject()
+  const { rid } = useParams()
+  const [events, setEvents] = useState<RunEvent[]>([])
+  const [follow, setFollow] = useState(true)
+  const [msg, setMsg] = useState('')
+  const [stopAsk, setStopAsk] = useState(false)
+  const act = useAction()
+  const log = useRef<HTMLDivElement>(null)
+  const q = useAsync(() => api.run(pid!, rid!), [pid, rid])
+  useEffect(() => { setEvents(q.data?.events ?? []) }, [q.data])
+  useProjectEvents(pid, (e) => {
+    // run events carry seq and their real kind (assistant, tool_call, ...); project events do not
+    if (e.run_id !== rid || typeof e.seq !== 'number') return
+    const ev: RunEvent = { seq: e.seq, ts: String(e.ts ?? ''), kind: e.kind, payload: e.payload || {} }
+    setEvents((cur) => (cur.some((x) => x.seq === ev.seq) ? cur : [...cur, ev].sort((x, y) => x.seq - y.seq)))
+  }, rid)
+  useEffect(() => { if (follow && log.current) log.current.scrollTop = log.current.scrollHeight }, [events, follow])
+  const run = q.data
+  const ag = detail?.agents.find((a) => a.id === run?.agent_id)
+  const role = detail?.roles.find((x) => x.id === ag?.role_id)
+  const live = run?.status === 'running' || run?.state === 'running' || run?.state === 'waiting'
+  const ctx = useMemo(() => {
+    const u = run?.context_used ?? [...events].reverse().find((e) => e.kind === 'usage' && e.payload?.context_used != null)?.payload.context_used
+    return u == null ? null : ctxPct(Number(u))
+  }, [run, events])
+  if (!pid || !rid) return <Navigate to="/" replace />
+  const send = async () => { const t = msg.trim(); if (!t) return; if (await act.run(() => api.runMessage(pid, rid, t)) !== undefined) setMsg('') }
+  return (
+    <>
+      <PageHead title={`Run ${rid}`} sub={run ? `${run.state ?? run.status}` : ''}>
+        <Link to={`/p/${pid}/runs`} className="btn btn-line btn-sm">All runs</Link>
+      </PageHead>
+      <Guard loading={q.loading && !run} error={q.error} what="the run">
+        {run && (
+          <div className="disc" style={{ gridTemplateColumns: 'minmax(0,8fr) minmax(260px,3fr)' }}>
+            <div className="stack">
+              <div className="runlog" ref={log} tabIndex={0} aria-label="Run log" aria-live="polite" onScroll={(e) => { const t = e.currentTarget; setFollow(t.scrollTop + t.clientHeight >= t.scrollHeight - 30) }}>
+                {events.length === 0 && <div className="muted">No output yet. The log fills as the agent works.</div>}
+                {events.map((e) => <div key={e.seq} className={`ev ${e.kind}`}><span className="k">{e.kind}</span><pre>{line(e)}</pre></div>)}
+              </div>
+              {!follow && <button className="btn btn-line btn-sm" style={{ alignSelf: 'flex-start' }} onClick={() => setFollow(true)}>Jump to latest</button>}
+              <div className="card">
+                <div className="field" style={{ marginBottom: 8 }}>
+                  <label htmlFor="rm">Message to the agent</label>
+                  <textarea id="rm" value={msg} onChange={(e) => setMsg(e.target.value)} rows={2} disabled={!live} placeholder={live ? 'Tell it something. It reads this at its next turn.' : 'The run is not live.'} />
+                </div>
+                <div className="row wrap">
+                  <button className="btn btn-go" disabled={!live || act.busy || !msg.trim()} onClick={send}><Icon name="send" />Send</button>
+                  <button className="btn btn-line" disabled={!live || act.busy} onClick={() => act.run(() => api.runInterrupt(pid, rid)).then(q.reload)} title="Interrupt the current turn, keep the run"><Icon name="pause" />Interrupt</button>
+                  <button className="btn btn-kill" disabled={!live || act.busy} onClick={() => setStopAsk(true)} title="Stop the run"><Icon name="power" />Stop</button>
+                </div>
+                {act.error && <div style={{ marginTop: 8 }}><ErrorBox error={act.error} /></div>}
+              </div>
+            </div>
+            <div className="stack">
+              <div className="card">
+                <div className="row">{ag && <Avatar spec={specFor(role, ag)} size={56} state={stateOf(ag.status)} />}
+                  <div><div className="nm" style={{ font: '700 18px var(--cond)', textTransform: 'uppercase' }}>{ag?.stage_name ?? run.agent_id}</div>{role && <RoleTag role={role} />}</div></div>
+                <dl className="kv" style={{ marginTop: 12 }}>
+                  <dt>State</dt><dd>{run.state ?? run.status}</dd>
+                  <dt>Mode</dt><dd>{run.mode ?? ''}</dd>
+                  <dt>Started</dt><dd>{ago(run.started_at)}</dd>
+                  {run.exit_reason && <><dt>Ended</dt><dd>{run.exit_reason}</dd></>}
+                  <dt>Cost</dt><dd>${((run.cost_estimate_usd_micro ?? 0) / 1e6).toFixed(2)} <span className="muted">estimate</span></dd>
+                </dl>
+              </div>
+              <div className="card">
+                <div className="row" style={{ marginBottom: 6 }}><span className="lbl">Context</span><span className="grow" /><b>{ctx === null ? 'no data' : `${ctx}%`}</b></div>
+                <div className="ctxmeter" role="progressbar" aria-valuenow={ctx ?? 0} aria-valuemin={0} aria-valuemax={100}><i className={(ctx ?? 0) > 80 ? 'hot' : ''} style={{ width: `${ctx ?? 0}%` }} /></div>
+                <p className="muted" style={{ fontSize: 12.5, margin: '8px 0 0' }}>How full the agent's memory is. Near the top it hands off to a fresh session.</p>
+              </div>
+            </div>
+          </div>
+        )}
+        {!run && q.loading && <Loading />}
+      </Guard>
+      {stopAsk && <Confirm danger title="Stop this run?" ok="Stop run" text="The agent stops now. Its work stays in its branch and you can resume the run later." onCancel={() => setStopAsk(false)} onOk={() => { setStopAsk(false); act.run(() => api.runStop(pid!, rid!)).then(q.reload) }} />}
+    </>
+  )
+}

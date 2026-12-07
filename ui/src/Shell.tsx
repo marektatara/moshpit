@@ -1,0 +1,169 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate } from 'react-router-dom'
+import { api, errText, isMissing, type MeterSeat, type MeterWindow, type ProjectDetail } from './api'
+import { useAsync, useProjectEvents } from './hooks'
+import { Icon, Logo, Sprite } from './lib/avatar'
+import { useStore, PHASE_FUN } from './store'
+import { Confirm, Toast } from './ui'
+
+interface ProjectCtx { pid?: string; detail: ProjectDetail | null; detailError: unknown; reload: () => void; tick: number }
+const PC = createContext<ProjectCtx>({ detail: null, detailError: null, reload: () => {}, tick: 0 })
+export const useProject = () => useContext(PC)
+
+const win = (w: MeterWindow | number | null | undefined): { u: number | null; reset?: number | string | null } => {
+  if (w == null) return { u: null }
+  if (typeof w === 'number') return { u: w }
+  return { u: typeof w.utilization === 'number' ? w.utilization : null, reset: w.resets_at }
+}
+const pct = (u: number | null) => (u === null ? null : Math.round(u * 100))
+const resetText = (r?: number | string | null) => {
+  if (!r) return 'unknown'
+  const d = typeof r === 'number' ? new Date(r * 1000) : new Date(r)
+  return Number.isNaN(d.getTime()) ? String(r) : d.toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })
+}
+
+function Meter({ seats }: { seats: MeterSeat[] | null }) {
+  const pick = (k: 'five_hour' | 'seven_day') => {
+    const all = (seats || []).map((s) => win(s[k])).filter((w) => w.u !== null)
+    return all.length ? all.reduce((a, b) => ((b.u as number) > (a.u as number) ? b : a)) : { u: null as number | null, reset: null }
+  }
+  const five = pick('five_hour'), week = pick('seven_day')
+  const f = pct(five.u), w = pct(week.u)
+  const label = seats === null ? 'Plan usage not available' : `Plan usage: ${f ?? 'no data'} percent of the 5-hour window, ${w ?? 'no data'} percent of the week`
+  return (
+    <div className="meter" tabIndex={0} aria-label={label}>
+      <svg width="40" height="40" viewBox="0 0 56 56" aria-hidden="true">
+        <path d="M11.4 44.6 A23 23 0 1 1 44.6 44.6" fill="none" stroke="#0e1016" strokeWidth="6" strokeLinecap="round" />
+        <path d="M11.4 44.6 A23 23 0 1 1 44.6 44.6" fill="none" stroke={(f ?? 0) > 85 ? '#FF5A45' : '#E8B84A'} strokeWidth="4" strokeLinecap="round" pathLength="100" strokeDasharray={`${f ?? 0} 100`} />
+        <circle cx="28" cy="28" r="15" fill="#17171C" stroke="#0e1016" strokeWidth="2" />
+        <text x="28" y="33" textAnchor="middle" fontFamily="Barlow Condensed" fontWeight="700" fontSize="14" fill="#F1E7CF">{f ?? '?'}</text>
+      </svg>
+      <div className="bars">
+        <div><small><span>5 h</span><span>{f === null ? 'n/a' : `${f}%`}</span></small><div className="bar"><i className={(f ?? 0) > 85 ? 'hot' : ''} style={{ width: `${f ?? 0}%` }} /></div></div>
+        <div><small><span>Week</span><span>{w === null ? 'n/a' : `${w}%`}</span></small><div className="bar"><i className={(w ?? 0) > 85 ? 'hot' : ''} style={{ width: `${w ?? 0}%` }} /></div></div>
+      </div>
+      <span className="hc" role="tooltip"><b>Amp volume</b> (plan usage)
+        <dl><dt>5-hour</dt><dd>{f === null ? 'no data yet' : `${f}%`}</dd><dt>Resets</dt><dd>{resetText(five.reset)}</dd><dt>This week</dt><dd>{w === null ? 'no data yet' : `${w}%`}</dd><dt>Resets</dt><dd>{resetText(week.reset)}</dd></dl>
+      </span>
+    </div>
+  )
+}
+
+export default function Shell() {
+  const { theme, toggleTheme, overview, meter, refresh } = useStore()
+  const nav = useNavigate()
+  const loc = useLocation()
+  const m = useMatch('/p/:pid/*')
+  const pid = m?.params.pid
+  const last = (() => { try { return localStorage.getItem('moshpit-last') || undefined } catch { return undefined } })()
+  const navPid = pid || last || overview?.projects[0]?.id
+  const [tick, setTick] = useState(0)
+  const detail = useAsync(() => (pid ? api.project(pid) : Promise.resolve(null)), [pid], tick)
+  useProjectEvents(pid, useCallback(() => { setTick((t) => t + 1); refresh() }, [refresh]))
+  useEffect(() => { if (pid) try { localStorage.setItem('moshpit-last', pid) } catch { /* ignore */ } }, [pid])
+
+  const [killAsk, setKillAsk] = useState(false)
+  const [toast, setToast] = useState<{ text: string; kind: 'ok' | 'err' } | null>(null)
+  const ov = overview?.projects.find((p) => p.id === pid)
+  const totalRunning = overview ? overview.projects.reduce((n, p) => n + p.agents_running, 0) : 0
+  const running = ov?.agents_running ?? detail.data?.agents.filter((a) => a.status === 'running').length ?? 0
+
+  const kill = async () => {
+    setKillAsk(false)
+    let stopped = 0
+    const errs: string[] = []
+    for (const p of overview?.projects || []) {
+      try {
+        const { items } = await api.runs(p.id)
+        for (const r of items.filter((x) => x.status === 'running' || x.status === 'queued')) {
+          try { await api.runStop(p.id, r.id); stopped++ } catch (e) { errs.push(errText(e)) }
+        }
+      } catch (e) { if (!isMissing(e)) errs.push(errText(e)) }
+    }
+    setToast(errs.length ? { kind: 'err', text: `Stopped ${stopped} runs. Problems: ${errs[0]}` } : { kind: 'ok', text: stopped ? `Amps off. Stopped ${stopped} run${stopped === 1 ? '' : 's'}.` : 'Nothing was running.' })
+    refresh(); setTick((t) => t + 1)
+  }
+
+  const ctx = useMemo<ProjectCtx>(() => ({ pid, detail: detail.data, detailError: detail.error, reload: detail.reload, tick }), [pid, detail.data, detail.error, detail.reload, tick])
+  const d = detail.data
+  const approvalsCount = ov?.pending_approvals ?? 0
+  const base = navPid ? `/p/${navPid}` : '/'
+  const phaseName = d ? d.phases.find((p) => p.id === d.current_phase)?.name ?? d.current_phase : ov?.phase
+
+  const links: [string, string, string, string, string?][] = [
+    ['', 'home', 'Home', 'Project home'],
+    ['approvals', 'ticket', 'Approvals', 'Backstage passes'],
+    ['discovery', 'msg', 'Discovery', 'Soundcheck'],
+    ['design', 'image', 'Design', 'Album art'],
+    ['crew', 'users', 'Crew', 'The band'],
+    ['runs', 'activity', 'Runs', 'Sets'],
+    ['gates', 'sliders', 'Gates', 'Crowd control'],
+    ['audit', 'scroll', 'Audit', 'The paper trail'],
+  ]
+
+  return (
+    <PC.Provider value={ctx}>
+      <Sprite />
+      <div className="app">
+        <aside className="side" aria-label="Main">
+          <Link to="/" className="brand" aria-label="moshpit, all projects"><Logo width={200} /></Link>
+          <div>
+            <h4>Projects <span title="Switch project">(tour dates)</span></h4>
+            <div className="projs">
+              <NavLink to="/" end className={({ isActive }) => `proj-i ${isActive ? 'on' : ''}`}><Icon name="home2" /><span className="nm">All projects</span></NavLink>
+              {overview?.projects.map((p) => (
+                <NavLink key={p.id} to={`/p/${p.id}`} className={() => `proj-i ${p.id === pid ? 'on' : ''}`} title={`${p.name}: ${p.pending_approvals} waiting for you`}>
+                  <span className="nm">{p.name}</span>
+                  {p.pending_approvals > 0 ? <span className="badge" aria-label={`${p.pending_approvals} approvals waiting`}>{p.pending_approvals}</span> : <span className="badge quiet" aria-label="no approvals waiting">0</span>}
+                </NavLink>
+              ))}
+              <Link to="/new" className="proj-i" style={{ color: 'var(--text-2)' }}><Icon name="plus" /><span className="nm">New project</span></Link>
+            </div>
+          </div>
+          <nav className="nav" aria-label={navPid ? `Project ${navPid}` : 'Project'}>
+            <h4>{navPid ? overview?.projects.find((p) => p.id === navPid)?.name ?? navPid : 'No project yet'}</h4>
+            {links.map(([to, icon, label, fun]) => (
+              <NavLink key={to} to={to ? `${base}/${to}` : base} end={!to} title={`${label} (${fun})`}
+                className={({ isActive }) => (navPid && (to ? isActive : loc.pathname === base) ? 'on' : '')}
+                onClick={(e) => { if (!navPid) { e.preventDefault(); nav('/new') } }}>
+                <Icon name={icon} />{label}
+                {to === 'approvals' && approvalsCount > 0 && <span className="badge">{approvalsCount}</span>}
+              </NavLink>
+            ))}
+          </nav>
+          <div className="grow" />
+          <div className="foot">Full metal control room.<br />Local only, 127.0.0.1.</div>
+        </aside>
+
+        <div className="main" style={{ minWidth: 0 }}>
+          <header className="top">
+            <span className="ttl">{d?.name ?? (loc.pathname === '/new' ? 'New project' : 'All projects')}</span>
+            {d && <span className="chip" tabIndex={0} title={`${PHASE_FUN[d.current_phase] ?? ''} (${phaseName})`}><Icon name="map" />{phaseName}
+              <span className="hc" role="tooltip"><b>{PHASE_FUN[d.current_phase] ?? phaseName}</b><br />Current phase: {phaseName}.</span></span>}
+            {d && (
+              <Link to={`/p/${pid}/gates`} className={`chip ${d.autonomy === 'autonomous' ? 'gold' : ''}`} title={d.autonomy === 'autonomous' ? 'Let it rip: autonomous. The lead agent decides most gates.' : 'Crowd control: supervised. You decide the gates.'}>
+                <Icon name={d.autonomy === 'autonomous' ? 'flame' : 'lock'} />{d.autonomy === 'autonomous' ? 'Let it rip' : 'Crowd control'}
+              </Link>
+            )}
+            <span className={`chip ${running ? 'live' : ''}`} title="Agents running now"><Icon name="zap" />{running} agent{running === 1 ? '' : 's'} running</span>
+            <span className="grow" />
+            <Meter seats={meter} />
+            <button className="btn btn-kill btn-sm" onClick={() => setKillAsk(true)} title="Pause all: stop every live run in every project" disabled={!overview}>
+              <Icon name="power" />Kill the amps
+            </button>
+            <div className="seg2" role="group" aria-label="Theme">
+              <button aria-pressed={theme === 'neon'} onClick={() => theme !== 'neon' && toggleTheme()}><Icon name="zap" />Stage</button>
+              <button aria-pressed={theme === 'jacket'} onClick={() => theme !== 'jacket' && toggleTheme()}><Icon name="needle" />Jacket</button>
+            </div>
+          </header>
+          <main className="content"><Outlet /></main>
+        </div>
+      </div>
+      {killAsk && (
+        <Confirm danger title="Kill the amps?" ok="Stop all runs" onOk={kill} onCancel={() => setKillAsk(false)}
+          text={<>This stops every live and queued run in every project ({totalRunning} agent{totalRunning === 1 ? '' : 's'} running now). Work in progress is saved in its branch. You can start runs again later.</>} />
+      )}
+      {toast && <Toast text={toast.text} kind={toast.kind} onDone={() => setToast(null)} />}
+    </PC.Provider>
+  )
+}
