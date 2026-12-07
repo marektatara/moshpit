@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from moshpit import audit, db
+from moshpit.digest import lead_prompt
 from moshpit.events import EventBus, append_run_event
 from moshpit.gates import tasks as gate_tasks
 from moshpit.gates.errors import GateError
@@ -114,7 +115,7 @@ class _Entry:
 class _Live:
     entry: _Entry
     role_id: str
-    task_id: str
+    task_id: str | None  # the lead agent has no task
     setup: dict
     spec: RunSpec
     seat_key: str
@@ -218,6 +219,41 @@ class RunManager:
         entry = self._entry(project_id, agent_id, run_id, prompt or build_prompt(task), task, lead, agent)
         return await self._enqueue(entry, setup["mode"])
 
+    async def start_lead(self, project_id: str, prompt: str | None = None) -> dict:
+        """Start the lead agent: a long-lived run without a task. Its first prompt is the project digest."""
+        with self._db() as c:
+            project = c.execute("SELECT * FROM project WHERE id = ?", (project_id,)).fetchone()
+            if not project:
+                raise RunError(404, "PROJECT_NOT_FOUND", f"project '{project_id}' not found")
+            row = c.execute("SELECT id FROM agent WHERE project_id = ? AND role_id = ? AND def_status = 'active'"
+                            " ORDER BY id LIMIT 1", (project_id, project["lead_role"])).fetchone()
+            if not row:
+                raise RunError(404, "NO_LEAD_AGENT", "the project has no active lead agent")
+            agent_id = row["id"]
+            self._check_free(project_id, agent_id)
+            c.execute("UPDATE agent SET task_id = NULL WHERE project_id = ? AND id = ?", (project_id, agent_id))
+            _, agent, _, role = self._load(c, project_id, agent_id, None)
+            run_id = f"{agent_id}.{db.next_id(c, project_id, 'run:' + agent_id)}"
+            text = prompt or lead_prompt(c, project_id)
+            c.commit()
+        entry = self._entry(project_id, agent_id, run_id, text, None, True, agent)
+        return await self._enqueue(entry, resolve_setup(role, agent)["mode"])
+
+    def lead_runs(self, project_id: str | None = None) -> list[tuple[str, str]]:
+        """(project id, run id) of live lead sessions, of one project or of all."""
+        return [k for k, v in self.live.items() if v.lead and (project_id is None or k[0] == project_id)]
+
+    async def request_handoff(self, pid: str, run_id: str) -> None:
+        """Ask a run to write its handoff note now. At the turn end it stops and a fresh session starts."""
+        lv = self._live(pid, run_id)
+        if lv.handoff_wanted:
+            return
+        lv.handoff_wanted, lv.handoff_attempts = True, 0
+        self._event(lv, None, "system", {"event": "handoff_requested", "reason": "requested"})
+        if not lv.turn_active:
+            lv.handoff_attempts = 1
+            await self._send(lv, HANDOFF_PROMPT)
+
     async def resume_run(self, project_id: str, run_id: str, prompt: str | None = None) -> dict:
         """New run on the session of an ended run (same worktree). Goes first in the queue."""
         with self._db() as c:
@@ -249,10 +285,10 @@ class RunManager:
             raise RunError(409, "AGENT_NOT_ACTIVE", f"agent '{agent_id}' is {agent['def_status']}")
         role = c.execute("SELECT * FROM role WHERE project_id = ? AND id = ?", (pid, agent["role_id"])).fetchone()
         tid = task_id or agent["task_id"]
-        task = c.execute("SELECT * FROM task WHERE project_id = ? AND id = ?", (pid, tid)).fetchone()
-        if not task:
+        task = c.execute("SELECT * FROM task WHERE project_id = ? AND id = ?", (pid, tid)).fetchone() if tid else None
+        if not task and role["id"] != project["lead_role"]:  # only the lead agent can run without a task
             raise RunError(404, "TASK_NOT_FOUND", f"task '{tid}' not found")
-        agent, role, task = dict(agent), dict(role), dict(task)
+        agent, role, task = dict(agent), dict(role), dict(task) if task else None
         if resolve_setup(role, agent)["worker"] != "claude":
             raise RunError(422, "WORKER_UNSUPPORTED", "only the claude worker is available")
         return dict(project), agent, task, role
@@ -289,8 +325,9 @@ class RunManager:
         self._seq += 1
         with self._db() as c:
             row = c.execute("SELECT created_at, rowid FROM task WHERE project_id = ? AND id = ?",
-                            (pid, task["id"])).fetchone()
-        return _Entry(pid, agent_id, run_id, prompt, lead=lead, task_created=(row["created_at"], row["rowid"]),
+                            (pid, task["id"] if task else None)).fetchone()
+        created = (row["created_at"], row["rowid"]) if row else ("", 0)
+        return _Entry(pid, agent_id, run_id, prompt, lead=lead, task_created=created,
                       seq=self._seq,
                       seat_key=agent["seat_user_id"] or "default")
 
@@ -381,11 +418,13 @@ class RunManager:
                 self._fail_start(e, "auth", f"seat login failed: {st.detail}")
                 return
         extra = self._named_servers(repo, setup["mcp_servers"])
-        live = _Live(e, role["id"], task["id"], setup, None, e.seat_key, e.lead)  # type: ignore[arg-type]
+        live = _Live(e, role["id"], task["id"] if task else None, setup, None, e.seat_key,  # type: ignore[arg-type]
+                     e.lead)
         tools = _Tools(self, live)
         budget = setup["budget"]
         live.spec = RunSpec(
-            run_id=e.run_id, agent_id=e.agent_id, workdir=task["worktree_path"], prompt=e.prompt,
+            run_id=e.run_id, agent_id=e.agent_id, prompt=e.prompt,
+            workdir=task["worktree_path"] if task else project["repo_path"],
             system_append="\n\n".join([role["prompt"], agent["prompt_additions"], *rules]).strip() + RULES_FOOTER,
             model=setup["model"], mode=setup["mode"],
             allowed_tools=list(setup["tools"].get("allow", [])), disallowed_tools=list(setup["tools"].get("deny", [])),
@@ -636,8 +675,9 @@ class RunManager:
 
     async def _handoff_run(self, live: _Live) -> None:
         with self._db() as c:
-            task = dict(c.execute("SELECT * FROM task WHERE project_id = ? AND id = ?",
-                                  (live.project_id, live.task_id)).fetchone())
+            row = c.execute("SELECT * FROM task WHERE project_id = ? AND id = ?",
+                            (live.project_id, live.task_id)).fetchone() if live.task_id else None
+            task = dict(row) if row else None
             agent = dict(c.execute("SELECT * FROM agent WHERE project_id = ? AND id = ?",
                                    (live.project_id, live.agent_id)).fetchone())
             sessions, rid = 1, live.run_id
@@ -647,7 +687,7 @@ class RunManager:
                 if not r or not r["handoff_from"]:
                     break
                 sessions, rid = sessions + 1, r["handoff_from"]
-        if sessions >= live.setup["context"]["max_sessions_per_task"]:
+        if task and sessions >= live.setup["context"]["max_sessions_per_task"]:
             self._set_agent(live.project_id, live.agent_id, status="stuck", step="task too big")
             d = await self._ask_gate(live, "stuck", {"reason": "task too big", "sessions": sessions}, {})
             if not d.allow:
@@ -657,8 +697,12 @@ class RunManager:
         with self._db() as c:
             n = db.next_id(c, live.project_id, "run:" + live.agent_id)
             c.commit()
-        e = self._entry(live.project_id, live.agent_id, f"{live.agent_id}.{n}", build_prompt(task, note), task,
-                        live.lead, agent)
+        if task:
+            prompt = build_prompt(task, note)
+        else:  # the lead: a fresh digest plus its own note
+            with self._db() as c:
+                prompt = lead_prompt(c, live.project_id, note)
+        e = self._entry(live.project_id, live.agent_id, f"{live.agent_id}.{n}", prompt, task, live.lead, agent)
         e.handoff_from, e.handoff_note_ref, e.resuming = live.run_id, live.note_path, True
         self._event(live, None, "system", {"event": "handoff", "to": e.run_id, "note": live.note_path})
         await self._enqueue(e, live.setup["mode"])
@@ -790,7 +834,7 @@ class _Tools:
             raise ValueError("the note is empty")
         if words > HANDOFF_MAX_WORDS:
             raise ValueError(f"the note has {words} words; the limit is {HANDOFF_MAX_WORDS}. Shorten it.")
-        path = self.m.data_dir / "handoff" / self.lv.task_id / f"{self.lv.run_id}.md"
+        path = self.m.data_dir / "handoff" / (self.lv.task_id or f"lead-{self.lv.project_id}") / f"{self.lv.run_id}.md"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(note)
         self.lv.note_path = str(path)
@@ -801,6 +845,8 @@ class _Tools:
         lv = self.lv
         lv.done = True
         self.m._event(lv, None, "system", {"event": "done", "summary": summary, "commits": commits})
+        if not lv.task_id:
+            return "ok. Stop now."
         with self.m._db() as c:
             try:
                 gate_tasks.transition(c, self.m.bus, lv.project_id, lv.task_id, "review",

@@ -6,6 +6,7 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from moshpit.lead import LeadAgent
 from moshpit.runs.manager import RunError, RunManager
 from moshpit.workers.base import UnwiredGate
 from moshpit.workers.claude import ClaudeAdapter
@@ -65,6 +66,18 @@ async def resume(pid: str, rid: str, request: Request, body: ResumeRun | None = 
     return await _mgr(request).resume_run(pid, rid, body.prompt if body else None)
 
 
+@router.post("/projects/{pid}/lead", status_code=201)
+async def start_lead(pid: str, request: Request):
+    """Start the lead agent (a long-lived run with the project digest as its first prompt), if not running."""
+    run_id, started = await request.app.state.lead.ensure(pid)
+    return {"run_id": run_id, "started": started}
+
+
+@router.get("/projects/{pid}/lead/digest")
+async def lead_digest(pid: str, request: Request):
+    return {"digest": request.app.state.lead.digest(pid)}
+
+
 @router.get("/projects/{pid}/queue")
 async def queue(pid: str, request: Request):
     return {"items": _mgr(request).queued()}
@@ -76,12 +89,16 @@ async def meter(request: Request):
     return {"seats": _mgr(request).meter()}
 
 
-def install(app: FastAPI, adapter=None, gate=None, data_dir: Path | None = None, **manager_kw) -> RunManager:
-    """Add the run routes. Wiring point for the gate engine: pass `gate` (a GateClient)."""
+def install(app: FastAPI, adapter=None, gate=None, data_dir: Path | None = None, lead_auto: bool = False,
+            **manager_kw) -> RunManager:
+    """Add the run routes. `gate` is a GateClient (default: app.state.gate_client, the real gate engine).
+    `lead_auto`: start the lead agent on demand when an approval goes to the lead."""
     mgr = RunManager(app.state.db_path, app.state.bus, adapter or ClaudeAdapter(),
                      gate or getattr(app.state, "gate_client", None) or UnwiredGate(),
                      data_dir or Path.home() / ".moshpit", **manager_kw)
     app.state.runs = mgr
+    app.state.lead = lead = LeadAgent(lambda: app.state.runs, app.state.db_path, app.state.bus,
+                                      auto_start=lead_auto)
     mgr.recover()
 
     @app.exception_handler(RunError)
@@ -89,7 +106,12 @@ def install(app: FastAPI, adapter=None, gate=None, data_dir: Path | None = None,
         return JSONResponse({"error": {"code": e.code, "message": e.message, "details": []}},
                             status_code=e.status)
 
-    app.router.on_shutdown.append(mgr.stop_all)
+    app.router.on_startup.append(lead.start)
+    app.router.on_shutdown.append(lead.stop)
+    async def stop_runs() -> None:
+        await app.state.runs.stop_all()
+
+    app.router.on_shutdown.append(stop_runs)
 
     app.include_router(router)
     return mgr

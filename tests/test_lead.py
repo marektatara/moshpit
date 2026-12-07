@@ -1,0 +1,278 @@
+"""Lead agent: digest, approval messages, decide and escalate, daily handoff. Fake SDK, real gate engine."""
+
+import asyncio
+import json
+import re
+import time
+
+import pytest
+from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
+
+from moshpit import db
+from moshpit.digest import build_digest
+from moshpit.gates import approvals
+from moshpit.gates.autonomy import set_autonomy
+from moshpit.gates.client import EngineGate
+from moshpit.gates.errors import GateError
+from moshpit.lead import LeadAgent
+from moshpit.runs.manager import HANDOFF_PROMPT
+from tests.fakes import init_msg, result_msg
+from tests.run_env import Env
+
+
+@pytest.fixture
+def env(tmp_path, repo, monkeypatch):
+    e = Env(tmp_path, repo, monkeypatch)
+    e.mgr.gate = EngineGate(e.db_path, e.bus)
+    yield e
+    e.close()
+
+
+def tools_of(client):
+    return client.options.mcp_servers["moshpit"]["tools"]
+
+
+class Crew:
+    """Scripted behavior for the lead (A-01) and a backend dev (A-05), told apart by their first prompt."""
+
+    def __init__(self, env, lead_reason="dry run, safe", lead_action="decide"):
+        self.env, self.reason, self.action = env, lead_reason, lead_action
+        self.lead_prompts: list[str] = []
+        self.worker_results: list = []
+        self.lead_out: list = []
+        env.sdk.behavior = self.behavior
+
+    async def behavior(self, client, text):
+        yield init_msg()
+        t = tools_of(client)
+        if text == HANDOFF_PROMPT:
+            await t.handoff("Lead note: AP-9 was escalated, watch T-1.")
+        elif text.startswith("You are the lead agent") or text.startswith("Approval waiting"):
+            self.lead_prompts.append(text)
+            ids = re.findall(r"AP-\d+", text.split("Decide with")[0])
+            if text.startswith("Approval waiting") and ids:
+                if self.action == "decide":
+                    self.lead_out.append(await t.decide(ids[0], "approve", self.reason))
+                else:
+                    self.lead_out.append(await t.escalate(ids[0], self.reason))
+        elif text.startswith("Task"):
+            self.worker_results.append(await client.call_tool_gate("Bash", {"command": "npm publish"}))
+        yield result_msg()
+
+
+def lead_agent(env, **kw):
+    kw.setdefault("poll_s", 0.01)
+    return LeadAgent(lambda: env.mgr, env.db_path, env.bus, **kw)
+
+
+def approvals_of(env):
+    return env.q("SELECT * FROM approval WHERE project_id = 'demo' ORDER BY rowid")
+
+
+# digest ------------------------------------------------------------------------------------------
+
+def test_digest_has_phase_open_lead_approvals_tasks_stuck_and_audit(env):
+    set_autonomy(env.conn, env.bus, "demo", "autonomous", actor_id="t")
+    t1, t2 = env.task("Build api", "building"), env.task("Fix bug", "stuck")
+    r = approvals.raise_gate(env.conn, env.bus, "demo", "risky", "Allow Bash(npm publish)", agent_id="A-05",
+                             role="backend-dev", action="Bash(npm publish)", task_id=t1,
+                             payload={"tool": "Bash", "input": {"command": "npm publish"}})
+    assert r.approval["mode"] == "lead"
+    env.conn.execute("UPDATE agent SET status = 'stuck', step = 'task too big' WHERE project_id='demo' AND id='A-06'")
+    env.conn.commit()
+    d = build_digest(env.conn, "demo")
+    assert "Phase: intake. Autonomy: autonomous." in d
+    assert "## Approvals waiting for you (lead)" in d and "AP-1 [risky] Allow Bash(npm publish)" in d
+    assert "from A-05 (Garage Gus, backend-dev)" in d and f"task {t1} (Build api)" in d and "npm publish" in d
+    assert "building 1" in d and "stuck 1" in d and f"- {t1} [building] Build api" in d
+    assert f"task {t2} is stuck: Fix bug" in d and "agent A-06 (Neon Nina) is stuck: task too big" in d
+    assert "## Recent audit" in d and "changed autonomy" in d
+
+
+def test_digest_with_nothing_open_and_unknown_project(env):
+    d = build_digest(env.conn, "demo")
+    assert "- none" in d and "no tasks" in d and "- nothing" in d
+    with pytest.raises(KeyError):
+        build_digest(env.conn, "nope")
+
+
+# exit check: autonomous -> lead decides with a reason, supervised -> human decides ------------------
+
+def test_autonomous_the_lead_decides_with_a_reason(env):
+    crew = Crew(env)
+    set_autonomy(env.conn, env.bus, "demo", "autonomous", actor_id="t")
+    tid = env.task()
+
+    async def go():
+        lead = lead_agent(env)
+        await lead.start()
+        run_id, started = await lead.ensure("demo")
+        assert started and run_id == "A-01.1"
+        await env.until(lambda: crew.lead_prompts)
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: crew.worker_results)
+        await lead.stop()
+        await env.mgr.stop_all()
+
+    asyncio.run(go())
+    [ap] = approvals_of(env)
+    assert ap["mode"] == "lead" and ap["configured_mode"] == "human" and ap["status"] == "approved"
+    assert ap["decider_kind"] == "lead" and ap["decided_by"] == "A-01" and ap["decision_note"] == "dry run, safe"
+    assert isinstance(crew.worker_results[0], PermissionResultAllow)
+    # the lead got the digest first, then a short message with the approval context
+    assert crew.lead_prompts[0].startswith("You are the lead agent") and "# Project digest" in crew.lead_prompts[0]
+    msg = crew.lead_prompts[1]
+    assert "Approval waiting for you: AP-1 [risky] Allow Bash(npm publish)" in msg and "A-05" in msg
+    assert len(msg.splitlines()) <= 3 and "moshpit_decide" in msg and "moshpit_escalate" in msg
+    assert json.loads(crew.lead_out[0])["status"] == "approved"
+
+
+def test_supervised_a_human_decides_and_the_lead_is_not_asked(env):
+    crew = Crew(env)
+    tid = env.task()
+
+    async def go():
+        lead = lead_agent(env)
+        await lead.start()
+        await lead.ensure("demo")
+        await env.until(lambda: crew.lead_prompts)
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: approvals_of(env))
+        await env.settle()
+        assert not crew.worker_results  # held at the gate
+        [ap] = approvals_of(env)
+        assert ap["mode"] == "human" and len(crew.lead_prompts) == 1
+        with pytest.raises(GateError) as e:  # the lead cannot decide a human approval
+            await env.mgr.gate.decide(ap["id"], "approve", "mine now", "A-01", project_id="demo")
+        assert e.value.code == "NOT_LEAD_MODE"
+        approvals.decide(env.conn, env.bus, "demo", ap["id"], "approve", decider_kind="human", decider_id="marek")
+        await env.until(lambda: crew.worker_results)
+        await lead.stop()
+        await env.mgr.stop_all()
+
+    asyncio.run(go())
+    [ap] = approvals_of(env)
+    assert ap["decider_kind"] == "human" and ap["decided_by"] == "marek"
+    assert isinstance(crew.worker_results[0], PermissionResultAllow)
+    assert len(crew.lead_prompts) == 1
+
+
+def test_lead_escalates_and_the_human_decides(env):
+    crew = Crew(env, lead_reason="unsure about publishing, I suggest no", lead_action="escalate")
+    set_autonomy(env.conn, env.bus, "demo", "autonomous", actor_id="t")
+    tid = env.task()
+
+    async def go():
+        lead = lead_agent(env)
+        await lead.start()
+        await lead.ensure("demo")
+        await env.until(lambda: crew.lead_prompts)
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: crew.lead_out)
+        [ap] = approvals_of(env)
+        assert ap["escalated"] == 1 and ap["mode"] == "human" and ap["status"] == "open"
+        assert ap["decision_note"] == "unsure about publishing, I suggest no"
+        approvals.decide(env.conn, env.bus, "demo", ap["id"], "reject", decider_kind="human", decider_id="marek",
+                         note="agreed")
+        await env.until(lambda: crew.worker_results)
+        await lead.stop()
+        await env.mgr.stop_all()
+
+    asyncio.run(go())
+    assert isinstance(crew.worker_results[0], PermissionResultDeny) and crew.worker_results[0].message == "agreed"
+
+
+# on demand start, messages while busy ----------------------------------------------------------------
+
+def test_auto_start_lead_on_demand_with_the_approval_in_its_digest(env):
+    crew = Crew(env)
+    set_autonomy(env.conn, env.bus, "demo", "autonomous", actor_id="t")
+    tid = env.task()
+
+    async def go():
+        lead = lead_agent(env, auto_start=True)
+        await lead.start()
+        assert env.mgr.lead_runs("demo") == []
+        await env.mgr.start_run("demo", "A-05", tid)  # no lead is running yet
+        await env.until(lambda: crew.worker_results == [] and crew.lead_prompts)
+        assert "AP-1 [risky]" in crew.lead_prompts[0]  # the digest lists the open approval
+        approvals.decide(env.conn, env.bus, "demo", "AP-1", "reject", decider_kind="human", decider_id="m")
+        await env.until(lambda: crew.worker_results)
+        await lead.stop()
+        await env.mgr.stop_all()
+
+    asyncio.run(go())
+    assert len(crew.lead_prompts) == 1
+
+
+def test_not_started_without_auto_start(env):
+    crew = Crew(env)
+    set_autonomy(env.conn, env.bus, "demo", "autonomous", actor_id="t")
+    tid = env.task()
+
+    async def go():
+        lead = lead_agent(env)
+        await lead.start()
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: approvals_of(env))
+        await env.settle(100)
+        assert env.mgr.lead_runs() == []
+        approvals.decide(env.conn, env.bus, "demo", "AP-1", "reject", decider_kind="human", decider_id="m")
+        await env.until(lambda: crew.worker_results)
+        await lead.stop()
+        await env.mgr.stop_all()
+
+    asyncio.run(go())
+
+
+def test_lead_run_has_no_task_and_runs_in_the_repo(env):
+    Crew(env)
+
+    async def go():
+        await lead_agent(env).ensure("demo")
+        await env.until(lambda: env.sdk.clients)
+        await env.mgr.stop_all()
+
+    asyncio.run(go())
+    assert env.client(0).options.cwd == str(env.repo)
+    assert env.agent("A-01")["task_id"] is None
+
+
+# handoff -------------------------------------------------------------------------------------------
+
+def test_daily_handoff_starts_a_fresh_lead_with_digest_and_note(env):
+    crew = Crew(env)
+
+    async def go():
+        lead = lead_agent(env, clock=lambda: time.time() + 25 * 3600)
+        await lead.ensure("demo")
+        await env.until(lambda: crew.lead_prompts)
+        assert await LeadAgent(lambda: env.mgr, env.db_path, env.bus).tick() == []  # not a day old yet
+        assert await lead.tick() == ["A-01.1"]
+        await env.until(lambda: len(crew.lead_prompts) == 2)
+        await env.settle()
+        await env.mgr.stop_all()
+
+    asyncio.run(go())
+    first, second = env.run("A-01.1"), env.run("A-01.2")
+    assert first["exit_reason"] == "handoff" and second["handoff_from"] == "A-01.1"
+    p = crew.lead_prompts[1]
+    assert p.startswith("You are the lead agent") and "# Project digest" in p
+    assert "Handoff note from your previous session" in p and "AP-9 was escalated" in p
+
+
+def test_context_threshold_hands_the_lead_over_too(env):
+    crew = Crew(env)
+    env.sdk.contexts = [{"totalTokens": 80000, "maxTokens": 100000}, {"totalTokens": 80000, "maxTokens": 100000},
+                        {"totalTokens": 5000, "maxTokens": 100000}]
+
+    async def go():
+        await lead_agent(env).ensure("demo")
+        await env.until(lambda: len(crew.lead_prompts) == 2)
+        await env.settle()
+        await env.mgr.stop_all()
+
+    asyncio.run(go())
+    assert env.run("A-01.1")["exit_reason"] == "handoff"
+    assert "AP-9 was escalated" in crew.lead_prompts[1] and "# Project digest" in crew.lead_prompts[1]
+    assert db.connect(env.db_path).execute("SELECT COUNT(*) FROM run WHERE agent_id = 'A-01'").fetchone()[0] == 2

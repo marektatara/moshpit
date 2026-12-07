@@ -1,0 +1,121 @@
+"""The lead agent's project digest and messages (docs/spec/worker-adapter.md, Context management).
+
+The digest is built from the database. The lead's memory lives here, not in its session.
+"""
+
+import json
+import sqlite3
+
+from moshpit import audit, db
+
+LEAD_INTRO = (
+    "You are the lead agent of this project. Below is the current project digest. "
+    "Approvals marked 'waiting for you' are yours to settle: call moshpit_decide with approve or reject and a "
+    "short reason, or call moshpit_escalate with your recommendation when a human should decide. "
+    "You cannot decide your own requests, deny rules, or budget raises above the cap. "
+    "When nothing is waiting, say so in one line and stop. New approvals reach you as short messages."
+)
+TASK_LIMIT = 30
+AUDIT_LIMIT = 15
+DECISION_LIMIT = 5
+PAYLOAD_LIMIT = 400
+
+
+def _short(value, limit: int) -> str:
+    text = value if isinstance(value, str) else json.dumps(value, default=str)
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _who(conn, pid: str, agent_id: str | None) -> str:
+    if not agent_id:
+        return "moshpit"
+    row = conn.execute("SELECT stage_name, role_id FROM agent WHERE project_id = ? AND id = ?",
+                       (pid, agent_id)).fetchone()
+    return f"{agent_id} ({row['stage_name']}, {row['role_id']})" if row else agent_id
+
+
+def _approval_line(conn, a: sqlite3.Row) -> str:
+    pid = a["project_id"]
+    parts = [f"{a['id']} [{a['gate']}] {a['title']}", f"from {_who(conn, pid, a['agent_id'])}"]
+    if a["task_id"]:
+        t = conn.execute("SELECT title FROM task WHERE project_id = ? AND id = ?", (pid, a["task_id"])).fetchone()
+        parts.append(f"task {a['task_id']}" + (f" ({t['title']})" if t else ""))
+    parts.append(f"raised {a['created_at']}")
+    payload = json.loads(a["payload"] or "{}")
+    if payload:
+        parts.append("context: " + _short(payload, PAYLOAD_LIMIT))
+    return " | ".join(parts)
+
+
+def approval_message(conn: sqlite3.Connection, project_id: str, approval_id: str) -> str:
+    """The short message sent to a running lead when an approval is set to be decided by the lead."""
+    a = conn.execute("SELECT * FROM approval WHERE project_id = ? AND id = ?", (project_id, approval_id)).fetchone()
+    return (f"Approval waiting for you: {_approval_line(conn, a)}\n"
+            f"Decide with moshpit_decide({approval_id}, approve or reject, reason), "
+            f"or moshpit_escalate({approval_id}, recommendation).")
+
+
+def build_digest(conn: sqlite3.Connection, project_id: str) -> str:
+    """Phase, approvals waiting for the lead, tasks by state, stuck runs, recent audit."""
+    p = conn.execute("SELECT * FROM project WHERE id = ?", (project_id,)).fetchone()
+    if not p:
+        raise KeyError(project_id)
+    out = [f"# Project digest: {p['name']} ({p['id']})", f"As of {db.now()}.",
+           f"Phase: {p['current_phase']}. Autonomy: {p['autonomy']}."]
+
+    rows = conn.execute("SELECT * FROM approval WHERE project_id = ? AND status = 'open' ORDER BY rowid",
+                        (project_id,)).fetchall()
+    mine = [a for a in rows if a["mode"] == "lead"]
+    human = [a for a in rows if a["mode"] != "lead"]
+    out += ["", "## Approvals waiting for you (lead)"]
+    out += [f"- {_approval_line(conn, a)}" for a in mine] or ["- none"]
+    if human:
+        out += ["", f"## Approvals waiting for the human ({len(human)})"]
+        out += [f"- {a['id']} [{a['gate']}] {a['title']}" for a in human]
+
+    counts = {r["status"]: r["n"] for r in conn.execute(
+        "SELECT status, COUNT(*) AS n FROM task WHERE project_id = ? GROUP BY status", (project_id,))}
+    out += ["", "## Tasks by state", ", ".join(f"{k} {v}" for k, v in counts.items()) or "no tasks"]
+    open_tasks = conn.execute(
+        "SELECT id, title, status, agent_id FROM task WHERE project_id = ? AND status NOT IN ('done','cancelled')"
+        " ORDER BY rowid LIMIT ?", (project_id, TASK_LIMIT)).fetchall()
+    out += [f"- {t['id']} [{t['status']}] {t['title']}" + (f" (agent {t['agent_id']})" if t["agent_id"] else "")
+            for t in open_tasks]
+
+    stuck_tasks = [t for t in open_tasks if t["status"] == "stuck"]
+    stuck_agents = conn.execute(
+        "SELECT id, stage_name, status, step FROM agent WHERE project_id = ? AND status IN ('stuck','failed','paused')"
+        " ORDER BY id", (project_id,)).fetchall()
+    bad_runs = conn.execute(
+        "SELECT id, agent_id, status, exit_reason FROM run WHERE project_id = ? AND status IN ('failed','interrupted')"
+        " ORDER BY rowid DESC LIMIT 5", (project_id,)).fetchall()
+    out += ["", "## Stuck"]
+    out += [f"- task {t['id']} is stuck: {t['title']}" for t in stuck_tasks]
+    out += [f"- agent {a['id']} ({a['stage_name']}) is {a['status']}" + (f": {a['step']}" if a["step"] else "")
+            for a in stuck_agents]
+    out += [f"- run {r['id']} {r['status']} ({r['exit_reason'] or 'no reason'})" for r in bad_runs]
+    if not (stuck_tasks or stuck_agents or bad_runs):
+        out.append("- nothing")
+
+    decided = conn.execute(
+        "SELECT * FROM approval WHERE project_id = ? AND decided_by IS NOT NULL AND decider_kind IN ('lead','human')"
+        " ORDER BY rowid DESC LIMIT ?", (project_id, DECISION_LIMIT)).fetchall()
+    if decided:
+        out += ["", "## Recent decisions"]
+        out += [f"- {a['id']} {a['status']} by {a['decider_kind']} {a['decided_by']}: "
+                f"{_short(a['decision_note'] or 'no reason', 120)}" for a in decided]
+
+    events, _ = audit.list_events(conn, project_id, None, AUDIT_LIMIT)
+    out += ["", "## Recent audit (newest first)"]
+    out += [f"- {e['ts']} {e['actor_type']}:{e['actor_id']} {e['action']} {e['object_type']} {e['object_id']}"
+            for e in events] or ["- empty"]
+    return "\n".join(out)
+
+
+def lead_prompt(conn: sqlite3.Connection, project_id: str, note: str | None = None) -> str:
+    """First message of a fresh lead session: intro, digest, and the handoff note when there is one."""
+    parts = [LEAD_INTRO, build_digest(conn, project_id)]
+    if note:
+        parts.append("Handoff note from your previous session:\n\n" + note)
+    return "\n\n".join(parts)
