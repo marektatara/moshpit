@@ -1,0 +1,554 @@
+"""Project flow: Intake, Design, Build. Real app, fake SDK client, scripted agents. No live sessions."""
+
+import struct
+
+import pytest
+
+from moshpit.flow import brief, render
+from moshpit.gates.errors import GateError
+from tests.flow_env import BAD_ADD, GOOD_ADD, MOCKUP, PLAN, Flow, builder, make_api, noop
+
+
+@pytest.fixture
+def flow(tmp_path, repo, monkeypatch):
+    client, f = make_api(tmp_path, repo, monkeypatch)
+    with client:
+        f.ok(client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)}), 201)
+        yield f
+
+
+@pytest.fixture
+def manual(tmp_path, repo, monkeypatch):
+    """Project in the build phase; the review steps (checks, reviewer) are started by hand."""
+    client, f = make_api(tmp_path, repo, monkeypatch, auto_review=False)
+    with client:
+        f.ok(client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)}), 201)
+        f.sign_intake()
+        f.approve_design()
+        yield f
+
+
+def png_size(path):
+    data = path.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    return struct.unpack(">II", data[16:24])
+
+
+# Intake -------------------------------------------------------------------------------------
+
+def test_attachments_are_safe(flow, monkeypatch):
+    def up(name, data=b"hello"):
+        return flow.post("/brief/material", params={"filename": name}, content=data)
+
+    material = flow.repo / ".moshpit" / "brief" / "material"
+    assert up("notes.md").json()["name"] == "notes.md"
+    assert up("../../etc/passwd").json()["name"] == "passwd"          # base name only
+    assert up("/abs/path/evil.sh").json()["name"] == "evil.sh"
+    assert up("..\\..\\win.txt").json()["name"] == "win.txt"
+    assert up(".hidden").json()["name"] == "hidden"                    # no dot files
+    assert up("we ird$%name?.txt").json()["name"] == "we ird__name_.txt"
+    assert up("notes.md").json()["name"] == "notes-2.md"               # never overwrites
+    assert sorted(p.name for p in material.iterdir()) == sorted(
+        ["notes.md", "notes-2.md", "passwd", "evil.sh", "win.txt", "hidden", "we ird__name_.txt"])
+    assert not (flow.repo / "etc").exists() and not (flow.repo.parent / "etc").exists()
+    r = up("..")
+    assert r.status_code == 422 and r.json()["error"]["code"] == "BAD_FILE_NAME"
+    assert up("a.txt", b"").json()["error"]["code"] == "EMPTY_FILE"
+    monkeypatch.setattr(brief, "MAX_ATTACHMENT", 100)
+    r = up("big.bin", b"x" * 101)
+    assert r.status_code == 413 and r.json()["error"]["code"] == "FILE_TOO_LARGE"
+    assert not (material / "big.bin").exists()
+    assert "Add brief material: notes.md" in flow.git("log", "--format=%s")
+    assert {m["name"] for m in flow.get("/brief").json()["material"]} >= {"notes.md", "passwd"}
+
+
+def test_brief_sections_and_completeness(flow):
+    b = flow.get("/brief").json()
+    assert [s["section"] for s in b["sections"]] == [
+        "vision", "users", "scope", "non_goals", "constraints", "acceptance", "open_questions"]
+    assert b["required_complete"] == 0 and b["required_total"] == 5 and not b["signable"]
+
+    async def analyst(client, text, tools):
+        await tools.brief_update("vision", "One search for every doc.", False)
+        await tools.brief_update("users", "Developers first.", True)
+        await tools.brief_update("vision", None, True)                 # flag only
+        with pytest.raises(GateError, match="unknown brief section"):
+            await tools.brief_update("nonsense", "x", True)
+
+    flow.script.on["analyst"] = analyst
+    flow.ok(flow.post("/intake/messages", {"text": "hi"}), 202)
+    b = flow.until(lambda: (x := flow.get("/brief").json())["required_complete"] == 2 and x, "two sections")
+    by = {s["section"]: s for s in b["sections"]}
+    assert by["vision"]["text"] == "One search for every doc." and by["vision"]["complete"]
+    assert by["users"]["complete"] and not by["scope"]["complete"] and b["signable"]
+    md = (flow.repo / ".moshpit/brief/brief.md").read_text()
+    assert "## Vision\n\nOne search for every doc." in md and "## Users" in md and "## Scope" not in md
+    assert {r["section"]: r["complete"] for r in flow.sql("SELECT * FROM brief_section")} == {"vision": 1, "users": 1}
+    # the human edits text and overrides the flag
+    r = flow.c.put(flow.p + "/brief/sections/scope", json={"text": "Wiki only.", "complete": True})
+    assert r.status_code == 200 and {s["section"]: s["complete"] for s in r.json()["sections"]}["scope"]
+    assert flow.c.put(flow.p + "/brief/sections/zzz", json={"text": "x"}).status_code == 422
+    assert flow.c.put(flow.p + "/brief/sections/acceptance", json={"complete": True}).json()["error"]["code"] == "SECTION_EMPTY"
+    events = [a["action"] for a in flow.get("/audit").json()["items"]]
+    assert events.count("updated brief section") >= 4
+
+
+def test_intake_chat_streams_and_keeps_history(flow):
+    async def analyst(client, text, tools):
+        pass
+
+    flow.script.on["analyst"] = analyst
+    r = flow.ok(flow.post("/intake/messages", {"text": "Build a doc search."}), 202)
+    assert r["started"] and r["run_id"].startswith("A-02.")
+    flow.until(lambda: flow.run_idle(r["run_id"]), "analyst turn")
+    assert "Build a doc search." in flow.script.calls[0][1]            # the first prompt carries the message
+    r2 = flow.ok(flow.post("/intake/messages", {"text": "Developers."}), 202)
+    assert not r2["started"] and r2["run_id"] == r["run_id"]
+    flow.until(lambda: len([c for c in flow.script.calls if c[0] == "analyst"]) == 2, "second turn")
+    assert flow.script.calls[1][1] == "Developers."
+    chat = flow.until(lambda: len((x := flow.get("/intake/messages").json())["items"]) >= 4 and x, "history")
+    froms = [i["from"] for i in chat["items"]]
+    assert froms.count("human") == 2 and froms.count("agent") >= 2
+    assert [i["text"] for i in chat["items"] if i["from"] == "human"] == ["Build a doc search.", "Developers."]
+    assert flow.post("/intake/messages", {"text": ""}).status_code == 422
+
+
+def test_sign_brief_opens_design(flow):
+    r = flow.post("/brief/sign")
+    assert r.status_code == 409 and r.json()["error"]["code"] == "BRIEF_EMPTY"
+    flow.c.put(flow.p + "/brief/sections/vision", json={"text": "Add numbers.", "complete": True})
+    res = flow.ok(flow.post("/brief/sign"), 201)
+    a = res["approval"]
+    assert res["outcome"] == "pending" and a["gate"] == "phase" and a["payload"]["phase_id"] == "intake"
+    assert a["payload"]["incomplete"] == ["users", "scope", "constraints", "acceptance"]  # signing early is allowed
+    assert flow.phase() == {"intake": "at_gate", "design": "pending", "build": "pending"}
+    flow.ok(flow.decide(a["id"]))
+    assert flow.phase() == {"intake": "done", "design": "active", "build": "pending"}
+    assert flow.get("").json()["current_phase"] == "design"
+    assert "Add numbers." in (flow.repo / ".moshpit/vision.md").read_text()
+    assert flow.post("/intake/messages", {"text": "late"}).json()["error"]["code"] == "WRONG_PHASE"
+
+
+# Design -------------------------------------------------------------------------------------
+
+@pytest.fixture
+def design_flow(flow):
+    flow.c.put(flow.p + "/brief/sections/vision", json={"text": "Add numbers.", "complete": True})
+    flow.ok(flow.decide(flow.ok(flow.post("/brief/sign"), 201)["approval"]["id"]))
+    return flow
+
+
+@pytest.mark.skipif(render.find_chrome() is None, reason="no Chrome or Chromium")
+def test_mockup_is_rendered_to_png(design_flow):
+    f = design_flow
+
+    async def designer(client, text, tools):
+        out = await tools.design_write("home", MOCKUP, "Home")
+        assert "Rendered" in out
+        with pytest.raises(GateError, match="self-contained"):
+            await tools.design_write("evil", '<img src="https://example.com/a.png">', None)
+        with pytest.raises(GateError, match="screen id"):
+            await tools.design_write("Bad Name!", MOCKUP, None)
+        assert not (f.repo / ".moshpit/design/v1/evil.html").exists()
+
+    f.script.on["designer"] = designer
+    f.ok(f.post("/design/start"), 201)
+    d = f.until(lambda: (x := f.get("/design").json())["versions"] and x["versions"][0]["screens"] and x, "screen")
+    v1 = f.repo / ".moshpit/design/v1"
+    assert png_size(v1 / "home.png") == (1440, 900)
+    assert png_size(v1 / "home.phone.png") == (390, 844)
+    s = d["versions"][0]["screens"][0]
+    assert s["id"] == "home" and s["png_url"].endswith("/design/v1/home.png")
+    r = f.get("/design/v1/home.png")
+    assert r.status_code == 200 and r.headers["content-type"] == "image/png"
+    h = f.get("/design/v1/home.html")
+    assert "sandbox" in h.headers["content-security-policy"] and "Calculator" in h.text
+    assert f.get("/design/v1/..%2f..%2fproject.yaml").status_code in (404, 422)
+    assert f.get("/design/v1/nothing.png").json()["error"]["code"] == "FILE_NOT_FOUND"
+    assert "Design v1: home" in f.git("log", "--format=%s")
+    r = f.post("/design/v1/render")
+    assert r.status_code == 200 and r.json() == {"version": 1, "rendered": 1, "errors": []}
+
+
+def test_external_resources_are_refused(design_flow):
+    from moshpit.flow import design
+    from moshpit.gates.errors import GateError
+    for html in ('<img src="https://example.com/a.png">', "<style>@import url('//cdn.x/y.css');</style>",
+                 '<div style="background:url(https://x.y/z.png)"></div>', '<script src="http://x/y.js"></script>', "  "):
+        with pytest.raises(GateError):
+            design.check_html(html)
+    design.check_html('<a href="https://example.com">link</a><img src="data:image/png;base64,AAAA">')
+
+
+def test_comments_request_changes_and_version_two(design_flow):
+    f = design_flow
+
+    async def designer(client, text, tools):
+        if text.startswith("Design for project"):
+            await tools.design_write("home", MOCKUP, "Home")
+        else:
+            await tools.design_write("home", MOCKUP.replace("Add", "Sum"), "Home")
+
+    f.script.on["designer"] = designer
+    f.ok(f.post("/design/start"), 201)
+    f.until(lambda: f.get("/design").json()["versions"] and f.get("/design").json()["versions"][0]["screens"], "v1")
+    # no feedback yet
+    r = f.post("/design/request-changes")
+    assert r.status_code == 422 and r.json()["error"]["code"] == "NO_FEEDBACK"
+    # pins: percent in and out
+    c = f.ok(f.post("/design/comments", {"screen": "home", "x": 25.5, "y": 80, "text": "Make the button bigger."}), 201)
+    assert (c["x"], c["y"], c["version"], c["status"]) == (25.5, 80, 1, "open")
+    assert f.post("/design/comments", {"screen": "home", "x": 101, "y": 1, "text": "x"}).json()["error"]["code"] == "BAD_PIN"
+    assert f.post("/design/comments", {"screen": "nope", "x": 1, "y": 1, "text": "x"}).json()["error"]["code"] == "SCREEN_NOT_FOUND"
+    f.ok(f.post("/design/comments", {"screen": "home", "x": 5, "y": 5, "text": "Logo is fine."}), 201)
+    done = f.c.patch(f.p + f"/design/comments/{c['uid']}", json={"status": "done"}).json()
+    assert done["status"] == "done"
+    f.c.patch(f.p + f"/design/comments/{c['uid']}", json={"status": "open"})
+    assert len(f.get("/design/comments", params={"status": "open"}).json()["items"]) == 2
+    # request changes
+    r = f.ok(f.post("/design/request-changes", {"note": "Keep the colours."}), 201)
+    assert r["version"] == 2 and r["comments_sent"] == 2
+    d = f.until(lambda: (x := f.get("/design").json())["current"] == 2 and
+                any("Sum" in (f.repo / ".moshpit/design/v2/home.html").read_text() for _ in [0]) and x, "v2 written")
+    assert [v["version"] for v in d["versions"]] == [1, 2]
+    assert "Add" in (f.repo / ".moshpit/design/v1/home.html").read_text()      # v1 is untouched
+    assert (f.repo / ".moshpit/design/v2/home.html").exists()
+    prompt = next(t for role, t in f.script.calls if role == "designer" and "asks for changes" in t)
+    assert "Make the button bigger." in prompt and "Logo is fine." in prompt and "Keep the colours." in prompt
+    assert "home at (26%, 80%)" in prompt or "home at (25%, 80%)" in prompt
+    assert d["versions"][0]["comments_total"] == 2 and d["versions"][1]["comments_total"] == 0
+
+
+def test_approve_design_opens_build_and_marks_accepted(design_flow):
+    f = design_flow
+    r = f.post("/design/approve")
+    assert r.status_code == 409 and r.json()["error"]["code"] == "NO_DESIGN"
+
+    async def designer(client, text, tools):
+        await tools.design_write("home", MOCKUP if text.startswith("Design for") else MOCKUP + "<!-- v2 -->", None)
+
+    f.script.on["designer"] = designer
+    f.ok(f.post("/design/start"), 201)
+    f.until(lambda: f.get("/design").json()["versions"][0]["screens"], "v1")
+    f.ok(f.post("/design/comments", {"screen": "home", "x": 1, "y": 1, "text": "tweak"}), 201)
+    f.ok(f.post("/design/request-changes"), 201)
+    f.until(lambda: f.get("/design").json()["current"] == 2, "v2")
+    f.until(lambda: "Design v2: home" in f.git("log", "--format=%s"), "v2 written")
+    res = f.ok(f.post("/design/approve", {"version": 2}), 201)
+    a = res["approval"]
+    assert a["gate"] == "phase" and a["payload"]["version"] == 2 and a["payload"]["phase_id"] == "design"
+    assert f.phase()["design"] == "at_gate"
+    assert f.get("/design").json()["accepted"] is None
+    f.ok(f.decide(a["id"]))
+    assert f.phase() == {"intake": "done", "design": "done", "build": "active"}
+    d = f.get("/design").json()
+    assert d["accepted"] == 2 and [v["accepted"] for v in d["versions"]] == [False, True]
+    assert (f.repo / ".moshpit/design/accepted").read_text().strip() == "2"
+    assert f.get("").json()["current_phase"] == "build"
+
+
+# Build --------------------------------------------------------------------------------------
+
+@pytest.fixture
+def build_flow(flow):
+    flow.sign_intake()
+    flow.approve_design()
+    return flow
+
+
+def test_planner_output_becomes_roadmap_specs_and_tasks(build_flow):
+    f = build_flow
+    plan = {"milestones": [
+        {"id": "M1", "name": "Core", "items": [
+            {"id": "R-1", "title": "Add function", "spec": "1. add(1, 2) returns 3.",
+             "tasks": [{"title": "Implement add()", "description": "Write add.py."}]},
+            {"id": "R-2", "title": "Smart hints", "spec": "Hints.\n\n1. A hint is shown for a wrong sum.",
+             "tasks": [{"title": "Hint model", "description": "LLM hint.", "role": "agentic-engineer"},
+                       {"title": "Hint button", "description": "UI.", "role": "frontend-dev"}]}]}]}
+    out = {}
+
+    async def planner(client, text, tools):
+        bad = {"milestones": [{"id": "M1", "name": "x", "items": [{"id": "R-1", "title": "t", "spec": "no list",
+                                                                   "tasks": [{"title": "a"}]}]}]}
+        for doc in (bad, {"milestones": []},
+                    {"milestones": [{"id": "M1", "name": "x", "items": [{"id": "R-1", "title": "t", "spec": "1. ok",
+                                                                         "tasks": [{"title": "a", "role": "lead"}]}]}]}):
+            try:
+                await tools.plan_write(doc)
+            except Exception as e:  # the MCP wrapper turns this into an error result
+                out.setdefault("errors", []).append(str(e))
+        out["ok"] = await tools.plan_write(plan)
+
+    f.script.on["planner"] = planner
+    f.ok(f.post("/planning/start"), 201)
+    f.until(lambda: "ok" in out, "plan written")
+    assert len(out["errors"]) == 3 and "numbered" in out["errors"][0]
+    assert "Created 3 task(s)" in out["ok"]
+    items = {t["title"]: t for t in f.get("/tasks").json()["items"]}
+    assert {t["status"] for t in items.values()} == {"spec"}
+    assert items["Hint model"]["role_id"] == "agentic-engineer" and items["Implement add()"]["role_id"] == "backend-dev"
+    assert items["Hint button"]["item_id"] == "R-2" and items["Hint button"]["phase_id"] == "build"
+    rm = f.get("/roadmap").json()["milestones"]
+    assert [i["id"] for i in rm[0]["items"]] == ["R-1", "R-2"] and rm[0]["items"][1]["status"] == "spec"
+    assert (f.repo / ".moshpit/specs/R-2.md").read_text().startswith("Hints.")
+    assert "R-1" in (f.repo / ".moshpit/roadmap.yaml").read_text()
+    assert "Write roadmap and specs" in f.git("log", "--format=%s")
+    gates = f.approvals("spec")
+    assert len(gates) == 3 and all(g["payload"]["spec_path"].startswith(".moshpit/specs/") for g in gates)
+    assert f.get("/specs/R-1").json()["status"] == "draft"
+
+
+def test_spec_gate_readies_tasks_and_dispatch_picks_agents_by_role(build_flow):
+    f = build_flow
+    plan = {"milestones": [{"id": "M1", "name": "Core", "items": [
+        {"id": "R-1", "title": "Add", "spec": "1. add works.", "tasks": [
+            {"title": "Add fn", "role": "backend-dev"}, {"title": "Hint LLM", "role": "agentic-engineer"}]}]}]}
+    f.script.on["backend-dev"] = builder({"add.py": GOOD_ADD})
+    f.script.on["agentic-engineer"] = noop
+    ids = f.plan_and_approve_specs(plan)
+    f.until(lambda: all(f.task(t)["status"] == "ready" for t in ids), "ready")
+    assert f.get("/specs/R-1").json()["status"] == "approved" and f.get("/specs/R-1").json()["approved_commit"]
+    d = f.ok(f.post("/build/dispatch"))
+    by_task = {s["task_id"]: s["agent_id"] for s in d["started"]}
+    assert by_task == {ids[0]: "A-05", ids[1]: "A-11"}                  # backend-dev and agentic-engineer
+    assert f.task(ids[1])["status"] == "building" and f.task(ids[1])["worktree_path"]
+    assert f.post(f"/tasks/{ids[1]}/assign").json()["error"]["code"] == "TASK_NOT_READY"
+
+
+def test_spec_gate_rejected_keeps_task_in_spec(build_flow):
+    f = build_flow
+    async def planner(client, text, tools):
+        await tools.plan_write(PLAN)
+
+    f.script.on["planner"] = planner
+    f.ok(f.post("/planning/start"), 201)
+    aid = f.until(lambda: (f.approvals("spec") or [{}])[0].get("id"), "gate")
+    f.ok(f.decide(aid, "reject", note="criteria too vague"))
+    assert f.task("T-1")["status"] == "spec"
+    assert f.post("/tasks/T-1/assign").json()["error"]["code"] == "TASK_NOT_READY"
+    assert f.post("/tasks/T-1/transition", {"to": "ready"}).json()["error"]["code"] == "GATE_REQUIRED"
+
+
+def build_one(f: Flow, files=None, plan=PLAN):
+    """Plan, approve the spec, assign, wait until the builder reported done (task in review)."""
+    f.script.on["backend-dev"] = builder(files or {"add.py": GOOD_ADD})
+    ids = f.plan_and_approve_specs(plan)
+    f.until(lambda: f.task(ids[0])["status"] == "ready", "ready")
+    d = f.ok(f.post("/build/dispatch"))
+    assert d["started"][0]["agent_id"] == "A-05"
+    f.wait_task(ids[0], "review")
+    return ids
+
+
+def test_review_and_test_result(build_flow):
+    f = build_flow
+    seen = {}
+
+    async def reviewer(client, text, tools):
+        seen["prompt"] = text
+        seen["cwd"] = client.options.cwd
+        seen["tools"] = client.options.allowed_tools
+        await tools.review_report("approve", "looks fine", [{"severity": "advisory", "file": "add.py", "line": 1, "text": "add a docstring"}])
+
+    f.script.on["reviewer"] = reviewer
+    ids = build_one(f)
+    t = f.task(ids[0])
+    # tests ran by themselves and the result is stored
+    res = f.until(lambda: (x := f.get(f"/tasks/{ids[0]}/checks").json())["results"] and x["reviews"] and x, "tests and review")
+    assert [(r["kind"], r["outcome"]) for r in res["results"]] == [("tests", "pass")]
+    assert res["results"][0]["command"] == "python3 check.py" and res["results"][0]["commit_sha"]
+    assert "ok" in open(res["results"][0]["log_ref"]).read()
+    # the reviewer ran on the task branch, with the task prompt, and its report is stored
+    assert seen["cwd"] == t["worktree_path"] and f"git diff main...task/{ids[0]}" in seen["prompt"]
+    assert "tests: pass" in seen["prompt"] and "R-1.md" in seen["prompt"]
+    assert res["reviews"][0]["verdict"] == "approve" and res["reviews"][0]["findings"][0]["severity"] == "advisory"
+    assert f.task(ids[0])["status"] == "review" and f.task(ids[0])["agent_id"] == "A-05"  # builder stays the task's agent
+    reviewer_runs = [r for r in f.sdk.clients if "reviewer" in r.options.system_prompt["append"]]
+    assert len(reviewer_runs) == 1
+    acts = [a["action"] for a in f.get("/audit", params={"limit": 200}).json()["items"]]
+    assert "ran tests" in acts and "started review" in acts and "reported review" in acts
+
+
+def test_failed_tests_send_the_task_back_then_stuck(tmp_path, repo, monkeypatch):
+    client, f = make_api(tmp_path, repo, monkeypatch, max_test_failures=2)
+    with client:
+        f.ok(client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)}), 201)
+        f.sign_intake()
+        f.approve_design()
+        attempts = []
+
+        async def builder_bad(client, text, tools):
+            attempts.append(text)
+            from tests.flow_env import commit_in
+            commit_in(client.options.cwd, {"add.py": BAD_ADD}, f"try {len(attempts)}")
+            await tools.done("done?", [])
+
+        f.script.on["backend-dev"] = builder_bad
+        ids = f.plan_and_approve_specs()
+        f.until(lambda: f.task(ids[0])["status"] == "ready", "ready")
+        f.ok(f.post("/build/dispatch"))
+        f.until(lambda: f.task(ids[0])["status"] == "stuck", "stuck after failures")
+        assert len(attempts) == 2 and "was sent back to you" in attempts[1] and "AssertionError" in attempts[1]
+        results = f.get(f"/tasks/{ids[0]}/checks").json()["results"]
+        assert [r["outcome"] for r in results] == ["fail", "fail"]
+        # no reviewer for failing code
+        assert not [c for c in f.sdk.clients if "reviewer" in c.options.system_prompt["append"]]
+        acts = f.get("/audit", params={"limit": 200}).json()["items"]
+        assert any(a["action"] == "changed task status" and a["detail"]["note"] == "2 failed test runs" for a in acts)
+
+
+def test_review_with_changes_sends_task_back(build_flow):
+    f = build_flow
+    rounds = []
+
+    async def reviewer(client, text, tools):
+        rounds.append(text)
+        if len(rounds) == 1:
+            await tools.review_report("changes", "needs a docstring",
+                                      [{"severity": "blocking", "file": "add.py", "line": 1, "text": "missing docstring"}])
+        else:
+            await tools.review_report("approve", "good", [])
+
+    async def reviewer_bad(client, text, tools):
+        with pytest.raises(ValueError):
+            await tools.review_report("approve", "x", [{"severity": "blocking", "text": "no"}])
+        await reviewer(client, text, tools)
+
+    f.script.on["reviewer"] = reviewer_bad
+    tries = []
+
+    async def backend(client, text, tools):
+        from tests.flow_env import commit_in
+        tries.append(text)
+        body = GOOD_ADD if len(tries) == 1 else GOOD_ADD.replace("def add", 'def add_doc(a, b):\n    """Add."""\n    return add(a, b)\n\n\ndef add')
+        commit_in(client.options.cwd, {"add.py": body}, f"try {len(tries)}")
+        await tools.done("ready", [])
+
+    f.script.on["backend-dev"] = backend
+    ids = f.plan_and_approve_specs()
+    f.until(lambda: f.task(ids[0])["status"] == "ready", "ready")
+    f.ok(f.post("/build/dispatch"))
+    f.until(lambda: len(rounds) == 2, "two review rounds")
+    assert "missing docstring" in tries[1] and "blocking" in tries[1]
+    reviews = f.until(lambda: (x := f.get(f"/tasks/{ids[0]}/checks").json()["reviews"]) and len(x) == 2 and x, "two reviews")
+    assert [r["verdict"] for r in reviews] == ["changes", "approve"]
+    f.until(lambda: f.task(ids[0])["status"] == "review", "back in review")
+    assert len(f.get(f"/tasks/{ids[0]}/checks").json()["results"]) == 2    # tests ran after each round
+
+
+def test_merge_gate_then_local_merge(build_flow):
+    f = build_flow
+
+    async def reviewer(client, text, tools):
+        await tools.review_report("approve", "ok", [])
+
+    f.script.on["reviewer"] = reviewer
+    ids = build_one(f)
+    tid = ids[0]
+    f.until(lambda: f.get(f"/tasks/{tid}/checks").json()["reviews"], "review")
+    wt = f.task(tid)["worktree_path"]
+    # merge without the gate is refused
+    r = f.post(f"/tasks/{tid}/merge")
+    assert r.status_code == 409 and r.json()["error"]["code"] == "GATE_REQUIRED"
+    assert not (f.repo / "add.py").exists()
+    res = f.ok(f.post(f"/tasks/{tid}/merge-request"), 201)
+    assert res["outcome"] == "pending" and res["approval"]["gate"] == "merge" and res["approval"]["task_id"] == tid
+    assert res["approval"]["payload"]["results"] == {"tests": "pass"}
+    assert not (f.repo / "add.py").exists()                           # nothing merged before the decision
+    d = f.ok(f.decide(res["approval"]["id"]))
+    assert d["effects"]["merge"]["outcome"] == "merged"
+    t = f.task(tid)
+    assert t["status"] == "done" and t["worktree_path"] is None
+    assert (f.repo / "add.py").read_text() == GOOD_ADD
+    assert f.git("log", "--merges", "--format=%s").startswith(f"Merge task/{tid}")
+    assert f.git("rev-parse", "--abbrev-ref", "HEAD") == "main" and f.git("remote") == ""
+    assert not __import__("pathlib").Path(wt).exists()
+    assert f.git("branch", "--list", f"task/{tid}")                  # the branch stays for history
+    assert f.get("/roadmap").json()["milestones"][0]["status"] == "done"
+    acts = [a["action"] for a in f.get("/audit", params={"limit": 200}).json()["items"]]
+    assert "merged task" in acts
+
+
+def test_merge_request_needs_passing_checks_and_eval(tmp_path, repo, monkeypatch):
+    client, f = make_api(tmp_path, repo, monkeypatch, eval_command="python3 evalcheck.py", auto_review=False)
+    with client:
+        f.ok(client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)}), 201)
+        f.sign_intake()
+        f.approve_design()
+        plan = {"milestones": [{"id": "M1", "name": "Core", "items": [
+            {"id": "R-1", "title": "Hint", "spec": "1. hints work.", "tasks": [
+                {"title": "Hint model", "role": "agentic-engineer"}]}]}]}
+        f.script.on["agentic-engineer"] = builder({"add.py": GOOD_ADD, "evalcheck.py": "raise SystemExit(1)\n"})
+        ids = f.plan_and_approve_specs(plan)
+        f.until(lambda: f.task(ids[0])["status"] == "ready", "ready")
+        d = f.ok(f.post("/build/dispatch"))
+        assert d["started"][0]["agent_id"] == "A-11"
+        tid = ids[0]
+        f.wait_task(tid, "review")
+        r = f.post(f"/tasks/{tid}/merge-request")
+        assert r.status_code == 409 and r.json()["error"]["code"] == "CHECKS_REQUIRED" and "no tests result" in r.json()["error"]["message"]
+        run = f.ok(f.post(f"/tasks/{tid}/checks/run"))
+        assert run["passed"] is False and [(x["kind"], x["outcome"]) for x in run["results"]] == [("tests", "pass"), ("eval", "fail")]
+        r = f.post(f"/tasks/{tid}/merge-request")
+        assert r.status_code == 409 and "eval" in r.json()["error"]["message"]
+        # a passing eval (fixed in the worktree) lets the merge gate open
+        from tests.flow_env import commit_in
+        commit_in(f.task(tid)["worktree_path"], {"evalcheck.py": "print('eval ok')\n"}, "fix eval")
+        run = f.ok(f.post(f"/tasks/{tid}/checks/run"))
+        assert run["passed"] and [x["kind"] for x in run["results"]] == ["tests", "eval"]
+        assert f.ok(f.post(f"/tasks/{tid}/merge-request"), 201)["outcome"] == "pending"
+
+
+def test_merge_conflict_moves_task_to_stuck(manual):
+    f = manual
+    plan = {"milestones": [{"id": "M1", "name": "Core", "items": [
+        {"id": "R-1", "title": "Add", "spec": "1. add works.", "tasks": [{"title": "Add one"}, {"title": "Add two"}]}]}]}
+    versions = iter([GOOD_ADD, GOOD_ADD.replace("a + b", "b + a")])
+
+    async def backend(client, text, tools):
+        from tests.flow_env import commit_in
+        commit_in(client.options.cwd, {"add.py": next(versions)}, "add")
+        await tools.done("ok", [])
+
+    f.script.on["backend-dev"] = backend
+    ids = f.plan_and_approve_specs(plan)
+    for tid in ids:
+        f.until(lambda: f.task(tid)["status"] == "ready", "ready")
+    f.ok(f.post(f"/tasks/{ids[0]}/assign"), 201)
+    f.wait_task(ids[0], "review")
+    f.until(lambda: f.run_idle("A-05.1") and "A-05.1" not in [k[1] for k in f.c.app.state.runs.live], "builder 1 ended")
+    f.ok(f.post(f"/tasks/{ids[1]}/assign"), 201)
+    f.wait_task(ids[1], "review")
+    merged = []
+    for tid in ids:
+        f.ok(f.post(f"/tasks/{tid}/checks/run"))
+        a = f.ok(f.post(f"/tasks/{tid}/merge-request"), 201)["approval"]
+        merged.append(f.decide(a["id"]))
+    assert merged[0].json()["effects"]["merge"]["outcome"] == "merged"
+    fx = merged[1].json()["effects"]["merge"]
+    assert fx == {"outcome": "conflict", "files": ["add.py"]}
+    t2 = f.task(ids[1])
+    assert t2["status"] == "stuck" and t2["status_before_stuck"] == "review"
+    assert f.git("status", "--porcelain", "--untracked-files=no") == ""   # the failed merge was aborted
+    assert f.git("rev-parse", "--abbrev-ref", "HEAD") == "main"
+    assert (f.repo / "add.py").read_text() == GOOD_ADD.replace("a + b", "a + b")  # main has the first task only
+    acts = f.get("/audit", params={"limit": 200}).json()["items"]
+    c = next(a for a in acts if a["action"] == "merge conflict")
+    assert c["detail"]["files"] == ["add.py"] and c["object_id"] == ids[1]
+    # retrying the merge by hand reports the conflict again with the file list in details
+    r = f.post(f"/tasks/{ids[1]}/merge")
+    assert r.status_code == 409 and r.json()["error"]["code"] == "NOT_IN_REVIEW"
+    assert t2["worktree_path"]                                          # the worktree stays for the human to fix
+
+
+def test_flow_events_reach_the_event_stream(flow):
+    got = []
+
+    class Sink:
+        def publish(self, e):
+            got.append(e)
+
+    from moshpit.events import sse_format
+    brief.publish(Sink(), "demo", "brief", section="vision", complete=True)
+    assert sse_format(got[0]).startswith("event: brief\n")
+    assert sse_format({"project_id": "demo", "run_id": None, "kind": "agent", "agent_id": "A-02"}).startswith("event: agent")

@@ -19,7 +19,7 @@ P = "/v1/projects/demo"
 @pytest.fixture
 def api(tmp_path, repo, monkeypatch):
     monkeypatch.setattr(manager_mod, "build_server",
-                        lambda tools, lead=False: {"type": "sdk", "name": "moshpit", "tools": tools})
+                        lambda tools, lead=False, role_id=None: {"type": "sdk", "name": "moshpit", "tools": tools})
     app = create_app(tmp_path / "api.db")
     sdk = FakeSDK()
     # The default wiring: the app's own EngineGate.

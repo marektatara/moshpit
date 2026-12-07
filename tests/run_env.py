@@ -64,7 +64,7 @@ class Env:
             self.sleeps.append(s)
             await asyncio.sleep(0)
 
-        def build_server(tools, lead=False):
+        def build_server(tools, lead=False, role_id=None):
             self.tools[tools.lv.run_id] = tools
             return {"type": "sdk", "name": "moshpit", "tools": tools, "lead": lead}
 
