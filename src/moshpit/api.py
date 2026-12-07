@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from moshpit import audit, db
 from moshpit.events import EventBus, event_stream
 from moshpit.flow import next_action
+from moshpit.flow import sources as sources_mod
 from moshpit.flow.routes import install as install_flow_routes
 from moshpit.gates.errors import GateError
 from moshpit.gates.client import EngineGate
@@ -66,7 +67,7 @@ class CreateProject(BaseModel):
 
 
 class WizardSource(BaseModel):
-    kind: Literal["discord", "estimate", "drive", "gmail", "text"]
+    kind: str = Field(min_length=1, max_length=40)
     ref: str = Field(default="", max_length=2000)
     note: str = Field(default="", max_length=500)
     text: str | None = Field(default=None, max_length=200_000)
@@ -186,6 +187,12 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
             except (GateError, RunError) as e:
                 detail["first_message_error"] = {"code": e.code, "message": e.message}
         return detail
+
+    @app.get("/v1/source-kinds")
+    def source_kinds():
+        """The default source kinds (from the template), for the wizard. A project can edit its own list in
+        .moshpit/discovery/sources.yaml; GET /v1/projects/{pid}/discovery/sources returns that one."""
+        return list(sources_mod.kinds(None).values())
 
     @app.get("/v1/overview")
     def overview(conn: sqlite3.Connection = Conn):

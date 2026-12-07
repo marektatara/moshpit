@@ -183,7 +183,12 @@ class FlowService:
                  "id, a short title and the content as plain text (keep who said what and the dates; drop signatures, "
                  "banners and quoted repeats). If you cannot find or read it, call moshpit_source_failed with the id and "
                  "the reason. Do not summarize away facts, numbers or decisions. When every source is saved or failed, "
-                 "call moshpit_done.", "", "Read tools you may use:", connectors.describe(), "", "Sources:"]
+                 "call moshpit_done.", "", "Read tools you may use, per source kind:",
+                 connectors.describe(sources.rules(project["repo_path"]))]
+        web = [k for k, v in sources.kinds(project["repo_path"]).items() if v.get("via") == "webfetch"]
+        if web:
+            lines.append(f"- {', '.join(web)}: read the public page with WebFetch (no login, no forms).")
+        lines += ["", "Sources:"]
         for s_ in items:
             lines.append(f"- {s_['id']} ({s_['kind']}): {s_.get('ref')}" + (f" (note: {s_['note']})" if s_.get("note") else ""))
         return "\n".join(lines)

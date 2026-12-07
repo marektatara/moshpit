@@ -231,7 +231,7 @@ class ClaudeAdapter:
             model=spec.model,
             system_prompt={"type": "preset", "preset": "claude_code", "append": spec.system_append},
             mcp_servers=servers,
-            strict_mcp_config=not spec.connectors,  # the connectors come from the account, not from mcp_servers
+            strict_mcp_config=spec.connectors is None,  # the connectors come from the account, not from mcp_servers
             setting_sources=[],
             permission_mode="plan" if spec.mode == "plan" else "default",  # not acceptEdits: it auto-allows some Bash and skips the gate
             # Edit tools stay out: the SDK would approve them before can_use_tool checks the path.
@@ -241,7 +241,7 @@ class ClaudeAdapter:
             can_use_tool=lambda tool, tool_input, ctx: self._can_use_tool(sess, tool, tool_input),
             hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[keepalive])]},
             env={**clean_env({}, spec.seat), **spec.env,
-                 **({"ENABLE_CLAUDEAI_MCP_SERVERS": "true"} if spec.connectors else {})},
+                 **({"ENABLE_CLAUDEAI_MCP_SERVERS": "true"} if spec.connectors is not None else {})},
         )
         if resume:
             kw["resume"] = resume
@@ -424,10 +424,10 @@ class ClaudeAdapter:
 
     async def _can_use_tool(self, sess: _Session, tool: str, tool_input: dict):
         if connectors.is_connector(tool):  # never through the gate: read tools for the fetcher, nothing else
-            if sess.spec.connectors and connectors.allowed(tool):
+            if sess.spec.connectors is not None and connectors.allowed(tool, sess.spec.connectors):
                 return PermissionResultAllow()
             return PermissionResultDeny(message="Connector tools are read only, and only for the source fetcher.")
-        if sess.spec.connectors and tool.startswith("mcp__") and not tool.startswith("mcp__moshpit__"):
+        if sess.spec.connectors is not None and tool.startswith("mcp__") and not tool.startswith("mcp__moshpit__"):
             return PermissionResultDeny(message="The source fetcher may use only moshpit and the connector read tools.")
         if tool in EDIT_TOOLS:
             path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")

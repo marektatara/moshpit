@@ -110,7 +110,8 @@ export interface DocBlock { sections: Section[]; required_total: number; require
 export interface EstimateTask { id: string; title: string; role: string; hours: number; priority: string; input?: string; output?: string; refs?: string[]; blocker?: string | null; assumption?: string | null }
 export interface EstimateEpic { id: string; title: string; conditional?: boolean; tasks: EstimateTask[] }
 export interface Estimate { epics: EstimateEpic[]; totals?: Record<string, any>; problems?: string[] }
-export type SourceKind = 'discord' | 'estimate' | 'drive' | 'gmail' | 'text'
+export type SourceKind = string
+export interface SourceKindInfo { id: string; name: string; hint: string; hosts?: string[]; host_words?: string[]; via?: string; server?: string; builtin?: boolean }
 export interface SourceDraft { kind: SourceKind; ref: string; note?: string; text?: string }
 export interface SourceInfo {
   id: string; kind: string; ref?: string | null; note?: string | null; title?: string | null; status: 'pending' | 'fetched' | 'failed'
@@ -179,7 +180,8 @@ export const api = {
   discoveryMaterial: (pid: string, file: File) =>
     req<{ name: string; size: number; path: string }>('POST', `${P(pid)}/discovery/material?filename=${encodeURIComponent(file.name)}`,
       undefined, file, { 'Content-Type': file.type || 'application/octet-stream' }),
-  sources: (pid: string) => get<{ items: SourceInfo[] }>(`${P(pid)}/discovery/sources`),
+  sources: (pid: string) => get<{ items: SourceInfo[]; kinds: SourceKindInfo[] }>(`${P(pid)}/discovery/sources`),
+  sourceKinds: () => get<SourceKindInfo[]>('/v1/source-kinds'),
   source: (pid: string, sid: string) => get<SourceInfo & { content: string }>(`${P(pid)}/discovery/sources/${encodeURIComponent(sid)}`),
   sourceAdd: (pid: string, b: SourceDraft) => post<{ source: SourceInfo; fetch: unknown }>(`${P(pid)}/discovery/sources`, b),
   sourcesFetch: (pid: string) => post<unknown>(`${P(pid)}/discovery/sources/fetch`),

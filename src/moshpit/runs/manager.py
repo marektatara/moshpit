@@ -43,6 +43,13 @@ HANDOFF_PROMPT = (
 # Roles that work on the project, not on a task: they run in the project repo, in plan mode.
 TASKLESS_ROLES = ("analyst", "architect", "designer", "planner", "fetcher")
 CONNECTOR_ROLES = ("fetcher",)  # runs that load the seat's claude.ai connectors (read tools only)
+
+
+def source_rules(repo) -> tuple:
+    """The read rules of the project's connector source kinds, for the fetcher run."""
+    from moshpit.flow import sources  # flow/service.py imports this module
+    return sources.rules(repo)
+
 RESUME_PROMPT = "The rate limit has reset. Continue where you left off."
 IDLE_PROMPT = ("You ended your turn without calling moshpit_done. If the task is finished, call moshpit_done "
                "now. If you are blocked, call moshpit_ask with your question. Do not stop without one of them.")
@@ -508,7 +515,8 @@ class RunManager:
             allowed_tools=list(setup["tools"].get("allow", [])), disallowed_tools=list(setup["tools"].get("deny", [])),
             max_turns=budget.get("max_turns"), budget=Budget(max_usd=budget.get("usd_per_task")),
             resume_session_id=e.resume_session_id, seat=seat, moshpit_server=build_server(tools, e.lead, role["id"]),
-            mcp_servers=extra, cost_baseline_usd=baseline, connectors=role["id"] in CONNECTOR_ROLES)
+            mcp_servers=extra, cost_baseline_usd=baseline,
+            connectors=source_rules(repo) if role["id"] in CONNECTOR_ROLES else None)
         with self._db() as c:
             n_def = c.execute("SELECT synced_commit FROM project WHERE id = ?", (e.project_id,)).fetchone()[0]
             c.execute(

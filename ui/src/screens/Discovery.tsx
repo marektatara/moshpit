@@ -108,6 +108,7 @@ export default function Discovery() {
   const d = useAsync(() => api.discovery(pid!), [pid], tick)
   const m = useAsync(() => api.discoveryMessages(pid!), [pid], tick)
   const c = useAsync(() => api.discoveryChecks(pid!), [pid], tick)
+  const kinds = useAsync(() => api.sources(pid!), [pid])
   const [tab, setTab] = useState<Tab>('brief')
   const [text, setText] = useState('')
   const [to, setTo] = useState<'both' | 'analyst' | 'architect'>('both')
@@ -186,7 +187,7 @@ export default function Discovery() {
           </section>
 
           <div className="stack">
-            <SourcesCard pid={pid!} items={disc?.sources ?? []} fetching={!!disc?.runs?.fetcher} onChange={reload} />
+            <SourcesCard pid={pid!} items={disc?.sources ?? []} kinds={kinds.data?.kinds ?? []} fetching={!!disc?.runs?.fetcher} onChange={reload} />
             <section className="card">
               <div className="tabs" role="tablist">
                 {TABS.map(([k, label]) => <button key={k} role="tab" aria-selected={tab === k} onClick={() => setTab(k)}>{label}</button>)}

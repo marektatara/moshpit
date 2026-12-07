@@ -59,6 +59,8 @@ SNAPSHOTS = {
                 "2026-11-03 Captain (invented): I approve outings over 2 h only."),
     "estimate": ("First estimate", "Epic E1 Booking: 14 h. Epic E2 Cancel: 3 h. Overhead 20 percent. All invented."),
     "drive": ("Club rules", "Rule 4: boats out of the water by sunset. Rule 7: juniors only with a coach."),
+    "meetings": ("Committee call", "Invented transcript. Chair: bookings open 7 days ahead. Treasurer: no payments in phase 1."),
+    "web": ("Club page", "Invented public page: the club rows Tuesday, Thursday and Saturday."),
 }
 
 

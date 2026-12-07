@@ -5,7 +5,7 @@ import { useAsync } from '../hooks'
 import { Icon } from '../lib/avatar'
 import { useStore } from '../store'
 import { ErrorBox, PageHead, useAction } from '../ui'
-import { KINDS, SourceForm } from './Sources'
+import { SourceForm, kindName } from './Sources'
 
 const FALLBACK_TYPES: ProjectType[] = [
   { id: 'generic', name: 'Generic software', description: 'A normal app or service.' },
@@ -31,6 +31,7 @@ export default function Wizard() {
   const [srcs, setSrcs] = useState<SourceDraft[]>([])
   const act = useAction()
   const types = useAsync(() => api.projectTypes(), [])
+  const kinds = useAsync(() => api.sourceKinds(), [])
   const list = types.data && types.data.length ? types.data : FALLBACK_TYPES
   const typesMissing = !!types.error && isMissing(types.error)
 
@@ -89,13 +90,13 @@ export default function Wizard() {
         {step === 3 && (
           <div className="field">
             <span className="lbl">What already exists?</span>
-            <span className="help">Point at the chat thread, the estimate, the files or the mail thread where this project was discussed, or paste notes.
+            <span className="help">Point at where this project was already discussed: {(kinds.data ?? []).filter((k) => k.id !== 'upload').map((k) => k.name).join(', ') || 'links or pasted notes'}.
               The Crate Diggers read each one with read-only tools and save a snapshot in the repo. The analyst and the architect read them first and ask only about the gaps. Optional.</span>
             {srcs.length > 0 && (
               <div className="srcs" style={{ margin: '8px 0' }}>
                 {srcs.map((x, i) => (
                   <div key={i} className="src">
-                    <span className="pill">{KINDS.find((k) => k.id === x.kind)?.name}</span>
+                    <span className="pill">{kindName(kinds.data ?? [], x.kind)}</span>
                     <span className="t">{x.kind === 'text' ? (x.note || `${x.text!.slice(0, 60)}...`) : x.ref}</span>
                     {x.note && x.kind !== 'text' && <span className="muted" style={{ fontSize: 12 }}>{x.note}</span>}
                     <button className="btn btn-line btn-sm" aria-label="Remove source" onClick={() => setSrcs(srcs.filter((_, j) => j !== i))}><Icon name="x" /></button>
@@ -103,7 +104,7 @@ export default function Wizard() {
                 ))}
               </div>
             )}
-            <SourceForm onAdd={(d) => setSrcs([...srcs, d])} />
+            <SourceForm kinds={kinds.data ?? []} onAdd={(d) => setSrcs([...srcs, d])} />
           </div>
         )}
         {step === 4 && (

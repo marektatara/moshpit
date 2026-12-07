@@ -1,0 +1,70 @@
+# Source kinds for Discovery: where existing material can come from.
+#
+# The source fetcher (role fetcher) reads each source with the read tools listed here and saves a
+# snapshot. Everything not listed is denied. moshpit refuses tool names that look like writes
+# (send, post, create, update, delete, share, label...).
+#
+# A connector kind uses a claude.ai connector of the seat user. Its tools are named
+# mcp__claude_ai_<Server_Name>__<tool>; `server` is a word in that server name (case does not matter).
+# To add a connector: connect it in claude.ai, list its tool names with
+#   uv run python spike/connectors.py status
+# then add a kind with its read tools only.
+#
+# `via: webfetch` reads public web pages with the built-in WebFetch tool.
+# `upload` and `text` are built in and need no entry.
+
+kinds:
+  discord:
+    name: Discord
+    hint: Thread or channel link
+    hosts: [discord.com, discordapp.com]
+    server: discord
+    read_tools: [list_guilds, get_guild_info, list_channels, get_channel_info, list_threads, read_messages, search_messages]
+  estimate:
+    name: EstiMate
+    hint: Estimation or project link or id
+    hosts: []
+    host_words: [estimate]
+    server: estimate
+    read_tools: [get_project, list_projects, get_estimation, list_estimations, get_template, list_templates, list_role_templates, list_currencies, search]
+  drive:
+    name: Google Drive
+    hint: File or folder link
+    hosts: [drive.google.com, docs.google.com]
+    server: drive
+    read_tools: [read_file_content, download_file_content, get_file_metadata, list_recent_files, search_files, list_shared_drives, get_shared_drive_metadata, list_file_revisions]
+  sheets:
+    name: Google Sheets
+    hint: Spreadsheet link
+    hosts: []
+    server: sheets
+    read_tools: [get_spreadsheet, get_values]
+  gmail:
+    name: Gmail
+    hint: Thread link or a search, for example subject:kickoff
+    hosts: [mail.google.com]
+    server: gmail
+    read_tools: [get_thread, get_message, search_threads, list_labels, download_gmail_attachment]
+  calendar:
+    name: Google Calendar
+    hint: Event link or a search, for example "kickoff"
+    hosts: [calendar.google.com]
+    server: calendar
+    read_tools: [list_calendars, list_events, get_event, search_events]
+  meetings:
+    name: Meeting notes
+    hint: Meeting link or title
+    hosts: []
+    server: meetings
+    read_tools: [list_meetings, get_meeting, get_meeting_transcript, get_meeting_action_items]
+  outline:
+    name: Outline wiki
+    hint: Document or collection link
+    hosts: []
+    host_words: [outline]
+    server: outline
+    read_tools: [fetch, list_documents, list_collections, list_collection_documents, list_comments]
+  web:
+    name: Web page
+    hint: A public link (no login)
+    via: webfetch

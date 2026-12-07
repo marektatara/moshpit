@@ -24,7 +24,7 @@ class ChatMessage(BaseModel):
 
 
 class NewSource(BaseModel):
-    kind: Literal["discord", "estimate", "drive", "gmail", "text"]
+    kind: str = Field(min_length=1, max_length=40)
     ref: str = Field(default="", max_length=sources.MAX_REF)
     note: str = Field(default="", max_length=sources.MAX_NOTE)
     text: str | None = Field(default=None, max_length=sources.MAX_CONTENT)
@@ -90,7 +90,7 @@ def get_discovery(pid: str, request: Request, c: sqlite3.Connection = Conn):
 def list_sources(pid: str, request: Request, c: sqlite3.Connection = Conn):
     """Sources with status (pending, fetched, failed), who added them and when they were fetched."""
     p = _proj(request, c, pid)
-    return {"items": sources.list_sources(p["repo_path"]), "kinds": list(sources.KINDS)}
+    return {"items": sources.list_sources(p["repo_path"]), "kinds": list(sources.kinds(p["repo_path"]).values())}
 
 
 @router.get("/discovery/sources/{sid}")

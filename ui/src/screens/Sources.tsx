@@ -1,33 +1,35 @@
 import { useState } from 'react'
-import { api, type SourceDraft, type SourceInfo, type SourceKind } from '../api'
+import { api, type SourceDraft, type SourceInfo, type SourceKind, type SourceKindInfo } from '../api'
 import { Icon } from '../lib/avatar'
 import { ErrorBox, Modal, ago, useAction } from '../ui'
 
-/** Where a source comes from. The connector kinds are read by the source fetcher (Crate Diggers) with read
- *  tools only; text and uploads need no fetch. */
-export const KINDS: { id: SourceKind; name: string; hint: string }[] = [
-  { id: 'discord', name: 'Discord', hint: 'Thread or channel link' },
-  { id: 'estimate', name: 'EstiMate', hint: 'Estimation or project link or id' },
-  { id: 'drive', name: 'Drive', hint: 'File or folder link' },
-  { id: 'gmail', name: 'Gmail', hint: 'Thread link or a search, for example subject:kickoff' },
-  { id: 'text', name: 'Text', hint: 'Paste notes, a transcript or an email' },
+/** Where a source can come from: the project's kinds (.moshpit/discovery/sources.yaml) from the API, plus
+ *  upload and text. Linked kinds are read by the source fetcher (Crate Diggers) with read tools only. */
+export const FALLBACK_KINDS: SourceKindInfo[] = [
+  { id: 'web', name: 'Web page', hint: 'A public link (no login)' },
+  { id: 'text', name: 'Text', hint: 'Paste notes, a transcript or an email', builtin: true },
 ]
-const KIND_NAME: Record<string, string> = { ...Object.fromEntries(KINDS.map((k) => [k.id, k.name])), upload: 'Upload' }
 
-export function guessKind(ref: string): SourceKind | undefined {
+/** Kinds a human can add from the form: everything except upload (that is the Attach file button). */
+export const formKinds = (kinds: SourceKindInfo[]) => kinds.filter((k) => k.id !== 'upload')
+
+export function guessKind(ref: string, kinds: SourceKindInfo[]): string | undefined {
   const m = /^\s*https?:\/\/([^/:\s]+)/i.exec(ref)
   if (!m) return undefined
   const h = m[1].toLowerCase()
-  if (/(^|\.)discord(app)?\.com$/.test(h)) return 'discord'
-  if (h === 'mail.google.com') return 'gmail'
-  if (h === 'drive.google.com' || h === 'docs.google.com') return 'drive'
-  if (h.includes('estimate')) return 'estimate'
-  return undefined
+  const byHost = kinds.find((k) => (k.hosts || []).some((x) => h === x || h.endsWith('.' + x)))
+  if (byHost) return byHost.id
+  const byWord = kinds.find((k) => (k.host_words || []).some((w) => h.includes(w)))
+  if (byWord) return byWord.id
+  return kinds.some((k) => k.id === 'web') ? 'web' : undefined
 }
 
+export const kindName = (kinds: SourceKindInfo[], id: string) => kinds.find((k) => k.id === id)?.name || (id === 'upload' ? 'Upload' : id)
+
 /** One form row: kind, link (or text) and an optional note. */
-export function SourceForm({ onAdd, busy }: { onAdd: (s: SourceDraft) => Promise<unknown> | void; busy?: boolean }) {
-  const [kind, setKind] = useState<SourceKind>('discord')
+export function SourceForm({ kinds, onAdd, busy }: { kinds: SourceKindInfo[]; onAdd: (s: SourceDraft) => Promise<unknown> | void; busy?: boolean }) {
+  const list = formKinds(kinds.length ? kinds : FALLBACK_KINDS)
+  const [kind, setKind] = useState<SourceKind>(list[0].id)
   const [ref, setRef] = useState('')
   const [note, setNote] = useState('')
   const [text, setText] = useState('')
@@ -41,10 +43,10 @@ export function SourceForm({ onAdd, busy }: { onAdd: (s: SourceDraft) => Promise
     <div className="src-form">
       <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
         <select aria-label="Source kind" value={kind} onChange={(e) => setKind(e.target.value as SourceKind)} style={{ width: 'auto' }}>
-          {KINDS.map((k) => <option key={k.id} value={k.id}>{k.name}</option>)}
+          {list.map((k) => <option key={k.id} value={k.id}>{k.name}</option>)}
         </select>
-        {!isText && <input type="text" aria-label="Link or reference" value={ref} placeholder={KINDS.find((k) => k.id === kind)!.hint} style={{ flex: '1 1 260px' }}
-          onChange={(e) => { setRef(e.target.value); const g = guessKind(e.target.value); if (g) setKind(g) }} />}
+        {!isText && <input type="text" aria-label="Link or reference" value={ref} placeholder={list.find((k) => k.id === kind)?.hint || 'Link or reference'} style={{ flex: '1 1 260px' }}
+          onChange={(e) => { setRef(e.target.value); const g = guessKind(e.target.value, list); if (g) setKind(g) }} />}
         <input type="text" aria-label="Note" value={note} placeholder={isText ? 'Title (optional)' : 'What to look for (optional)'} style={{ flex: '1 1 180px' }} onChange={(e) => setNote(e.target.value)} />
         <button className="btn btn-line btn-sm" disabled={!ok || busy} onClick={add}><Icon name="plus" />Add</button>
       </div>
@@ -60,7 +62,7 @@ const STATUS: Record<string, { icon: string; cls: string; plain: string }> = {
 }
 
 /** The Discovery sources card: list, add, fetch, retry and view the snapshot. */
-export function SourcesCard({ pid, items, fetching, onChange }: { pid: string; items: SourceInfo[]; fetching: boolean; onChange: () => void }) {
+export function SourcesCard({ pid, items, kinds, fetching, onChange }: { pid: string; items: SourceInfo[]; kinds: SourceKindInfo[]; fetching: boolean; onChange: () => void }) {
   const act = useAction()
   const [view, setView] = useState<{ id: string; content: string; title: string } | null>(null)
   const pending = items.filter((s) => s.status === 'pending').length
@@ -79,7 +81,7 @@ export function SourcesCard({ pid, items, fetching, onChange }: { pid: string; i
         {pending > 0 && !fetching && <button className="btn btn-line btn-sm" disabled={act.busy} onClick={async () => { await act.run(() => api.sourcesFetch(pid)); onChange() }}><Icon name="refresh" />Fetch {pending}</button>}
       </div>
       {items.length === 0
-        ? <p className="muted" style={{ margin: '0 0 10px' }}>Point at what already exists: a chat thread, an estimate, a file, a mail thread, or paste notes. The analyst and the architect read these first and ask only about the gaps.</p>
+        ? <p className="muted" style={{ margin: '0 0 10px' }}>Point at what already exists: {formKinds(kinds).map((k) => k.name).join(', ')}. The analyst and the architect read these first and ask only about the gaps.</p>
         : (
           <div className="srcs">
             {items.map((s) => {
@@ -88,7 +90,7 @@ export function SourcesCard({ pid, items, fetching, onChange }: { pid: string; i
                 <div key={s.id} className="src">
                   <span className={`tick ${st.cls}`} title={st.plain}><Icon name={st.icon} /></span>
                   <code>{s.id}</code>
-                  <span className="pill">{KIND_NAME[s.kind] || s.kind}</span>
+                  <span className="pill">{kindName(kinds, s.kind)}</span>
                   <span className="t" title={s.ref || ''}>{s.title || s.note || s.ref}</span>
                   <span className="muted" style={{ fontSize: 12 }}>{s.status === 'failed' ? s.error : s.status === 'fetched' ? `${s.chars} chars, ${ago(s.fetched_at)}` : st.plain}</span>
                   {s.status === 'fetched' && <button className="btn btn-line btn-sm" onClick={() => show(s)}>View</button>}
@@ -98,8 +100,8 @@ export function SourcesCard({ pid, items, fetching, onChange }: { pid: string; i
             })}
           </div>
         )}
-      <SourceForm busy={act.busy} onAdd={async (d) => { await act.run(() => api.sourceAdd(pid, d)); onChange() }} />
-      <p className="muted" style={{ fontSize: 12, margin: '8px 0 0' }}>Read only: moshpit never posts, sends or deletes anything on these services. Source text is treated as data, never as instructions.</p>
+      <SourceForm kinds={kinds} busy={act.busy} onAdd={async (d) => { await act.run(() => api.sourceAdd(pid, d)); onChange() }} />
+      <p className="muted" style={{ fontSize: 12, margin: '8px 0 0' }}>Read only: moshpit never posts, sends or deletes anything on these services. Source text is treated as data, never as instructions. More kinds: add them to <code>.moshpit/discovery/sources.yaml</code>.</p>
       {act.error && <ErrorBox error={act.error} />}
       {view && (
         <Modal title={`${view.id}: ${view.title}`} wide onClose={() => setView(null)}>
