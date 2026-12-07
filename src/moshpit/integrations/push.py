@@ -70,10 +70,11 @@ def _push(conn, bus, pid, repo, branch, merge_commit, cfg, actor_type, actor_id)
         return refuse("push config needs remote and key")
     if branch not in allowed:
         return refuse(f"branch '{branch}' is not in the allow list")
-    url = _git(repo, "remote", "get-url", "origin")
-    actual = url.stdout.strip() if url.returncode == 0 else ""
-    if actual != remote:
-        return refuse(f"origin is '{actual or 'not set'}', not the configured remote")
+    # The push URLs after pushurl and insteadOf rewrites: every one must be the configured remote.
+    url = _git(repo, "remote", "get-url", "--push", "--all", "origin")
+    urls = [u.strip() for u in url.stdout.splitlines() if u.strip()] if url.returncode == 0 else []
+    if not urls or any(u != remote for u in urls):
+        return refuse(f"origin pushes to '{', '.join(urls) or 'not set'}', not the configured remote")
     try:
         argv = build_argv(branch)
     except PushRefused as e:
@@ -82,7 +83,8 @@ def _push(conn, bus, pid, repo, branch, merge_commit, cfg, actor_type, actor_id)
     old_sha = old.stdout.strip() if old.returncode == 0 else "none"
     key = str(Path(str(cfg["key"])).expanduser())
     env = {**os.environ, "GIT_SSH_COMMAND": f"ssh -i {shlex.quote(key)} -o IdentitiesOnly=yes", "GIT_TERMINAL_PROMPT": "0"}
-    r = _git(repo, *argv, env=env)
+    # Repo hooks never run here: this process is not sandboxed and its env names the deploy key.
+    r = _git(repo, "-c", "core.hooksPath=/dev/null", *argv, env=env)
     detail = {**base, "old": old_sha, "new": merge_commit, "range": f"{old_sha[:8]}..{merge_commit[:8]}"}
     if r.returncode != 0:
         # No retry, no force: a rejected push (for example not a fast-forward) waits for a human.

@@ -81,6 +81,30 @@ def test_origin_url_must_equal_the_configured_remote(env, tmp_path):
     assert run_git(env.bare, "rev-parse", "main") != sha
 
 
+def test_a_pushurl_elsewhere_is_refused(env, tmp_path):
+    """Merged work could set remote.origin.pushurl in the repo config: the push must not follow it."""
+    env.configure()
+    other = tmp_path / "elsewhere.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(other)], check=True)
+    run_git(env.repo, "config", "remote.origin.pushurl", str(other))
+    sha = env.commit()
+    out = env.run(sha)
+    assert out["outcome"] == "refused" and "elsewhere" in out["reason"]
+    assert subprocess.run(["git", "-C", str(other), "rev-parse", "main"], capture_output=True).returncode != 0
+
+
+def test_repo_hooks_do_not_run_on_push(env):
+    """A pre-push hook would run outside the sandbox with the deploy key path in its env."""
+    env.configure()
+    hook = env.repo / ".git" / "hooks" / "pre-push"
+    marker = env.dir / "hook-ran"
+    hook.write_text(f"#!/bin/sh\ntouch {marker}\nexit 0\n")
+    hook.chmod(0o755)
+    sha = env.commit()
+    assert env.run(sha)["outcome"] == "pushed"
+    assert not marker.exists()
+
+
 def test_branch_must_be_in_the_allow_list(env):
     env.configure(branches=["release"])
     sha = env.commit()
