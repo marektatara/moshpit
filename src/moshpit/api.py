@@ -31,6 +31,7 @@ from moshpit.loader import LoadError
 from moshpit.runs.manager import RunError
 from moshpit.runs.routes import install as install_run_routes
 from moshpit.sync import ProjectExists, sync_project
+from moshpit.integrations.plane import PlaneSync
 from moshpit.project_types import PROJECT_TYPE_IDS, PROJECT_TYPES
 from moshpit.template import TemplateError, git_init, slugify, write_template
 from moshpit.worktree import WorktreeError, WorktreeManager
@@ -127,6 +128,9 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
     install_run_routes(app, lead_auto=lead_auto, meter_poll_s=meter_poll_s)
     install_flow_routes(app)
     install_compare_routes(app)
+    app.state.plane = PlaneSync(path, app.state.bus)  # one-way Plane sync; off unless integrations.yaml asks
+    app.router.on_startup.append(app.state.plane.start)
+    app.router.on_shutdown.append(app.state.plane.stop)
 
     def get_conn() -> Iterator[sqlite3.Connection]:
         conn = db.connect(path)

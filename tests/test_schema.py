@@ -132,4 +132,4 @@ def test_v3_database_gets_the_question_and_proposal_gates(tmp_path):
         c.execute("INSERT INTO gate_rule (project_id, uid, gate, mode, level, created_at)"
                   f" VALUES ('p', 'g-{gate}', '{gate}', 'human', 4, 't')")
     assert c.execute("SELECT COUNT(*) n FROM advisor_trigger").fetchone()["n"] == 0
-    assert c.execute("SELECT MAX(version) v FROM schema_version").fetchone()["v"] == 4
+    assert c.execute("SELECT MAX(version) v FROM schema_version").fetchone()["v"] == db.SCHEMA_VERSION

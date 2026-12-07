@@ -357,3 +357,15 @@ CREATE TABLE IF NOT EXISTS advisor_trigger (
   fired_at TEXT NOT NULL,
   PRIMARY KEY (project_id, key)
 );
+
+-- Plane sync: which Plane object belongs to which local one (schema 5). kind: module, item, task.
+-- fingerprint is a hash of what was last sent, so an unchanged object is not written again.
+CREATE TABLE IF NOT EXISTS plane_link (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  kind TEXT NOT NULL CHECK (kind IN ('module','item','task')),
+  local_id TEXT NOT NULL,
+  plane_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, kind, local_id)
+);
