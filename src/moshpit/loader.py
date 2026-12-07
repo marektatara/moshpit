@@ -60,6 +60,7 @@ class ProjectDef(Strict):
     main_branch: str = "main"
     worktree_dir: str = ".worktrees"
     setup_command: str | None = None
+    test_command: str | None = None
     template: str = "default"
     phases: list[Phase] = Field(min_length=1)
     current_phase: str | None = None
@@ -91,6 +92,7 @@ class RoleDef(Strict):
     mode: Literal["plan", "build"] = "build"
     tools: Tools = Tools()
     mcp_servers: list[str] = []
+    eval_command: str | None = None  # must pass before review (agentic engineer)
     budget: Budget = Budget()
     rule_sets: list[str] = []
     context: Context = Context()

@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS project (
   main_branch TEXT NOT NULL DEFAULT 'main',
   worktree_dir TEXT NOT NULL DEFAULT '.worktrees',
   setup_command TEXT,
+  test_command TEXT,
   default_gate_mode TEXT NOT NULL DEFAULT 'human' CHECK (default_gate_mode IN ('human','reviewer','auto')),
   current_phase TEXT,
   max_parallel_agents INTEGER NOT NULL DEFAULT 30,
@@ -70,6 +71,7 @@ CREATE TABLE IF NOT EXISTS role (
   mode TEXT NOT NULL CHECK (mode IN ('plan','build')),
   tools TEXT NOT NULL,
   mcp_servers TEXT NOT NULL DEFAULT '[]',
+  eval_command TEXT,
   budget TEXT NOT NULL,
   rule_sets TEXT NOT NULL,
   context TEXT NOT NULL,
@@ -139,6 +141,7 @@ CREATE TABLE IF NOT EXISTS task (
   status TEXT NOT NULL DEFAULT 'backlog' CHECK (status IN ('backlog','spec','ready','building','review','done','stuck','cancelled')),
   status_before_stuck TEXT,
   agent_id TEXT,
+  role_id TEXT,
   branch TEXT NOT NULL,
   worktree_path TEXT,
   base_commit TEXT,
@@ -267,3 +270,63 @@ CREATE TRIGGER IF NOT EXISTS audit_event_no_update BEFORE UPDATE ON audit_event
 BEGIN SELECT RAISE(ABORT, 'audit_event is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_event_no_delete BEFORE DELETE ON audit_event
 BEGIN SELECT RAISE(ABORT, 'audit_event is append-only'); END;
+
+-- M3: design versions, roadmap cache, reviews and test results.
+CREATE TABLE IF NOT EXISTS design_version (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  version INTEGER NOT NULL,
+  accepted INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS milestone (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  PRIMARY KEY (project_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS roadmap_item (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  id TEXT NOT NULL,
+  milestone_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  spec_path TEXT NOT NULL,
+  PRIMARY KEY (project_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS spec (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  item_id TEXT NOT NULL,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','approved')),
+  approved_commit TEXT,
+  PRIMARY KEY (project_id, item_id)
+);
+
+CREATE TABLE IF NOT EXISTS review (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  uid TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  run_id TEXT,
+  verdict TEXT NOT NULL CHECK (verdict IN ('approve','changes')),
+  summary TEXT NOT NULL DEFAULT '',
+  findings TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS test_result (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  uid TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('tests','eval')),
+  command TEXT NOT NULL,
+  commit_sha TEXT,
+  outcome TEXT NOT NULL CHECK (outcome IN ('pass','fail','error','skipped')),
+  exit_code INTEGER,
+  log_ref TEXT,
+  ran_at TEXT NOT NULL
+);
