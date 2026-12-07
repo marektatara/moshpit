@@ -7,6 +7,7 @@ It talks to a WorkerAdapter and a GateClient only. See docs/spec/worker-adapter.
 import asyncio
 import contextlib
 import json
+import os
 import random
 import time
 from dataclasses import dataclass, field
@@ -110,6 +111,14 @@ def build_prompt(task: dict, note: str | None = None) -> str:
     return "\n\n".join(parts)
 
 
+def _env_cap() -> int:
+    """Global cap on live runs: MOSHPIT_MAX_AGENTS, default 30."""
+    try:
+        return max(1, int(os.environ.get("MOSHPIT_MAX_AGENTS", "30")))
+    except ValueError:
+        return 30
+
+
 @dataclass
 class _Entry:
     """A run that waits in the queue, or is about to start."""
@@ -177,13 +186,14 @@ class RunManager:
                  jitter: Callable[[float, float], float] = random.uniform,
                  ask_wait_s: float = 240.0, auth_check: bool = True, jitter_max_s: float = 30.0,
                  backoff_base_s: float = 30.0, backoff_cap_s: float = 900.0, poll_min_s: float = 60.0,
-                 poll_on_start: bool = False, idle_nudge: bool = True):
+                 poll_on_start: bool = False, idle_nudge: bool = True, global_cap: int | None = None):
         self.db_path, self.bus, self.adapter, self.gate = Path(db_path), bus, adapter, gate
         self.data_dir = Path(data_dir)
         self._sleep, self._clock, self._jitter = sleep, clock, jitter
         self.ask_wait_s, self.auth_check = ask_wait_s, auth_check
         self.jitter_max_s, self.backoff_base_s, self.backoff_cap_s = jitter_max_s, backoff_base_s, backoff_cap_s
         self.poll_min_s, self.poll_on_start, self.idle_nudge = poll_min_s, poll_on_start, idle_nudge
+        self.global_cap = global_cap if global_cap is not None else _env_cap()
         self.known_seats: dict[str, Seat] = {"default": Seat("default", None)}
         self.live: dict[tuple[str, str], _Live] = {}
         self.queue: list[_Entry] = []
@@ -397,14 +407,31 @@ class RunManager:
             p = c.execute("SELECT max_parallel_agents, queue_at FROM project WHERE id = ?",
                           (e.project_id,)).fetchone()
         active = sum(1 for k in self.live if k[0] == e.project_id) + self._launching
-        return (active < p["max_parallel_agents"] and not self.seat_paused(e.seat_key)
-                and self.utilization(e.seat_key) < p["queue_at"])
+        return (active < p["max_parallel_agents"] and len(self.live) + self._launching < self.global_cap
+                and not self.seat_paused(e.seat_key) and self.utilization(e.seat_key) < p["queue_at"])
+
+    def _running(self, pid: str) -> int:
+        return sum(1 for k in self.live if k[0] == pid)
+
+    def _ordered(self) -> list[_Entry]:
+        """Queue order: lead and resuming runs first, then the project with the lowest running/share."""
+        with self._db() as c:
+            shares = {r["id"]: r["share"] for r in c.execute("SELECT id, share FROM project")}
+
+        def key(e: _Entry) -> tuple:
+            fair = self._running(e.project_id) / (shares.get(e.project_id) or 1.0)
+            return (0 if e.lead else 1, 0 if e.resuming else 1,
+                    0.0 if e.lead or e.resuming else fair, e.task_created, e.seq)
+
+        return sorted(self.queue, key=key)
 
     async def _drain(self) -> None:
-        for e in sorted(self.queue, key=_Entry.order):
-            if e in self.queue and self._can_start(e):
-                self.queue.remove(e)
-                await self._launch(e)
+        while True:
+            nxt = next((e for e in self._ordered() if self._can_start(e)), None)
+            if nxt is None:
+                break
+            self.queue.remove(nxt)
+            await self._launch(nxt)
         self._schedule_drain()
 
     def _schedule_drain(self) -> None:
@@ -424,9 +451,18 @@ class RunManager:
 
         self._timers["drain"] = asyncio.create_task(wake())
 
-    def queued(self) -> list[dict]:
-        return [{"run_id": e.run_id, "agent_id": e.agent_id, "position": i + 1}
-                for i, e in enumerate(sorted(self.queue, key=_Entry.order))]
+    def queued(self, pid: str | None = None) -> list[dict]:
+        """Queued runs in start order. With `pid`, only that project (positions stay global)."""
+        return [{"project_id": e.project_id, "run_id": e.run_id, "agent_id": e.agent_id, "position": i + 1}
+                for i, e in enumerate(self._ordered()) if pid is None or e.project_id == pid]
+
+    def overview_queue(self) -> dict:
+        """Global view: cap, live runs, the queue and the per project counts."""
+        with self._db() as c:
+            rows = c.execute("SELECT id, share, max_parallel_agents FROM project ORDER BY id").fetchall()
+        return {"cap": self.global_cap, "running": len(self.live), "queued": self.queued(),
+                "by_project": [{"project_id": r["id"], "running": self._running(r["id"]),
+                                "share": r["share"], "cap": r["max_parallel_agents"]} for r in rows]}
 
     # launch ----------------------------------------------------------------------------------
 

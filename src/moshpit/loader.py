@@ -1,7 +1,7 @@
 """Load and validate a project's .moshpit/ folder. Pure file reading, no database."""
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -66,6 +66,7 @@ class ProjectDef(Strict):
     phases: list[Phase] = Field(min_length=1)
     current_phase: str | None = None
     limits: Limits = Limits()
+    discovery: dict[str, Any] | None = None  # type, overhead, max_task_hours (Discovery phase)
 
 
 class AvatarFamily(Strict):

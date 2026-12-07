@@ -81,7 +81,13 @@ async def lead_digest(pid: str, request: Request):
 
 @router.get("/projects/{pid}/queue")
 async def queue(pid: str, request: Request):
-    return {"items": _mgr(request).queued()}
+    return {"items": _mgr(request).queued(pid)}
+
+
+@router.get("/queue")
+async def global_queue(request: Request):
+    """Global queue: cap, live runs, queued runs in start order and the counts per project."""
+    return _mgr(request).overview_queue()
 
 
 @router.get("/usage/meter")
