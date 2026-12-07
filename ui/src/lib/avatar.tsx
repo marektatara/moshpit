@@ -28,7 +28,7 @@ const STATES = BS.STATES as Record<string, { name: string; plain: string; icon: 
 const ROLE_FAMILY: Record<string, string> = {
   lead: 'lead', analyst: 'analyst', architect: 'architect', designer: 'designer', planner: 'planner',
   'backend-dev': 'backend', 'frontend-dev': 'frontend', reviewer: 'reviewer', qa: 'qa', devops: 'devops',
-  'docs-writer': 'docs', 'agentic-engineer': 'synths',
+  'docs-writer': 'docs', 'agentic-engineer': 'synths', fetcher: 'scout', advisor: 'advisor',
 }
 
 const known = (map: Record<string, unknown>, k?: string) => (k && k in map ? k : undefined)

@@ -113,7 +113,8 @@ const BS = (function () {
     devops:    { band: 'Roadie',         plain: 'DevOps',               label: 'DEVOPS',    base: 'coffin',  color: 'ink',    glyph: 'infinity',  prop: 'wrench',     hair: 'beanie',   eyes: 'visor',  accent: 'amber' },
     docs:      { band: 'Liner notes',    plain: 'Docs writer',          label: 'DOCS',      base: 'square',  color: 'amber',  glyph: 'book',      prop: 'quill',      hair: 'longhair', eyes: 'dots',   accent: 'cyan' },
     synths:    { band: 'Synths',         plain: 'Agentic engineer',     label: 'AGENTIC',   base: 'round',   color: 'cyan',   glyph: 'bolt',      prop: 'torch',      hair: 'mohawk',   eyes: 'visor',  accent: 'pink' },
-    scout:     { band: 'Tour scout',     plain: 'Scout, research',      label: 'RESEARCH',  base: 'octagon', color: 'steel',  glyph: 'magnifier', prop: 'spyglass',   hair: 'horns',    eyes: 'slit',   accent: 'gold' }
+    scout:     { band: 'Tour scout',     plain: 'Scout, research',      label: 'RESEARCH',  base: 'octagon', color: 'steel',  glyph: 'magnifier', prop: 'spyglass',   hair: 'horns',    eyes: 'slit',   accent: 'gold' },
+    advisor:   { band: 'Tour manager',   plain: 'Advisor, tour manager', label: 'ADVISOR',  base: 'ticket',  color: 'amber',  glyph: 'crosshair', prop: 'lasso',      hair: 'beanie',   eyes: 'shades', accent: 'bone' }
   };
   var CUSTOM = {
     wrangler: { band: 'Migration wrangler', plain: 'Database migrations', label: 'MIGRATIONS', base: 'square',  color: 'acid', glyph: 'swap',      prop: 'lasso', hair: 'horns',  eyes: 'shades', accent: 'violet', custom: true },
@@ -224,7 +225,8 @@ const BS = (function () {
     qa: ['Edge Case', 'Flaky', 'Fuzz', 'Assert', 'Off By One'],
     devops: ['Rollback', 'Pipeline', 'Uptime', 'Hotfix', 'Green Build'],
     docs: ['Footnote', 'README', 'Changelog', 'Typo', 'Docstring'],
-    scout: ['Rabbit Hole', 'Recon', 'Deep Dive', 'Tab Hoarder', 'Source Check']
+    scout: ['Rabbit Hole', 'Recon', 'Deep Dive', 'Tab Hoarder', 'Source Check'],
+    advisor: ['Detour', 'Itinerary', 'Soundcheck', 'Curfew', 'Load-In']
   };
   var NAME_TAILS = ['Riot', 'Thunder', 'Blaze', 'Fang', 'Havoc', 'Sister', 'Gus', 'Dolly', 'Baron', 'Rex', 'Nell', 'Von Volume', 'the Loud', 'Mayhem', 'Spike', 'Duchess'];
   function stageName(family, r) {

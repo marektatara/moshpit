@@ -7,7 +7,7 @@ import { PassCard } from './Pass'
 
 export default function Approvals() {
   const { pid, detail, tick } = useProject()
-  const q = useAsync(() => api.approvals(pid!), [pid], tick)
+  const q = useAsync(() => api.approvals(pid!, undefined, false), [pid], tick)
   if (!pid) return <Navigate to="/" replace />
   const items = q.data?.items ?? []
   const open = items.filter((a) => a.status === 'open')

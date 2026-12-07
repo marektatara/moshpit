@@ -1,21 +1,70 @@
+import { useState } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { api, isMissing, type Next } from '../api'
 import { useAsync } from '../hooks'
-import { Icon } from '../lib/avatar'
+import { Avatar, Icon } from '../lib/avatar'
 import { useProject } from '../Shell'
 import { PHASE_FUN, useStore } from '../store'
-import { Bar, Empty, ErrorBox, Guard, Loading, PageHead, PhaseBar, screenPath } from '../ui'
+import { Bar, Empty, ErrorBox, Guard, Loading, PageHead, PhaseBar, ago, screenPath, useAction } from '../ui'
 import { CrewCard, CrewLink, crewSorted } from './CrewCard'
 import { PassCard } from './Pass'
 
 const ICON: Record<string, string> = { sign: 'pen', answer: 'mic', approve: 'ticket', start: 'msg', start_design: 'image', review_design: 'image', plan: 'map', dispatch: 'send', wait: 'hourglass', idle: 'disc' }
+
+function AdvisorCard({ pid, tick }: { pid: string; tick: number }) {
+  const q = useAsync(() => api.advisor(pid), [pid], tick)
+  const act = useAction()
+  const [note, setNote] = useState('')
+  const [asking, setAsking] = useState(false)
+  const d = q.data
+  const openProps = (d?.proposals ?? []).filter((p) => p.status === 'open').length
+  const ask = async () => { const r = await act.run(() => api.askAdvisor(pid, note.trim())); if (r !== undefined) { setNote(''); setAsking(false); q.reload() } }
+  return (
+    <>
+      <h2 className="sec">Advisor <small>Tour manager</small></h2>
+      <Guard loading={q.loading} error={q.error} what="the advisor">
+        <section className="card" aria-label="Advisor">
+          <div className="row wrap" style={{ marginBottom: 8 }}>
+            <Avatar spec={{ family: 'advisor' }} size={40} state={d?.run_id ? 'working' : undefined} />
+            <div>
+              <div style={{ fontWeight: 700 }}>Detour Dee</div>
+              <span className="plain">{d?.run_id ? 'Looking at the plan now' : 'Idle, waiting for a trigger'}</span>
+            </div>
+            <span className="grow" />
+            <Link to={`/p/${pid}/inbox`} className="btn btn-line btn-sm"><Icon name="mic" />{openProps} open proposal{openProps === 1 ? '' : 's'}</Link>
+            {d?.run_id && <Link to={`/p/${pid}/runs/${d.run_id}`} className="btn btn-line btn-sm"><Icon name="activity" />Live run</Link>}
+          </div>
+          <div className="plain" style={{ margin: '8px 0 4px' }}>Last triggers</div>
+          {(d?.triggers ?? []).length === 0
+            ? <div className="note">No triggers yet. The advisor looks when something changes in the plan.</div>
+            : <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13.5 }}>{(d?.triggers ?? []).slice(0, 3).map((t) => <li key={t.key}>{t.reason} <span className="plain">({t.kind}, {ago(t.fired_at)})</span></li>)}</ul>}
+          {d?.spend && d.spend.budget_usd > 0 && <div style={{ marginTop: 10 }}><Bar value={d.spend.used_usd} total={d.spend.budget_usd} hot={d.spend.ratio > 0.85} /><span className="plain">Spent ${d.spend.used_usd.toFixed(2)} of ${d.spend.budget_usd.toFixed(2)}</span></div>}
+          <div style={{ marginTop: 12 }}>
+            {!asking
+              ? <button className="btn btn-go btn-sm" onClick={() => setAsking(true)}><Icon name="send" />Ask the advisor</button>
+              : (
+                <div className="stack">
+                  <textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Optional note, for example: check the budget" aria-label="Note for the advisor" />
+                  <div className="row">
+                    <button className="btn btn-go btn-sm" disabled={act.busy} onClick={ask}><Icon name="send" />Look now</button>
+                    <button className="btn btn-line btn-sm" onClick={() => setAsking(false)}>Cancel</button>
+                  </div>
+                </div>
+              )}
+            {act.error && <ErrorBox error={act.error} />}
+          </div>
+        </section>
+      </Guard>
+    </>
+  )
+}
 
 export default function ProjectHome() {
   const { pid, detail, detailError, tick } = useProject()
   const nav = useNavigate()
   const { overview } = useStore()
   const nextQ = useAsync(() => api.next(pid!), [pid], tick)
-  const appr = useAsync(() => api.approvals(pid!, 'open'), [pid], tick)
+  const appr = useAsync(() => api.approvals(pid!, 'open', false), [pid], tick)
   if (!pid) return <Navigate to="/" replace />
 
   // /next may not exist yet: use the overview card as a fallback.
@@ -64,6 +113,8 @@ export default function ProjectHome() {
       <h2 className="sec">The crew <small>{detail.agents.length} agents</small><span className="grow" style={{ flex: 1 }} /><CrewLink pid={pid} /></h2>
       <div className="crewgrid">{crewSorted(detail).map((a) => <CrewCard key={a.id} a={a} d={detail} />)}</div>
       {detail.agents.length === 0 && <Empty icon="users" title="No crew yet">Agents appear here with a stage name and their job label. Sync the project to load the default crew.</Empty>}
+
+      <AdvisorCard pid={pid} tick={tick} />
 
       <h2 className="sec">Backstage passes waiting <small>{passes.length}</small></h2>
       <Guard loading={appr.loading} error={appr.error} what="passes">
