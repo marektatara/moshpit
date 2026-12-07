@@ -380,15 +380,15 @@ def test_phase_exit_on_approval(conn, bus, pid):
     set_rules(conn, pid, ("phase", "human", None, None))
     res = raise_(conn, bus, pid, "phase", title="Approve the brief")
     a = res.approval
-    assert a["payload"]["phase_id"] == "intake"
-    assert phase_status(conn, pid) == {"intake": "at_gate", "design": "pending", "build": "pending"}
-    row = conn.execute("SELECT exit_approval_id FROM phase WHERE id='intake'").fetchone()
+    assert a["payload"]["phase_id"] == "discovery"
+    assert phase_status(conn, pid) == {"discovery": "at_gate", "design": "pending", "build": "pending"}
+    row = conn.execute("SELECT exit_approval_id FROM phase WHERE id='discovery'").fetchone()
     assert row[0] == a["id"]
     approvals.decide(conn, bus, pid, a["id"], "approve", decider_kind="human", decider_id="m")
-    assert phase_status(conn, pid) == {"intake": "done", "design": "active", "build": "pending"}
+    assert phase_status(conn, pid) == {"discovery": "done", "design": "active", "build": "pending"}
     p = conn.execute("SELECT current_phase FROM project WHERE id=?", (pid,)).fetchone()
     assert p[0] == "design"
-    row = conn.execute("SELECT ended_at FROM phase WHERE id='intake'").fetchone()
+    row = conn.execute("SELECT ended_at FROM phase WHERE id='discovery'").fetchone()
     assert row[0]
     assert conn.execute("SELECT started_at FROM phase WHERE id='design'").fetchone()[0]
     assert "advanced phase" in audit_actions(conn)
@@ -398,7 +398,7 @@ def test_phase_reject_returns_to_active(conn, bus, pid):
     set_rules(conn, pid, ("phase", "human", None, None))
     a = raise_(conn, bus, pid, "phase").approval["id"]
     approvals.decide(conn, bus, pid, a, "reject", decider_kind="human", decider_id="m", note="more")
-    assert phase_status(conn, pid)["intake"] == "active"
+    assert phase_status(conn, pid)["discovery"] == "active"
     # can be raised again
     assert raise_(conn, bus, pid, "phase").approval["id"] == "AP-2"
 
@@ -429,7 +429,7 @@ def test_phase_gate_rules(conn, bus, pid):
     with pytest.raises(GateError) as e:
         raise_(conn, bus, pid, "phase", payload={"phase_id": "nope"})
     assert e.value.code == "UNKNOWN_PHASE"
-    conn.execute("UPDATE phase SET exit_gate='none' WHERE id='intake'")
+    conn.execute("UPDATE phase SET exit_gate='none' WHERE id='discovery'")
     conn.commit()
     with pytest.raises(GateError) as e:
         raise_(conn, bus, pid, "phase")
@@ -440,14 +440,14 @@ def test_phase_reversal_reopens(conn, bus, pid):
     set_rules(conn, pid, ("phase", "auto", None, None))
     a = raise_(conn, bus, pid, "phase").approval["id"]
     approvals.reverse(conn, bus, pid, a, decider_id="m", note="too early")
-    assert phase_status(conn, pid) == {"intake": "reopened", "design": "pending", "build": "pending"}
-    assert conn.execute("SELECT current_phase FROM project").fetchone()[0] == "intake"
+    assert phase_status(conn, pid) == {"discovery": "reopened", "design": "pending", "build": "pending"}
+    assert conn.execute("SELECT current_phase FROM project").fetchone()[0] == "discovery"
 
 
 def test_last_phase_gate_just_finishes(conn, bus, pid):
     set_rules(conn, pid, ("phase", "auto", None, None))
     conn.execute("UPDATE phase SET exit_gate='phase' WHERE id='build'")
-    for ph in ("intake", "design"):
+    for ph in ("discovery", "design"):
         raise_(conn, bus, pid, "phase", payload={"phase_id": ph})
     raise_(conn, bus, pid, "phase", payload={"phase_id": "build"})
     assert phase_status(conn, pid)["build"] == "done"

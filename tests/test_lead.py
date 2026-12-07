@@ -81,7 +81,7 @@ def test_digest_has_phase_open_lead_approvals_tasks_stuck_and_audit(env):
     env.conn.execute("UPDATE agent SET status = 'stuck', step = 'task too big' WHERE project_id='demo' AND id='A-06'")
     env.conn.commit()
     d = build_digest(env.conn, "demo")
-    assert "Phase: intake. Autonomy: autonomous." in d
+    assert "Phase: discovery. Autonomy: autonomous." in d
     assert "## Approvals waiting for you (lead)" in d and "AP-1 [risky] Allow Bash(npm publish)" in d
     assert "from A-05 (Garage Gus, backend-dev)" in d and f"task {t1} (Build api)" in d and "npm publish" in d
     assert "building 1" in d and "stuck 1" in d and f"- {t1} [building] Build api" in d

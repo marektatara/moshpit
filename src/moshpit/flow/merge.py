@@ -3,7 +3,7 @@
 import sqlite3
 
 from moshpit import audit
-from moshpit.flow.brief import publish
+from moshpit.flow.discovery import publish
 from moshpit.flow.gitio import REPO_LOCK, git, head
 from moshpit.gates import tasks
 from moshpit.gates.errors import GateError

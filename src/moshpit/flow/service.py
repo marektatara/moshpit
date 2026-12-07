@@ -1,8 +1,8 @@
-"""The project flow, orchestrated: Intake chat, Design rounds, Build (plan, assign, checks, review, merge).
+"""The project flow, orchestrated: Discovery chat and rounds, Design rounds, Build (plan, assign, checks, review, merge).
 
 `FlowService` is on `app.state.flow` and on `RunManager.flow` (the worker tools call it).
 Rules of thumb: state changes go through the existing gates; every change writes an audit event and
-publishes a bus event (kinds brief, design, plan, tests, review, merge, task, approval).
+publishes a bus event (kinds discovery, design, plan, tests, review, merge, task, approval).
 """
 
 import asyncio
@@ -16,9 +16,10 @@ import anyio
 
 from moshpit import audit, db
 from moshpit.events import append_run_event
-from moshpit.flow import brief, checks, design, merge, plan
-from moshpit.flow.brief import publish
+from moshpit.flow import checks, design, discovery, merge, plan
+from moshpit.flow.discovery import publish
 from moshpit.flow.gitio import commit_paths, git
+from moshpit.digest import lead_prompt
 from moshpit.gates import approvals, tasks
 from moshpit.gates.errors import GateError
 from moshpit.runs.manager import RunError
@@ -30,11 +31,14 @@ DEFAULT_ROLE = plan.DEFAULT_ROLE
 class FlowService:
     def __init__(self, db_path: Path | str, bus, get_mgr: Callable, actor: str = "local", *,
                  auto_review: bool = True, max_test_failures: int = MAX_TEST_FAILURES, check_timeout: int = checks.TIMEOUT_S,
-                 wait_run_s: float = 60.0):
+                 wait_run_s: float = 60.0, poll_s: float = 0.05, max_tries: int = 1200,
+                 feasibility_delay_s: float = 10.0):
         """auto_review: when a builder reports done, run the checks and start the reviewer by itself."""
         self.db_path, self.bus, self.get_mgr, self.actor = Path(db_path), bus, get_mgr, actor
         self.auto_review, self.max_test_failures, self.check_timeout = auto_review, max_test_failures, check_timeout
-        self.wait_run_s = wait_run_s
+        self.wait_run_s, self.poll_s, self.max_tries = wait_run_s, poll_s, max_tries
+        self.feasibility_delay_s = feasibility_delay_s  # wait after the last saved screen before the architect checks it
+        self._feas: dict[tuple[str, int], asyncio.Task] = {}
         self.background: set[asyncio.Task] = set()
 
     # helpers ---------------------------------------------------------------------------------
@@ -99,17 +103,54 @@ class FlowService:
         while (pid, run_id) in mgr.live and loop.time() < end:
             await asyncio.sleep(0.02)
 
-    # Intake ----------------------------------------------------------------------------------
+    # Discovery -------------------------------------------------------------------------------
 
-    def intake_prompt(self, c, project: dict, text: str | None) -> str:
-        b = brief.get_brief(c, project)
-        lines = [f"Intake for project '{project['name']}'. You are the analyst. The brief is written to "
-                 "the project through moshpit_brief_update (never edit files).", "", "Brief so far:"]
-        for s in b["sections"]:
-            lines.append(f"- {s['title']} ({'complete' if s['complete'] else 'open'}): {s['text'][:300] or 'empty'}")
-        if b["material"]:
+    def _bg(self, coro, what: str, pid: str) -> None:
+        """Run a step in the background; a failure is written to the audit log and does not stop the flow."""
+        async def run():
+            try:
+                await coro
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                with self.conn() as c:
+                    audit.record(c, pid, f"{what} failed", "discovery", what, {"error": f"{type(e).__name__}: {e}"},
+                                 actor_type="moshpit", actor_id="moshpit")
+                    c.commit()
+        self._spawn(run())
+
+    def _later(self, coro_fn, *args) -> None:
+        """Run a coroutine in the background from sync code: an HTTP worker thread or the event loop."""
+        coro = coro_fn(*args)
+        try:
+            anyio.from_thread.run_sync(self._spawn, coro)
+            return
+        except Exception:
+            pass
+        try:
+            asyncio.get_running_loop()
+            self._spawn(coro)
+        except RuntimeError:
+            coro.close()
+
+    def discovery_prompt(self, c, project: dict, role: str, text: str | None = None) -> str:
+        """First prompt of an analyst or architect run: project type, question bank, both documents, material."""
+        st = discovery.state(c, project)
+        other = "architect" if role == "analyst" else "analyst"
+        covers = ("goal, metric, owner, users, scope, acceptance and pre-work" if other == "analyst" else
+                  "existing systems, data, access, quality targets, cost, privacy and deployment")
+        lines = [f"Discovery for project '{project['name']}'. You are the {role}. Write your document through the moshpit "
+                 f"tools (never edit files). Project type: {st['project_type']}. The {other} works in parallel and covers "
+                 f"{covers}; do not ask the same questions.", "",
+                 discovery.bank_text(project["repo_path"], st["project_type"], role), "",
+                 "Documents so far:", discovery.documents_text(c, project, limit=600)]
+        est = discovery.estimate_view(c, project)
+        if est:
+            lines += ["", f"Estimate so far: {est['totals']['tasks']} tasks, {est['totals']['hours']} h."]
+        material = discovery.list_material(project["repo_path"])
+        if material:
             lines += ["", "Material the human attached (read it with Read):"] + [
-                f"- {Path(project['repo_path']) / '.moshpit/brief/material' / m['name']}" for m in b["material"]]
+                f"- {Path(project['repo_path']) / discovery.rel('material', m['name'])}" for m in material]
         if text:
             lines += ["", f"The human says: {text}"]
         return "\n".join(lines)
@@ -117,86 +158,295 @@ class FlowService:
     def _human_event(self, c, pid: str, run_id: str, **payload) -> None:
         append_run_event(c, self.bus, pid, run_id, "system", {"event": "human_message", **payload})
 
-    async def intake_message(self, pid: str, text: str) -> dict:
-        """A human chat message for the analyst. Starts the analyst run on the first message."""
+    def _fresh_prompt(self, pid: str, role: str, extra: str | None = None) -> str:
         with self.conn() as c:
             p = self.project(c, pid)
-            self.require_phase(p, "intake")
-            live = self.live_run(pid, "analyst")
-            if not live:
-                prompt = self.intake_prompt(c, p, text)
-        if live:
+            return self.discovery_prompt(c, p, role) + (f"\n\n{extra}" if extra else "")
+
+    async def _deliver(self, pid: str, role: str, text: str, *, fresh: bool = True) -> str | None:
+        """Send text to the live run of a role. The run may be mid-turn: try again shortly. With no live run,
+        start one (its first prompt carries the documents) when `fresh` is set. Returns the run id."""
+        for _ in range(self.max_tries):
+            run = self.live_run(pid, role)
+            if not run:
+                if not fresh:
+                    return None
+                return (await self._start(pid, role, self._fresh_prompt(pid, role, text)))["id"]
             try:
-                await self.get_mgr().send_message(pid, live, text)
+                await self.get_mgr().send_message(pid, run, text)
+                return run
             except RunError as e:
-                raise GateError(e.status, e.code, e.message)
-            run_id = live
-        else:
-            run_id = (await self._start(pid, "analyst", prompt))["id"]
+                if e.code not in ("TURN_RUNNING", "SEAT_PAUSED", "RUN_NOT_ACTIVE"):
+                    raise
+                await asyncio.sleep(self.poll_s)
+        return None
+
+    async def discovery_message(self, pid: str, text: str, to: str | None = None) -> dict:
+        """A human chat message for the analyst, the architect or both. The first message starts their runs."""
+        if to not in (None, "both", *discovery.DOC_OF_ROLE):
+            raise GateError(422, "BAD_RECIPIENT", "to must be analyst, architect or both")
+        roles = list(discovery.DOC_OF_ROLE) if to in (None, "both") else [to]
         with self.conn() as c:
-            self._human_event(c, pid, run_id, text=text)
-            audit.record(c, pid, "sent intake message", "run", run_id, {"chars": len(text)}, actor_id=self.actor)
+            p = self.project(c, pid)
+            self.require_phase(p, "discovery")
+            live = {r: self.live_run(pid, r) for r in roles}
+            prompts = {r: self.discovery_prompt(c, p, r, text) for r in roles if not live[r]}
+            if discovery.state(c, p)["stage"] == "not_started":
+                discovery.set_state(c, p, self.bus, stage="working")
+        run_ids, started = {}, []
+        for r in roles:
+            if live[r]:
+                run_ids[r] = live[r]
+                self._bg(self._deliver(pid, r, text), "send message", pid)
+            else:
+                run_ids[r] = (await self._start(pid, r, prompts[r]))["id"]
+                started.append(r)
+        with self.conn() as c:
+            self._human_event(c, pid, run_ids[roles[0]], text=text, to=to or "both")
+            audit.record(c, pid, "sent discovery message", "run", run_ids[roles[0]],
+                         {"chars": len(text), "to": to or "both"}, actor_id=self.actor)
             c.commit()
-        return {"run_id": run_id, "started": not live}
+        return {"started": started, "run_ids": run_ids}
 
     async def attached(self, pid: str, info: dict) -> None:
-        """Tell the analyst about a new attachment (best effort) and log it in the chat."""
-        run = self.live_run(pid, "analyst")
-        if not run:
+        """Tell the live Discovery agents about a new attachment (best effort) and log it in the chat."""
+        runs = {r: self.live_run(pid, r) for r in discovery.DOC_OF_ROLE}
+        runs = {r: v for r, v in runs.items() if v}
+        if not runs:
             return
         with self.conn() as c:
-            self._human_event(c, pid, run, attachment=info["name"], text=f"attached {info['name']}")
-        with contextlib.suppress(RunError):
-            await self.get_mgr().send_message(pid, run, f"The human attached a file: {info['path']}")
+            self._human_event(c, pid, next(iter(runs.values())), attachment=info["name"], text=f"attached {info['name']}")
+        for r, run in runs.items():
+            with contextlib.suppress(RunError):
+                await self.get_mgr().send_message(pid, run, f"The human attached a file: {info['path']}")
 
-    def chat(self, c, pid: str, role: str = "analyst", limit: int = 200) -> dict:
+    def chat(self, c, pid: str, limit: int = 200) -> dict:
+        """The Discovery chat: human messages and what both agents said or asked, tagged with role and agent."""
         rows = c.execute(
-            "SELECT e.run_id, e.seq, e.ts, e.kind, e.payload FROM run_event e JOIN run r ON r.project_id = e.project_id"
-            " AND r.id = e.run_id JOIN agent a ON a.project_id = r.project_id AND a.id = r.agent_id"
-            " WHERE e.project_id = ? AND a.role_id = ? AND e.kind IN ('assistant', 'question', 'system')"
-            " ORDER BY e.rowid", (pid, role)).fetchall()
+            "SELECT e.run_id, e.seq, e.ts, e.kind, e.payload, a.role_id, a.id AS agent_id FROM run_event e"
+            " JOIN run r ON r.project_id = e.project_id AND r.id = e.run_id"
+            " JOIN agent a ON a.project_id = r.project_id AND a.id = r.agent_id"
+            " WHERE e.project_id = ? AND a.role_id IN ('analyst', 'architect') AND e.kind IN ('assistant', 'question', 'system')"
+            " ORDER BY e.rowid", (pid,)).fetchall()
         items = []
         for r in rows:
             d = json.loads(r["payload"])
             base = {"id": f"{r['run_id']}:{r['seq']}", "run_id": r["run_id"], "seq": r["seq"], "ts": r["ts"]}
+            tag = {"role": r["role_id"], "agent_id": r["agent_id"]}
             if r["kind"] == "assistant":
-                items.append({**base, "from": "agent", "text": d.get("text", "")})
+                items.append({**base, "from": "agent", **tag, "text": d.get("text", "")})
             elif r["kind"] == "question":
                 qs = d.get("questions") or [{"text": d.get("question", ""), "options": d.get("options", [])}]
-                items.append({**base, "from": "agent", "type": "question", "questions": qs,
+                items.append({**base, "from": "agent", **tag, "type": "question", "questions": qs,
                               "text": " ".join(q.get("text", "") for q in qs)})
             elif d.get("event") == "human_message":
-                items.append({**base, "from": "human", "text": d.get("text", ""), **({"attachment": d["attachment"]} if "attachment" in d else {})})
+                items.append({**base, "from": "human", "role": None, "agent_id": None, "to": d.get("to"),
+                              "text": d.get("text", ""), **({"attachment": d["attachment"]} if "attachment" in d else {})})
         pending = [dict(a) | {"payload": json.loads(a["payload"])} for a in c.execute(
             "SELECT ap.* FROM approval ap JOIN agent a ON a.project_id = ap.project_id AND a.id = ap.agent_id"
-            " WHERE ap.project_id = ? AND ap.gate = 'stuck' AND ap.status = 'open' AND a.role_id = ?", (pid, role))]
-        return {"items": items[-limit:], "pending_questions": pending, "run_id": self.live_run(pid, role)}
+            " WHERE ap.project_id = ? AND ap.gate = 'stuck' AND ap.status = 'open'"
+            " AND a.role_id IN ('analyst', 'architect')", (pid,))]
+        return {"items": items[-limit:], "pending_questions": pending}
 
-    async def brief_update(self, pid: str, agent_id: str, section: str, text: str | None, complete: bool | None) -> str:
+    def discovery_view(self, c, pid: str) -> dict:
+        p = self.project(c, pid)
+        st = discovery.state(c, p)
+        mgr = self.get_mgr()
+        lead = mgr.lead_runs(pid)
+        return {
+            "stage": st["stage"], "project_type": st["project_type"],
+            "brief": discovery.get_doc(c, p, "brief"), "architecture": discovery.get_doc(c, p, "architecture"),
+            "estimate": discovery.estimate_view(c, p), "challenge": discovery.read_challenge(p["repo_path"]),
+            "verdict": st["verdict"], "material": discovery.list_material(p["repo_path"]),
+            "ready": {"analyst": st["ba_ready"], "architect": st["architect_ready"]},
+            "challenged": {"analyst": st["ba_challenged"], "architect": st["architect_challenged"]},
+            "runs": {"analyst": self.live_run(pid, "analyst"), "architect": self.live_run(pid, "architect"),
+                     "lead": lead[0][1] if lead else None}}
+
+    # tools of the Discovery agents ---
+
+    async def doc_update(self, pid: str, agent_id: str, doc: str, section: str, text: str | None,
+                         complete: bool | None) -> str:
         with self.conn() as c:
             p = self.project(c, pid)
-            b = brief.update_section(c, self.bus, p, section, text, complete, actor_type="agent", actor_id=agent_id)
-        return f"ok. {b['required_complete']} of {b['required_total']} required sections complete."
+            out = discovery.update_section(c, self.bus, p, section, text, complete, actor_type="agent", actor_id=agent_id, doc=doc)
+        return f"ok. {out['required_complete']} of {out['required_total']} required {doc} sections complete."
 
-    def sign_brief(self, c, pid: str) -> dict:
+    async def estimate_write(self, pid: str, agent_id: str, raw: dict) -> str:
+        with self.conn() as c:
+            view = discovery.write_estimate(c, self.bus, self.project(c, pid), raw, actor_type="agent", actor_id=agent_id)
+        return json.dumps({"saved": True, "totals": view["totals"], "problems": view["problems"]})
+
+    async def discovery_ready(self, pid: str, agent_id: str, role: str, note: str) -> str:
+        doc = discovery.DOC_OF_ROLE.get(role)
+        if not doc:
+            raise GateError(403, "NOT_A_DISCOVERY_ROLE", "only the analyst and the architect mark their document ready")
+        with self.conn() as c:
+            p = self.project(c, pid)
+            self.require_phase(p, "discovery")
+            missing = discovery.missing_required(c, p, doc)
+            if missing:
+                raise GateError(422, "SECTIONS_MISSING", f"required sections are not complete: {', '.join(missing)}")
+            st = discovery.state(c, p)
+            discovery.set_state(c, p, self.bus, **{("ba_ready" if role == "analyst" else "architect_ready"): True},
+                                **({"stage": "working"} if st["stage"] == "not_started" else {}))
+            audit.record(c, pid, "marked document ready", "discovery", role, {"note": note[:300]},
+                         actor_type="agent", actor_id=agent_id)
+            c.commit()
+            st = discovery.state(c, p)
+            go = st["ba_ready"] and st["architect_ready"] and st["stage"] == "working"
+            if go:
+                discovery.set_state(c, p, self.bus, stage="challenge")
+        if go:
+            self._bg(self._start_challenge(pid), "start challenge", pid)
+            return "ok. Both documents are ready. A challenge round starts: you will get the other document."
+        return "ok. Marked ready. Waiting for the other agent."
+
+    def challenge_prompt(self, c, project: dict, role: str) -> str:
+        other = "architecture" if role == "analyst" else "brief"
+        lines = ["Challenge round. Both documents are complete. Challenge the " + other + " against the goal of the project. "
+                 "Is it the real goal, is it testable, is anything missing or too big for phase 1? Write the result with "
+                 "moshpit_challenge_write (text, and verdict ok or concerns). Do not change your own document yet.", "",
+                 discovery.documents_text(c, project, (other,), limit=3000)]
+        est = discovery.estimate_view(c, project)
+        if role == "analyst" and est:
+            lines += ["", "Estimate:", json.dumps(est["totals"]), *(
+                f"- {t['id']} [{t['priority']}, {t['hours']} h, {t['role']}] {t['title']}"
+                for e in est["epics"] for t in e["tasks"])]
+            if est["problems"]:
+                lines += ["Estimate problems: " + "; ".join(est["problems"])]
+        return "\n".join(lines)
+
+    async def _start_challenge(self, pid: str) -> None:
+        for role in discovery.DOC_OF_ROLE:
+            with self.conn() as c:
+                text = self.challenge_prompt(c, self.project(c, pid), role)
+            await self._deliver(pid, role, text)
+
+    async def challenge_write(self, pid: str, agent_id: str, role: str, text: str, verdict: str) -> str:
+        with self.conn() as c:
+            p = self.project(c, pid)
+            self.require_phase(p, "discovery")
+            st = discovery.state(c, p)
+            if st["stage"] in ("not_started", "working"):
+                raise GateError(409, "NO_CHALLENGE_YET", "the challenge round starts when both documents are ready")
+            discovery.write_challenge(c, self.bus, p, role, text, verdict, actor_id=agent_id)
+            st = discovery.state(c, p)
+            go = st["ba_challenged"] and st["architect_challenged"] and st["stage"] == "challenge"
+            if go:
+                discovery.set_state(c, p, self.bus, stage="verdict")
+        if go:
+            self._bg(self._start_verdict(pid), "start verdict", pid)
+            return "ok. Both challenges are written. You get the other challenge once; update your document if it is right."
+        return "ok. Waiting for the other challenge."
+
+    def verdict_prompt(self, c, project: dict) -> str:
+        st = discovery.state(c, project)
+        ch = discovery.read_challenge(project["repo_path"])
+        chk = discovery.run_checks(c, project)
+        est = discovery.estimate_view(c, project)
+        lines = ["Discovery verdict. The analyst and the architect have written their documents and challenged each other. "
+                 "Is this the best we can ship? Answer with moshpit_verdict_write (best true or false, a short summary "
+                 "with why, and the open trade-offs, one per line).", "",
+                 discovery.documents_text(c, project, limit=1500), "",
+                 "Estimate totals: " + (json.dumps(est["totals"]) if est else "no estimate"), "", "Challenges:"]
+        for k, (_, title) in discovery.CHALLENGES.items():
+            v = ch[k]
+            lines.append(f"- {title}: " + (f"[{v['verdict']}] {v['text']}" if v else "none"))
+        lines += ["", "Checks:"] + [f"- {x['id']}: {'ok' if x['ok'] else 'FAIL'}{' (warning)' if x['warning'] else ''}. {x['detail']}"
+                                     for x in chk["checks"] if x["id"] != "verdict"]
+        return "\n".join(lines)
+
+    async def _ask_lead(self, pid: str, text: str) -> None:
+        """Message the live lead, or start one whose first prompt is the digest plus `text`."""
+        mgr = self.get_mgr()
+        for _ in range(self.max_tries):
+            live = mgr.lead_runs(pid)
+            if not live:
+                with self.conn() as c:
+                    prompt = lead_prompt(c, pid) + "\n\n" + text
+                try:
+                    await mgr.start_lead(pid, prompt)
+                except RunError as e:
+                    raise GateError(e.status, e.code, e.message)
+                return
+            try:
+                await mgr.send_message(pid, live[0][1], text)
+                return
+            except RunError as e:
+                if e.code not in ("TURN_RUNNING", "SEAT_PAUSED", "RUN_NOT_ACTIVE"):
+                    raise
+                await asyncio.sleep(self.poll_s)
+
+    async def _start_verdict(self, pid: str) -> None:
+        """Each agent gets the other's challenge once, then the lead is asked for the verdict."""
+        with self.conn() as c:
+            p = self.project(c, pid)
+            ch = discovery.read_challenge(p["repo_path"])
+            lead_text = self.verdict_prompt(c, p)
+        for role, key in (("analyst", "architect_on_brief"), ("architect", "ba_on_architecture")):
+            v = ch[key]
+            if v:
+                await self._deliver(pid, role, (
+                    f"The {'architect' if role == 'analyst' else 'analyst'} challenged your document ({v['verdict']}):\n\n"
+                    f"{v['text']}\n\nUpdate your document if the challenge is right. This is the only round."))
+        await self._ask_lead(pid, lead_text)
+
+    async def verdict_write(self, pid: str, agent_id: str, best: bool, summary: str, tradeoffs: list[str]) -> str:
+        with self.conn() as c:
+            p = self.project(c, pid)
+            self.require_phase(p, "discovery")
+            if discovery.state(c, p)["stage"] != "verdict":
+                raise GateError(409, "NO_VERDICT_WANTED", "a verdict is wanted only after both challenges are written")
+            discovery.write_verdict(c, self.bus, p, best, summary, tradeoffs, actor_id=agent_id)
+            discovery.set_state(c, p, self.bus, stage="ready")
+            auto = p["autonomy"] == "autonomous"
+        if auto:  # the lead decides the gate in autonomous mode: raise it now
+            with self.conn() as c:
+                with contextlib.suppress(GateError):
+                    self.sign_discovery(c, pid)
+        return "ok. The verdict is saved. Discovery is ready to sign."
+
+    def sign_discovery(self, c, pid: str) -> dict:
+        """Raise the phase gate 'Sign the brief and architecture'. Allowed once both documents have their required sections."""
         p = self.project(c, pid)
-        self.require_phase(p, "intake")
-        b = brief.get_brief(c, p)
-        if not b["signable"]:
-            raise GateError(409, "BRIEF_EMPTY", "the brief has no vision yet; talk to the analyst first")
-        open_n = [s["section"] for s in b["sections"] if s["required"] and not s["complete"]]
-        res = approvals.raise_gate(c, self.bus, pid, "phase", "Sign the brief",
-                                   payload={"phase_id": "intake", "incomplete": open_n})
+        self.require_phase(p, "discovery")
+        missing = {d: m for d in discovery.DOCS if (m := discovery.missing_required(c, p, d))}
+        if missing:
+            raise GateError(409, "DISCOVERY_INCOMPLETE", "required sections are not complete: " + "; ".join(
+                f"{d}: {', '.join(m)}" for d, m in missing.items()))
+        if c.execute("SELECT 1 FROM approval WHERE project_id = ? AND gate = 'phase' AND status = 'open'"
+                     " AND json_extract(payload, '$.phase_id') = 'discovery'", (pid,)).fetchone():
+            raise GateError(409, "GATE_OPEN", "the gate to sign Discovery is already open")
+        st = discovery.state(c, p)
+        skipped = [s for s, done in (("challenge", st["ba_challenged"] and st["architect_challenged"]),
+                                     ("verdict", st["verdict"] is not None)) if not done]
+        chk = discovery.run_checks(c, p)
+        res = approvals.raise_gate(c, self.bus, pid, "phase", discovery.GATE_TITLE,
+                                   payload={"phase_id": "discovery", "checks": chk["checks"], "verdict": st["verdict"],
+                                            "skipped": skipped})
         return self._gate_out(c, res)
+
+    async def _reject_notice(self, pid: str, note: str | None) -> None:
+        text = ("The human did not sign the brief and the architecture."
+                + (f" Note: {note}" if note else "") +
+                " Update your document, then call moshpit_discovery_ready again.")
+        for role in discovery.DOC_OF_ROLE:
+            await self._deliver(pid, role, text)
+
+    def discovery_rejected(self, c, a: dict) -> dict:
+        p = self.project(c, a["project_id"])
+        discovery.set_state(c, p, self.bus, stage="working", ba_ready=False, architect_ready=False,
+                            ba_challenged=False, architect_challenged=False, verdict=None)
+        self._later(self._reject_notice, a["project_id"], a.get("decision_note"))
+        return {"discovery": "back to working"}
 
     # Design ----------------------------------------------------------------------------------
 
     def designer_prompt(self, c, project: dict, extra: str | None = None, version: int | None = None) -> str:
-        b = brief.get_brief(c, project)
         parts = [f"Design for project '{project['name']}'. You are the designer. Save every screen with "
                  "moshpit_design_write (one self-contained HTML page per screen; moshpit renders the pictures).",
-                 "", "The signed brief:"]
-        parts += [f"## {s['title']}\n{s['text']}" for s in b["sections"] if s["text"]]
+                 "", "The signed brief and architecture:", discovery.documents_text(c, project)]
         if version:
             screens = ", ".join(s["id"] for s in design.read_screens(project["repo_path"], version)) or "none yet"
             parts += ["", f"You are working on version v{version}. Screens so far: {screens}."]
@@ -222,7 +472,68 @@ class FlowService:
                                            actor_type="agent", actor_id=agent_id)
         res = await asyncio.to_thread(work)
         note = f" Warning: {res['warning']}" if res["warning"] else " Rendered desktop and phone pictures."
+        self._schedule_feasibility(pid, res["version"])
         return f"saved v{res['version']}/{screen}.{note}"
+
+    # architect: feasibility of the mockups ---
+
+    def _schedule_feasibility(self, pid: str, version: int) -> None:
+        """A design version was saved. Wait for the designer to stop saving screens, then ask the architect once."""
+        key = (pid, version)
+        old = self._feas.pop(key, None)
+        if old:
+            old.cancel()
+
+        async def later():
+            await asyncio.sleep(self.feasibility_delay_s)
+            self._feas.pop(key, None)
+            await self.request_feasibility(pid, version)
+
+        t = asyncio.create_task(later())
+        self._feas[key] = t
+        self.background.add(t)
+        t.add_done_callback(self.background.discard)
+
+    def feasibility_prompt(self, c, project: dict, version: int) -> str:
+        screens = design.read_screens(project["repo_path"], version)
+        lines = [f"Design feasibility for project '{project['name']}'. You are the architect. The designer saved mockup "
+                 f"version v{version}. Check the screens against the architecture: what is hard, what needs a decision, "
+                 "what is cheap, and anything the architecture does not support. Report with moshpit_feasibility_write "
+                 f"(version {version}, verdict ok, concerns or blocker, and short notes).", "",
+                 "Screens (read the HTML with Read):"]
+        lines += [f"- {s['id']}: {s['title']} (.moshpit/design/v{version}/{s['file']})" for s in screens]
+        lines += ["", discovery.documents_text(c, project, ("architecture",), limit=1500)]
+        return "\n".join(lines)
+
+    async def request_feasibility(self, pid: str, version: int) -> str | None:
+        """Send the architect the screens of a version. Starts an architect run when none is live."""
+        with self.conn() as c:
+            p = self.project(c, pid)
+            if p["current_phase"] != "design" or not design.read_screens(p["repo_path"], version):
+                return None
+            if not c.execute("SELECT 1 FROM agent WHERE project_id = ? AND role_id = 'architect' AND def_status = 'active'",
+                             (pid,)).fetchone():
+                return None
+            text = self.feasibility_prompt(c, p, version)
+            audit.record(c, pid, "asked for feasibility", "design", f"v{version}", {}, actor_type="moshpit", actor_id="moshpit")
+            c.commit()
+        for _ in range(self.max_tries):
+            run = self.live_run(pid, "architect")
+            if not run:
+                return (await self._start(pid, "architect", text))["id"]
+            try:
+                await self.get_mgr().send_message(pid, run, text)
+                return run
+            except RunError as e:
+                if e.code not in ("TURN_RUNNING", "SEAT_PAUSED", "RUN_NOT_ACTIVE"):
+                    raise
+                await asyncio.sleep(self.poll_s)
+        return None
+
+    async def feasibility_write(self, pid: str, agent_id: str, version: int, verdict: str, notes: str) -> str:
+        with self.conn() as c:
+            design.write_feasibility(c, self.bus, self.project(c, pid), version, verdict, notes, actor_id=agent_id)
+        return f"ok. The feasibility note for v{version} is saved ({verdict})."
 
     async def request_changes(self, pid: str, note: str | None) -> dict:
         with self.conn() as c:
@@ -265,7 +576,8 @@ class FlowService:
             raise GateError(409, "NO_DESIGN", "there is no design version with screens to approve")
         n_open = len(design.list_comments(c, pid, version, "open"))
         res = approvals.raise_gate(c, self.bus, pid, "phase", f"Approve design v{version}",
-                                   payload={"phase_id": "design", "version": version, "open_comments": n_open})
+                                   payload={"phase_id": "design", "version": version, "open_comments": n_open,
+                                            "feasibility": design.get_feasibility(c, pid, version)})
         return self._gate_out(c, res)
 
     # Build -----------------------------------------------------------------------------------
@@ -275,13 +587,16 @@ class FlowService:
             p = self.project(c, pid)
             self.require_phase(p, "build")
             design.write_accepted(c, p)
-            b = brief.get_brief(c, p)
             v = design.accepted_version(c, pid)
             roles = [f"{r['id']}: {r['purpose']}" for r in c.execute(
                 "SELECT id, purpose FROM role WHERE project_id = ? AND status = 'active'", (pid,))]
             prompt = [f"Build planning for project '{p['name']}'. You are the planner. Write the roadmap, specs and tasks "
-                      "with moshpit_plan_write.", "", "The approved brief:"]
-            prompt += [f"## {s['title']}\n{s['text']}" for s in b["sections"] if s["text"]]
+                      "with moshpit_plan_write.", "", "The approved brief and architecture:", discovery.documents_text(c, p)]
+            est = discovery.estimate_view(c, p)
+            if est:
+                prompt += ["", "Estimate from Discovery (tasks with role, hours and priority; plan from it):"] + [
+                    f"- {t['id']} [{t['priority']}, {t['hours']} h, {t['role']}] {t['title']}"
+                    for e in est["epics"] for t in e["tasks"]]
             if v:
                 screens = ", ".join(s["id"] for s in design.read_screens(p["repo_path"], v))
                 prompt += ["", f"Accepted design: v{v}, screens {screens}, in .moshpit/design/v{v}/."]
@@ -476,6 +791,8 @@ class FlowService:
 
     def after_decision(self, c, a: dict) -> dict:
         """Called after an approval was approved over HTTP (or by auto): do what the flow needs next."""
+        if a["status"] == "rejected" and a["gate"] == "phase" and a["payload"].get("phase_id") == "discovery":
+            return self.discovery_rejected(c, a)  # the note goes to both agents, the stage goes back to working
         if a["status"] != "approved":
             return {}
         pid, fx = a["project_id"], {}
@@ -484,11 +801,6 @@ class FlowService:
             phase = a["payload"].get("phase_id")
             if phase == "design":
                 design.write_accepted(c, p)
-            elif phase == "intake":
-                vision = brief.read_sections(p["repo_path"]).get("vision")
-                if vision:
-                    (Path(p["repo_path"]) / ".moshpit" / "vision.md").write_text(f"# Vision\n\n{vision}\n")
-                    commit_paths(p["repo_path"], [".moshpit/vision.md"], "Write vision from the signed brief")
             self._stop_phase_runs(pid, phase)
         elif a["gate"] == "merge" and a["task_id"]:
             try:
@@ -501,10 +813,13 @@ class FlowService:
         return fx
 
     def _stop_phase_runs(self, pid: str, phase: str | None) -> None:
-        """The phase is done: its analyst or designer session is no longer needed."""
-        role = {"intake": "analyst", "design": "designer"}.get(phase or "")
-        run = self.live_run(pid, role) if role else None
-        if not run:
-            return
-        with contextlib.suppress(Exception):  # only works from an HTTP worker thread; otherwise the run just idles
-            anyio.from_thread.run(self.get_mgr().stop, pid, run)
+        """The phase is done: its agent sessions are no longer needed (the lead stays)."""
+        roles = {"discovery": ("analyst", "architect"), "design": ("designer", "architect")}.get(phase or "", ())
+        runs = [r for r in (self.live_run(pid, role) for role in roles) if r]
+        if runs:
+            self._later(self._stop_runs, pid, runs)
+
+    async def _stop_runs(self, pid: str, runs: list[str]) -> None:
+        for run in runs:
+            with contextlib.suppress(Exception):
+                await self.get_mgr().stop(pid, run)

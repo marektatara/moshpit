@@ -8,7 +8,8 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from moshpit import audit, db
-from moshpit.flow import brief, checks, design, plan
+from moshpit.flow import checks, design, discovery, plan
+from moshpit.flow import next_action as next_mod
 from moshpit.flow.gitio import commit_paths
 from moshpit.flow.service import FlowService
 from moshpit.gates import tasks
@@ -19,6 +20,7 @@ router = APIRouter(prefix="/v1/projects/{pid}")
 
 class ChatMessage(BaseModel):
     text: str = Field(min_length=1, max_length=20_000)
+    to: Literal["analyst", "architect", "both"] | None = None
 
 
 class SectionEdit(BaseModel):
@@ -69,62 +71,75 @@ def _proj(request: Request, c, pid: str) -> dict:
     return _flow(request).project(c, pid)
 
 
-# Intake -------------------------------------------------------------------------------------
+# Discovery ----------------------------------------------------------------------------------
 
-@router.get("/brief")
-def get_brief(pid: str, request: Request, c: sqlite3.Connection = Conn):
-    return brief.get_brief(c, _proj(request, c, pid))
+@router.get("/discovery")
+def get_discovery(pid: str, request: Request, c: sqlite3.Connection = Conn):
+    return _flow(request).discovery_view(c, pid)
 
 
-@router.put("/brief/sections/{section}")
-def edit_section(pid: str, section: str, body: SectionEdit, request: Request, c: sqlite3.Connection = Conn):
-    """The human edits a section or overrides its completeness flag."""
+@router.put("/discovery/sections/{key}")
+def edit_section(pid: str, key: str, body: SectionEdit, request: Request, c: sqlite3.Connection = Conn):
+    """The human edits a section of the brief or the architecture, or overrides its completeness flag."""
     p = _proj(request, c, pid)
-    return brief.update_section(c, request.app.state.bus, p, section, body.text, body.complete,
-                                actor_type="human", actor_id=request.app.state.actor)
+    return discovery.update_section(c, request.app.state.bus, p, key, body.text, body.complete,
+                                    actor_type="human", actor_id=request.app.state.actor)
 
 
-@router.post("/brief/material", status_code=201)
+@router.post("/discovery/material", status_code=201)
 async def upload_material(pid: str, filename: str, request: Request):
     """Raw request body is the file. `filename` is cleaned to a safe base name; the size is limited."""
     flow = _flow(request)
+    limit = discovery.MAX_ATTACHMENT
     declared = request.headers.get("content-length")
-    if declared and declared.isdigit() and int(declared) > brief.MAX_ATTACHMENT:
-        raise GateError(413, "FILE_TOO_LARGE", f"attachments are limited to {brief.MAX_ATTACHMENT // (1024 * 1024)} MB")
+    if declared and declared.isdigit() and int(declared) > limit:
+        raise GateError(413, "FILE_TOO_LARGE", f"attachments are limited to {limit // (1024 * 1024)} MB")
     chunks, size = [], 0
     async for ch in request.stream():
         size += len(ch)
-        if size > brief.MAX_ATTACHMENT:
-            raise GateError(413, "FILE_TOO_LARGE", f"attachments are limited to {brief.MAX_ATTACHMENT // (1024 * 1024)} MB")
+        if size > limit:
+            raise GateError(413, "FILE_TOO_LARGE", f"attachments are limited to {limit // (1024 * 1024)} MB")
         chunks.append(ch)
     with flow.conn() as c:
         p = flow.project(c, pid)
-        info = brief.save_material(p, filename, b"".join(chunks))
-        commit_paths(p["repo_path"], [".moshpit/brief/material"], f"Add brief material: {info['name']}")
-        audit.record(c, pid, "attached material", "brief", info["name"], {"size": info["size"]},
+        info = discovery.save_material(p, filename, b"".join(chunks))
+        commit_paths(p["repo_path"], [discovery.rel("material")], f"Add discovery material: {info['name']}")
+        audit.record(c, pid, "attached material", "discovery", info["name"], {"size": info["size"]},
                      actor_id=request.app.state.actor)
         c.commit()
-    brief.publish(request.app.state.bus, pid, "brief", event="material", name=info["name"])
+    discovery.publish(request.app.state.bus, pid, "discovery", event="material", name=info["name"])
     await flow.attached(pid, info)
     return info
 
 
-@router.get("/intake/messages")
-def intake_messages(pid: str, request: Request, c: sqlite3.Connection = Conn):
-    """The intake chat: human messages and what the analyst said or asked. New items also arrive on /events."""
+@router.get("/discovery/messages")
+def discovery_messages(pid: str, request: Request, c: sqlite3.Connection = Conn):
+    """The Discovery chat: human messages and what the analyst and the architect said or asked. New items also arrive on /events."""
     _proj(request, c, pid)
-    return _flow(request).chat(c, pid, "analyst")
+    return _flow(request).chat(c, pid)
 
 
-@router.post("/intake/messages", status_code=202)
-async def post_intake_message(pid: str, body: ChatMessage, request: Request):
-    return await _flow(request).intake_message(pid, body.text)
+@router.post("/discovery/messages", status_code=202)
+async def post_discovery_message(pid: str, body: ChatMessage, request: Request):
+    return await _flow(request).discovery_message(pid, body.text, body.to)
 
 
-@router.post("/brief/sign", status_code=201)
-def sign_brief(pid: str, request: Request, c: sqlite3.Connection = Conn):
-    """Raise the phase exit gate of Intake. It is decided like any approval."""
-    return _flow(request).sign_brief(c, pid)
+@router.get("/discovery/checks")
+def discovery_checks(pid: str, request: Request, c: sqlite3.Connection = Conn):
+    return discovery.run_checks(c, _proj(request, c, pid))
+
+
+@router.post("/discovery/sign", status_code=201)
+def sign_discovery(pid: str, request: Request, c: sqlite3.Connection = Conn):
+    """Raise the phase exit gate of Discovery. It is decided like any approval."""
+    return _flow(request).sign_discovery(c, pid)
+
+
+@router.get("/next")
+def next_action(pid: str, request: Request, c: sqlite3.Connection = Conn):
+    """Your move: the one thing the human should do next in this project."""
+    _proj(request, c, pid)
+    return next_mod.compute(c, pid, request.app.state.runs)
 
 
 # Design -------------------------------------------------------------------------------------

@@ -5,7 +5,7 @@ from moshpit.template import TemplateError, slugify, write_template
 from tests.conftest import run_git
 
 ROLES = {"lead", "analyst", "designer", "planner", "backend-dev", "frontend-dev", "reviewer", "qa",
-         "devops", "docs-writer", "agentic-engineer"}
+         "devops", "docs-writer", "agentic-engineer", "architect"}
 
 
 def test_slugify():
@@ -19,8 +19,8 @@ def test_template_writes_valid_definition_and_commits(repo):
     assert pid == "demo-app"
     d = load_definition(repo)
     assert d.project.name == "Demo App"
-    assert [p.id for p in d.project.phases] == ["intake", "design", "build"]
-    assert d.project.current_phase == "intake"
+    assert [p.id for p in d.project.phases] == ["discovery", "design", "build"]
+    assert d.project.current_phase == "discovery"
     assert d.project.limits.max_parallel_agents == 30
     assert d.project.limits.queue_at == 0.85
     assert set(d.roles) == ROLES
@@ -40,7 +40,7 @@ def test_roles_have_label_band_avatar_and_empty_mcp(repo):
 def test_one_agent_per_role_with_stage_names(repo):
     d = load_definition((write_template(repo, "x"), repo)[1])
     assert sorted(a.role for a in d.agents.values()) == sorted(ROLES)
-    assert len({a.stage_name for a in d.agents.values()}) == 11
+    assert len({a.stage_name for a in d.agents.values()}) == 12
 
 
 def test_new_roles_agents_and_build_phase(repo):
@@ -52,7 +52,7 @@ def test_new_roles_agents_and_build_phase(repo):
     for rid, (label, band, name) in new.items():
         assert (d.roles[rid].label, d.roles[rid].band_name, stage[rid]) == (label, band, name)
     families = [(r.avatar_family.color, r.avatar_family.glyph) for r in d.roles.values()]
-    assert len(set(families)) == 11
+    assert len(set(families)) == 12
     build = next(p for p in d.project.phases if p.id == "build")
     assert {"devops", "docs-writer", "agentic-engineer"} <= set(build.roles)
     assert "eval suite" in d.roles["agentic-engineer"].prompt
@@ -80,3 +80,45 @@ def test_refuses_existing_and_non_git(repo, tmp_path):
     plain.mkdir()
     with pytest.raises(TemplateError, match="not a git"):
         write_template(plain, "x")
+
+
+def test_discovery_phase_architect_and_question_bank(repo):
+    """Acceptance 1: phases discovery, design, build; twelve roles; A-12 Monolith Mayhem is the architect."""
+    write_template(repo, "x")
+    d = load_definition(repo)
+    phases = {p.id: p for p in d.project.phases}
+    assert list(phases) == ["discovery", "design", "build"]
+    assert phases["discovery"].roles == ["analyst", "architect", "lead"] and phases["discovery"].outputs == ["brief", "architecture"]
+    assert phases["discovery"].exit_gate == "phase" and "architect" in phases["design"].roles
+    assert len(d.roles) == 12 and d.agents["A-12"].stage_name == "Monolith Mayhem" and d.agents["A-12"].role == "architect"
+    a, b = d.roles["analyst"], d.roles["architect"]
+    assert (a.name, a.label, a.band_name, a.model, a.mode) == ("Business analyst", "ANALYST", "Talent scout", "sonnet", "plan")
+    assert (a.avatar_family.base, a.avatar_family.color, a.avatar_family.glyph, a.avatar_family.prop) == ("ticket", "teal", "chat", "mic")
+    assert (b.label, b.band_name, b.model, b.mode) == ("ARCHITECT", "Blueprint", "opus", "plan")
+    assert (b.avatar_family.base, b.avatar_family.color, b.avatar_family.glyph, b.avatar_family.prop) == ("arch", "violet", "layers", "setsquare")
+    assert b.tools.allow == ["Read", "Grep", "Glob", "WebFetch"] and "Bash(git push*)" in b.tools.deny
+    disc = d.project.discovery
+    assert disc.type == "generic" and disc.max_task_hours == 40
+    assert (disc.overhead.pm, disc.overhead.qa, disc.overhead.risk) == (0.20, 0.15, 0.15)
+    import yaml
+    bank = yaml.safe_load((repo / ".moshpit/discovery/question-bank.yaml").read_text())["types"]
+    assert [t["id"] for t in bank] == ["generic", "ai", "llm", "integration", "mobile", "small"]
+    for t in bank:
+        assert t["name"] and t["description"]
+        assert [g["group"] for g in t["analyst"]] == ["goal and request", "metric", "owner", "users", "scope and phases",
+                                                      "acceptance", "pre-work"]
+        assert {"existing systems", "data", "access", "quality targets", "cost", "privacy", "deployment"} <= {
+            g["group"] for g in t["architect"]}
+
+
+def test_discovery_block_is_validated(repo):
+    import pytest
+    from moshpit.loader import LoadError
+    write_template(repo, "x")
+    f = repo / ".moshpit" / "project.yaml"
+    f.write_text(f.read_text().replace("type: generic", "type: nonsense"))
+    with pytest.raises(LoadError, match="discovery.type"):
+        load_definition(repo)
+    f.write_text(f.read_text().replace("type: nonsense", "type: ai").replace("pm: 0.20", "pm: 0.90"))
+    with pytest.raises(LoadError, match="discovery.overhead.pm"):
+        load_definition(repo)

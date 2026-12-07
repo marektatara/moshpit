@@ -1,0 +1,114 @@
+"""Your move: the one next action of a project, with phase bar and progress (spec M4 4.4).
+
+Pure reading of the database (and the run queue when a RunManager is given). First matching rule wins.
+"""
+
+import json
+import sqlite3
+
+from moshpit.flow import design, discovery
+
+FUN = {"discovery": "Soundcheck", "design": "Album art", "build": "The tour"}
+WORKING = ("starting", "running")
+
+
+def _phase_status(db_status: str) -> str:
+    return "done" if db_status == "done" else "pending" if db_status == "pending" else "active"
+
+
+def _progress(c: sqlite3.Connection, project: dict, phase: str) -> dict:
+    pid = project["id"]
+    if phase == "discovery":
+        docs = [discovery.get_doc(c, project, d) for d in discovery.DOCS]
+        done, total = sum(d["required_complete"] for d in docs), sum(d["required_total"] for d in docs)
+        return {"done": done, "total": total, "label": f"{done} of {total} brief and architecture sections"}
+    if phase == "design":
+        versions = c.execute("SELECT COUNT(*) FROM design_version WHERE project_id = ?", (pid,)).fetchone()[0]
+        comments = design.list_comments(c, pid)
+        n_open = sum(1 for x in comments if x["status"] == "open")
+        if not versions:
+            return {"done": 0, "total": 1, "label": "no design version yet"}
+        total = len(comments) or 1
+        done = len(comments) - n_open if comments else 1
+        return {"done": done, "total": total, "label": f"{versions} version(s), {n_open} open comment(s)"}
+    tasks = [r["status"] for r in c.execute("SELECT status FROM task WHERE project_id = ? AND status != 'cancelled'", (pid,))]
+    done = tasks.count("done")
+    return {"done": done, "total": len(tasks), "label": f"{done} of {len(tasks)} tasks"}
+
+
+def _plural(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+def compute(conn: sqlite3.Connection, project_id: str, mgr=None) -> dict:
+    p = dict(conn.execute("SELECT * FROM project WHERE id = ?", (project_id,)).fetchone())
+    pid, phase = project_id, p["current_phase"]
+    phases = [{"id": r["id"], "name": r["name"], "fun": FUN.get(r["id"], r["name"]), "status": _phase_status(r["status"]),
+               "progress": _progress(conn, p, r["id"])}
+              for r in conn.execute("SELECT * FROM phase WHERE project_id = ? ORDER BY position", (pid,))]
+    progress = next((x["progress"] for x in phases if x["id"] == phase), {"done": 0, "total": 0, "label": ""})
+
+    open_ap = [dict(r) | {"payload": json.loads(r["payload"] or "{}")} for r in conn.execute(
+        "SELECT * FROM approval WHERE project_id = ? AND status = 'open' AND mode = 'human' ORDER BY rowid", (pid,))]
+    role_of = {r["id"]: r["role_id"] for r in conn.execute("SELECT id, role_id FROM agent WHERE project_id = ?", (pid,))}
+    running = conn.execute("SELECT COUNT(*) FROM agent WHERE project_id = ? AND status IN ('starting', 'running')",
+                           (pid,)).fetchone()[0]
+    queued = sum(1 for e in mgr.queue if e.project_id == pid) if mgr is not None else 0
+    busy = running + queued
+    st = discovery.state(conn, p)
+    versions = design.current_version(conn, pid)
+
+    def act(kind, title, detail, screen, primary, count=None, waiting_on="you"):
+        a = {"kind": kind, "title": title, "detail": detail, "screen": screen, "primary": primary}
+        if count is not None:
+            a["count"] = count
+        return a, waiting_on
+
+    def pick():
+        gates = [a for a in open_ap if a["gate"] == "phase"]
+        if gates:
+            g = gates[0]
+            screen = "design" if g["payload"].get("phase_id") == "design" else "discovery"
+            title = discovery.GATE_TITLE if screen == "discovery" else "Approve the design"
+            return act("sign", title, g["title"] + " is waiting for your decision.", screen, "Review", 1)
+        qs = [a for a in open_ap if a["gate"] == "stuck" and a["payload"].get("question")]
+        if qs:
+            roles = {role_of.get(a["agent_id"]) for a in qs}
+            who = roles.pop() if len(roles) == 1 and None not in roles else "agent"
+            screen = "discovery" if phase == "discovery" and who in ("analyst", "architect") else "approvals"
+            return act("answer", f"Answer {_plural(len(qs), f'{who} question', f'{who} questions')}",
+                       "The crew is waiting for your answer.", screen, "Answer", len(qs))
+        rest = [a for a in open_ap if a not in qs]
+        if rest:
+            return act("approve", f"Check {_plural(len(rest), 'backstage pass', 'backstage passes')}",
+                       "Approvals are waiting for your decision.", "approvals", "Check", len(rest))
+        if phase == "discovery" and st["stage"] == "ready":
+            return act("sign", discovery.GATE_TITLE, "Discovery is ready. Read both documents, then sign.", "discovery", "Sign", 0)
+        if phase == "discovery" and st["stage"] == "not_started":
+            return act("start", "Tell the analyst what you want to build",
+                       "The analyst and the architect start when you send the first message.", "discovery", "Start")
+        if phase == "design" and not busy:
+            if not versions:
+                return act("start_design", "Start the design", "The designer makes the first mockups.", "design", "Start")
+            if design.read_screens(p["repo_path"], versions):
+                return act("review_design", f"Review design v{versions}", "Pin comments, ask for changes or approve.",
+                           "design", "Review")
+        if phase == "build" and not busy and not conn.execute(
+                "SELECT 1 FROM roadmap_item WHERE project_id = ? LIMIT 1", (pid,)).fetchone() and not conn.execute(
+                "SELECT 1 FROM task WHERE project_id = ? LIMIT 1", (pid,)).fetchone():
+            return act("plan", "Start planning", "The planner turns the brief and the design into a roadmap.", "home", "Plan")
+        ready = conn.execute("SELECT COUNT(*) FROM task WHERE project_id = ? AND status = 'ready'", (pid,)).fetchone()[0]
+        if ready:
+            return act("dispatch", f"Send {_plural(ready, 'ready task', 'ready tasks')} to the crew",
+                       "Ready tasks have no agent yet.", "home", "Send", ready)
+        if busy:
+            return act("wait", f"Nothing for you. {_plural(busy, 'agent is', 'agents are')} on it.",
+                       "You will see a card here when the crew needs you.", "home", "Open", busy, "agents")
+        if phase == "discovery" and st["stage"] in ("working", "challenge", "verdict"):
+            return act("idle", "Reply in the Discovery chat", "The analyst and the architect are waiting for you.",
+                       "discovery", "Open")
+        return act("idle", "All quiet. Add work or start the next milestone.", "Nothing is running and nothing is open.",
+                   "home", "Open")
+
+    action, waiting_on = pick()
+    return {"phase": phase, "phases": phases, "progress": progress, "action": action, "waiting_on": waiting_on}

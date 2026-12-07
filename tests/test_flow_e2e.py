@@ -1,11 +1,11 @@
-"""Exit check of M3: a toy project goes from intake to one merged task, driven from the API.
+"""Exit check of M3: a toy project goes from Discovery to one merged task, driven from the API.
 
 Everything is driven over HTTP. The agents are scripted with the fake SDK client: they call the moshpit
 tools (brief_update, design_write, plan_write, done, review_report) like the model would. Run with -s to
 see the summary.
 """
 
-from tests.flow_env import GOOD_ADD, MOCKUP, PLAN, builder, make_api
+from tests.flow_env import BRIEF, GOOD_ADD, MOCKUP, PLAN, _architect_script, _lead_script, builder, make_api
 
 
 def test_toy_project_from_intake_to_one_merged_task(tmp_path, repo, monkeypatch):
@@ -16,14 +16,15 @@ def test_toy_project_from_intake_to_one_merged_task(tmp_path, repo, monkeypatch)
         steps.append(text)
 
     async def analyst(client, text, tools):
-        if text.startswith("Intake for project"):
-            await tools.brief_update("vision", "A function that adds two numbers.", False)
+        if text.startswith("Discovery for project"):
+            await tools.brief_update("goal", "A function that adds two numbers.", False)
             await tools.brief_update("users", "Developers.", True)
+        elif text.startswith("Challenge round"):
+            await tools.challenge_write("Serves the goal.", "ok")
         else:  # the human answered
-            await tools.brief_update("vision", None, True)
-            await tools.brief_update("scope", "One function, add(a, b).", True)
-            await tools.brief_update("constraints", "Python 3, no dependencies.", True)
-            await tools.brief_update("acceptance", "1. add(1, 2) returns 3.", True)
+            for k, v in BRIEF.items():
+                await tools.brief_update(k, v, True)
+            await tools.discovery_ready("brief done")
 
     async def designer(client, text, tools):
         await tools.design_write("home", MOCKUP if "asks for changes" not in text else MOCKUP.replace("Add", "Sum"), "Home")
@@ -33,20 +34,23 @@ def test_toy_project_from_intake_to_one_merged_task(tmp_path, repo, monkeypatch)
 
     with client:
         f.ok(client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)}), 201)
-        f.script.on.update({"analyst": analyst, "designer": designer, "reviewer": reviewer,
+        f.script.on.update({"analyst": analyst, "architect": _architect_script, "lead": _lead_script,
+                            "designer": designer, "reviewer": reviewer,
                             "backend-dev": builder({"add.py": GOOD_ADD})})
 
-        # Intake: chat, attachment, brief fills up, sign
-        f.ok(f.post("/intake/messages", {"text": "I want an add function."}), 202)
-        f.until(lambda: f.get("/brief").json()["required_complete"] == 1, "first answers")
-        f.ok(f.post("/brief/material", params={"filename": "notes.md"}, content=b"# notes\n"), 201)
-        f.ok(f.post("/intake/messages", {"text": "Python only. Scope is just add()."}), 202)
-        b = f.until(lambda: (x := f.get("/brief").json())["required_complete"] == 5 and x, "brief complete")
-        step(f"intake: brief {b['required_complete']}/{b['required_total']} complete, material {[m['name'] for m in b['material']]}")
-        sign = f.ok(f.post("/brief/sign"), 201)["approval"]
+        # Discovery: chat with both agents, attachment, documents fill up, challenge, verdict, sign
+        f.ok(f.post("/discovery/messages", {"text": "I want an add function."}), 202)
+        f.until(lambda: f.get("/discovery").json()["brief"]["required_complete"] == 1, "first answers")
+        f.ok(f.post("/discovery/material", params={"filename": "notes.md"}, content=b"# notes\n"), 201)
+        f.ok(f.post("/discovery/messages", {"text": "Python only. Scope is just add().", "to": "analyst"}), 202)
+        d = f.until(lambda: f.get("/discovery").json()["stage"] == "ready" and f.get("/discovery").json(), "discovery ready")
+        step(f"discovery: brief {d['brief']['required_complete']}/{d['brief']['required_total']}, architecture "
+             f"{d['architecture']['required_complete']}/{d['architecture']['required_total']}, material "
+             f"{[m['name'] for m in d['material']]}, verdict best={d['verdict']['best']}")
+        sign = f.ok(f.post("/discovery/sign"), 201)["approval"]
         f.ok(f.decide(sign["id"]))
         assert f.phase()["design"] == "active"
-        step(f"intake: brief signed ({sign['id']}), phase design active")
+        step(f"discovery: signed ({sign['id']}), phase design active")
 
         # Design: v1, a pinned comment, request changes, v2, approve
         f.ok(f.post("/design/start"), 201)
@@ -82,9 +86,9 @@ def test_toy_project_from_intake_to_one_merged_task(tmp_path, repo, monkeypatch)
         assert f.git("remote") == ""
         assert f.get("/roadmap").json()["milestones"][0]["status"] == "done"
         acts = [a["action"] for a in f.get("/audit", params={"limit": 200}).json()["items"]]
-        for a in ("updated brief section", "advanced phase", "wrote mockup", "wrote plan", "ran tests", "reported review", "merged task"):
+        for a in ("updated discovery section", "advanced phase", "wrote mockup", "wrote plan", "ran tests", "reported review", "merged task"):
             assert a in acts, a
 
-    print("\nM3 exit check: intake -> design -> build -> merged task")
+    print("\nM3 exit check: discovery -> design -> build -> merged task")
     for s in steps:
         print("  " + s)

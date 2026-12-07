@@ -54,7 +54,7 @@ def test_unknown_references(proj):
 
 def test_phase_with_unknown_role(proj):
     f = proj / "project.yaml"
-    f.write_text(f.read_text().replace("[analyst, lead]", "[analyst, wizard]"))
+    f.write_text(f.read_text().replace("[analyst, architect, lead]", "[analyst, architect, wizard]"))
     assert any("unknown role 'wizard'" in p for p in problems(proj.parent))
 
 
