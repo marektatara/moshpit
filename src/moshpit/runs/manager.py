@@ -1,0 +1,819 @@
+"""Run manager: starts runs, stores their events, queues, pauses on rate limits, hands off.
+
+It talks to a WorkerAdapter and a GateClient only. See docs/spec/worker-adapter.md
+(Rate limits, Context management) and docs/plan-v0.md M2.
+"""
+
+import asyncio
+import contextlib
+import json
+import random
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from moshpit import audit, db
+from moshpit.events import EventBus, append_run_event
+from moshpit.gates import tasks as gate_tasks
+from moshpit.gates.errors import GateError
+from moshpit.worktree import WorktreeError, WorktreeManager
+from moshpit.workers.base import (
+    Budget,
+    Decision,
+    GateClient,
+    RunHandle,
+    RunSpec,
+    Seat,
+    SessionRef,
+    UnknownRequest,
+    WorkerAdapter,
+    WorkerEvent,
+)
+from moshpit.workers.mcp import build_server
+
+HANDOFF_PROMPT = (
+    "Your context is getting full. Write a handoff note for a fresh session of you and save it "
+    "with moshpit_handoff. Include: goal, what is done, current state of the code and tests, "
+    "decisions taken and why, open problems, next steps, files touched, commands to run. "
+    "Keep it under 1,000 words. Do not do other work."
+)
+RESUME_PROMPT = "The rate limit has reset. Continue where you left off."
+HANDOFF_MAX_WORDS = 1500
+RULES_FOOTER = (
+    "\n\nYou work as a moshpit agent. Use moshpit_status for short progress notes, moshpit_ask when "
+    "you need a decision, and call moshpit_done with a summary when the task is finished."
+)
+# Event kinds the worker emits, mapped to stored run event kinds.
+STORED_KIND = {"started": "system", "finished": "system", "assistant_text": "assistant"}
+
+
+class RunError(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status, self.code, self.message = status, code, message
+
+
+def parse_json(value: Any, default: Any) -> Any:
+    if value is None:
+        return default
+    return json.loads(value) if isinstance(value, str) else value
+
+
+def resolve_setup(role: dict, agent: dict) -> dict:
+    """Role defaults with the agent's setup overrides on top (see data-model.md, Agent)."""
+    setup = parse_json(agent.get("setup"), {})
+    out = {
+        "worker": role["worker"], "model": role["model"], "mode": role["mode"],
+        "tools": parse_json(role["tools"], {}), "mcp_servers": parse_json(role["mcp_servers"], []),
+        "rule_sets": parse_json(role["rule_sets"], []), "budget": parse_json(role["budget"], {}),
+        "context": parse_json(role["context"], {}),
+    }
+    for k, v in setup.items():
+        if v is not None and k in out:
+            out[k] = v
+    out["context"] = {"warn_at": 0.6, "handoff_at": 0.75, "max_sessions_per_task": 3, **out["context"]}
+    if agent.get("worker"):
+        out["worker"] = agent["worker"]
+    if agent.get("model"):
+        out["model"] = agent["model"]
+    return out
+
+
+def build_prompt(task: dict, note: str | None = None) -> str:
+    parts = [f"Task {task['id']}: {task['title']}", f"Branch: {task['branch']}"]
+    if task.get("description"):
+        parts.append(task["description"])
+    if note:
+        parts.append("You continue earlier work of another session. Its handoff note:\n\n" + note)
+    return "\n\n".join(parts)
+
+
+@dataclass
+class _Entry:
+    """A run that waits in the queue, or is about to start."""
+    project_id: str
+    agent_id: str
+    run_id: str
+    prompt: str
+    resume_session_id: str | None = None
+    resumed_from: str | None = None
+    handoff_from: str | None = None
+    handoff_note_ref: str | None = None
+    resuming: bool = False  # resumes after a gate or a handoff: goes first after the lead
+    lead: bool = False
+    task_created: tuple = ("", 0)  # (created_at, rowid) of the task: oldest task first
+    seq: int = 0
+    seat_key: str = "default"
+
+    def order(self) -> tuple:
+        return (0 if self.lead else 1, 0 if self.resuming else 1, self.task_created, self.seq)
+
+
+@dataclass
+class _Live:
+    entry: _Entry
+    role_id: str
+    task_id: str
+    setup: dict
+    spec: RunSpec
+    seat_key: str
+    lead: bool
+    handle: RunHandle | None = None
+    driver: asyncio.Task | None = None
+    done: bool = False
+    note_path: str | None = None
+    handoff_wanted: bool = False
+    handoff_attempts: int = 0
+    paused: bool = False
+    turn_active: bool = False
+    cut: bool = False  # a turn was cut by the rate-limit pause and needs a nudge
+    exit_reason: str | None = None
+    context_fraction: float = 0.0
+    waiting: int = 0  # open gate requests
+    asks: dict[str, asyncio.Task] = field(default_factory=dict)
+    gate_tasks: set[asyncio.Task] = field(default_factory=set)
+    ready: asyncio.Event = field(default_factory=asyncio.Event)  # set when the session exists
+
+    @property
+    def run_id(self) -> str:
+        return self.entry.run_id
+
+    @property
+    def project_id(self) -> str:
+        return self.entry.project_id
+
+    @property
+    def agent_id(self) -> str:
+        return self.entry.agent_id
+
+
+class RunManager:
+    def __init__(self, db_path: Path | str, bus: EventBus | None, adapter: WorkerAdapter,
+                 gate: GateClient, data_dir: Path | str, *,
+                 sleep: Callable = asyncio.sleep, clock: Callable[[], float] = time.time,
+                 jitter: Callable[[float, float], float] = random.uniform,
+                 ask_wait_s: float = 240.0, auth_check: bool = True, jitter_max_s: float = 30.0,
+                 backoff_base_s: float = 30.0, backoff_cap_s: float = 900.0):
+        self.db_path, self.bus, self.adapter, self.gate = Path(db_path), bus, adapter, gate
+        self.data_dir = Path(data_dir)
+        self._sleep, self._clock, self._jitter = sleep, clock, jitter
+        self.ask_wait_s, self.auth_check = ask_wait_s, auth_check
+        self.jitter_max_s, self.backoff_base_s, self.backoff_cap_s = jitter_max_s, backoff_base_s, backoff_cap_s
+        self.live: dict[tuple[str, str], _Live] = {}
+        self.queue: list[_Entry] = []
+        self.seats: dict[str, dict] = {}
+        self._seq = 0
+        self._timers: dict[str, asyncio.Task] = {}
+        self._launching = 0
+
+    # database --------------------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _db(self) -> Iterator:
+        conn = db.connect(self.db_path)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def _event(self, live_or_pid, run_id: str | None, kind: str, payload: dict | None = None) -> None:
+        pid = live_or_pid if isinstance(live_or_pid, str) else live_or_pid.project_id
+        with self._db() as c:
+            append_run_event(c, self.bus, pid, run_id or live_or_pid.run_id, kind, payload)
+
+    def _set_agent(self, pid: str, agent_id: str, **fields: Any) -> None:
+        fields["last_event_at"] = db.now()
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        with self._db() as c:
+            c.execute(f"UPDATE agent SET {cols} WHERE project_id = ? AND id = ?", (*fields.values(), pid, agent_id))
+            c.commit()
+        if self.bus:
+            self.bus.publish({"project_id": pid, "run_id": None, "kind": "agent", "agent_id": agent_id,
+                              "fields": {k: v for k, v in fields.items() if k != "last_event_at"}})
+
+    def _set_run(self, pid: str, run_id: str, **fields: Any) -> None:
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        with self._db() as c:
+            c.execute(f"UPDATE run SET {cols} WHERE project_id = ? AND id = ?", (*fields.values(), pid, run_id))
+            c.commit()
+
+    # start -----------------------------------------------------------------------------------
+
+    async def start_run(self, project_id: str, agent_id: str, task_id: str, prompt: str | None = None,
+                        actor_id: str = "human") -> dict:
+        with self._db() as c:
+            project, agent, task, role = self._load(c, project_id, agent_id, task_id)
+            self._check_free(project_id, agent_id)
+            if not task["worktree_path"]:
+                task = self._make_worktree(c, project, task, actor_id)
+            setup = resolve_setup(role, agent)
+            self._named_servers(Path(project["repo_path"]), setup["mcp_servers"])
+            lead = project["lead_role"] == role["id"]
+            self._start_task(c, project_id, task, agent_id)
+            run_id = f"{agent_id}.{db.next_id(c, project_id, 'run:' + agent_id)}"
+            c.execute("UPDATE agent SET task_id = ? WHERE project_id = ? AND id = ?", (task_id, project_id, agent_id))
+            c.execute("UPDATE task SET agent_id = ? WHERE project_id = ? AND id = ?", (agent_id, project_id, task_id))
+            c.commit()
+        entry = self._entry(project_id, agent_id, run_id, prompt or build_prompt(task), task, lead, agent)
+        return await self._enqueue(entry, setup["mode"])
+
+    async def resume_run(self, project_id: str, run_id: str, prompt: str | None = None) -> dict:
+        """New run on the session of an ended run (same worktree). Goes first in the queue."""
+        with self._db() as c:
+            old = c.execute("SELECT * FROM run WHERE project_id = ? AND id = ?", (project_id, run_id)).fetchone()
+            if not old:
+                raise RunError(404, "RUN_NOT_FOUND", f"run '{run_id}' not found")
+            if old["status"] == "running":
+                raise RunError(409, "RUN_ACTIVE", f"run '{run_id}' is still running")
+            if not old["session_id"]:
+                raise RunError(409, "NO_SESSION", f"run '{run_id}' has no session to resume")
+            agent_id = old["agent_id"]
+            project, agent, task, role = self._load(c, project_id, agent_id, None)
+            self._check_free(project_id, agent_id)
+            n = db.next_id(c, project_id, "run:" + agent_id)
+            c.commit()
+        entry = self._entry(project_id, agent_id, f"{agent_id}.{n}", prompt or "Continue.", task,
+                            project["lead_role"] == role["id"], agent)
+        entry.resume_session_id, entry.resumed_from, entry.resuming = old["session_id"], run_id, True
+        return await self._enqueue(entry, resolve_setup(role, agent)["mode"])
+
+    def _load(self, c, pid: str, agent_id: str, task_id: str | None):
+        project = c.execute("SELECT * FROM project WHERE id = ?", (pid,)).fetchone()
+        if not project:
+            raise RunError(404, "PROJECT_NOT_FOUND", f"project '{pid}' not found")
+        agent = c.execute("SELECT * FROM agent WHERE project_id = ? AND id = ?", (pid, agent_id)).fetchone()
+        if not agent:
+            raise RunError(404, "AGENT_NOT_FOUND", f"agent '{agent_id}' not found")
+        if agent["def_status"] != "active":
+            raise RunError(409, "AGENT_NOT_ACTIVE", f"agent '{agent_id}' is {agent['def_status']}")
+        role = c.execute("SELECT * FROM role WHERE project_id = ? AND id = ?", (pid, agent["role_id"])).fetchone()
+        tid = task_id or agent["task_id"]
+        task = c.execute("SELECT * FROM task WHERE project_id = ? AND id = ?", (pid, tid)).fetchone()
+        if not task:
+            raise RunError(404, "TASK_NOT_FOUND", f"task '{tid}' not found")
+        agent, role, task = dict(agent), dict(role), dict(task)
+        if resolve_setup(role, agent)["worker"] != "claude":
+            raise RunError(422, "WORKER_UNSUPPORTED", "only the claude worker is available")
+        return dict(project), agent, task, role
+
+    def _check_free(self, pid: str, agent_id: str) -> None:
+        if any(k[0] == pid and v.agent_id == agent_id for k, v in self.live.items()) or \
+                any(e.project_id == pid and e.agent_id == agent_id for e in self.queue):
+            raise RunError(409, "AGENT_BUSY", f"agent '{agent_id}' already has an active or queued run")
+
+    def _make_worktree(self, c, project: dict, task: dict, actor_id: str) -> dict:
+        mgr = WorktreeManager(project["repo_path"], project["worktree_dir"], project["main_branch"],
+                              project["setup_command"])
+        try:
+            wt = mgr.create(task["id"])
+        except WorktreeError as e:
+            raise RunError(409, "WORKTREE_FAILED", str(e))
+        c.execute("UPDATE task SET worktree_path = ?, base_commit = ? WHERE project_id = ? AND id = ?",
+                  (str(wt.path), wt.head, project["id"], task["id"]))
+        audit.record(c, project["id"], "created worktree", "task", task["id"],
+                     {"path": str(wt.path), "branch": wt.branch}, actor_id=actor_id)
+        c.commit()
+        return {**task, "worktree_path": str(wt.path), "base_commit": wt.head}
+
+    def _start_task(self, c, pid: str, task: dict, agent_id: str) -> None:
+        """A ready task goes to building when its run starts. Other states are left alone."""
+        if task["status"] == "ready":
+            try:
+                gate_tasks.transition(c, self.bus, pid, task["id"], "building", actor_id=agent_id,
+                                      actor_type="moshpit", via_gate=True)
+            except GateError:
+                pass
+
+    def _entry(self, pid, agent_id, run_id, prompt, task, lead, agent) -> _Entry:
+        self._seq += 1
+        with self._db() as c:
+            row = c.execute("SELECT created_at, rowid FROM task WHERE project_id = ? AND id = ?",
+                            (pid, task["id"])).fetchone()
+        return _Entry(pid, agent_id, run_id, prompt, lead=lead, task_created=(row["created_at"], row["rowid"]),
+                      seq=self._seq,
+                      seat_key=agent["seat_user_id"] or "default")
+
+    async def _enqueue(self, entry: _Entry, mode: str) -> dict:
+        if self._can_start(entry):
+            await self._launch(entry)
+            return self.get_run(entry.project_id, entry.run_id)
+        self.queue.append(entry)
+        self._set_agent(entry.project_id, entry.agent_id, status="starting", step="queued")
+        self._schedule_drain()
+        return self.get_run(entry.project_id, entry.run_id)
+
+    # capacity and queue ----------------------------------------------------------------------
+
+    def utilization(self, seat_key: str) -> float:
+        """Highest utilization over the seat's windows that have not reset yet."""
+        now = self._clock()
+        vals = [w["utilization"] for w in self.seats.get(seat_key, {}).get("windows", {}).values()
+                if w.get("utilization") is not None and (w.get("resets_at") or now + 1) > now]
+        return max(vals, default=0.0)
+
+    def seat_paused(self, seat_key: str) -> bool:
+        until = self.seats.get(seat_key, {}).get("paused_until")
+        return bool(until and until > self._clock())
+
+    def _can_start(self, e: _Entry) -> bool:
+        with self._db() as c:
+            p = c.execute("SELECT max_parallel_agents, queue_at FROM project WHERE id = ?",
+                          (e.project_id,)).fetchone()
+        active = sum(1 for k in self.live if k[0] == e.project_id) + self._launching
+        return (active < p["max_parallel_agents"] and not self.seat_paused(e.seat_key)
+                and self.utilization(e.seat_key) < p["queue_at"])
+
+    async def _drain(self) -> None:
+        for e in sorted(self.queue, key=_Entry.order):
+            if e in self.queue and self._can_start(e):
+                self.queue.remove(e)
+                await self._launch(e)
+        self._schedule_drain()
+
+    def _schedule_drain(self) -> None:
+        """Wake the queue when the earliest known window resets (utilization drops then)."""
+        if not self.queue or "drain" in self._timers and not self._timers["drain"].done():
+            return
+        now = self._clock()
+        resets = [w["resets_at"] for e in self.queue for w in self.seats.get(e.seat_key, {}).get("windows", {}).values()
+                  if w.get("resets_at") and w["resets_at"] > now]
+        if not resets:
+            return
+
+        async def wake() -> None:
+            await self._sleep(max(0.0, min(resets) - self._clock()) + 1)
+            self._timers.pop("drain", None)
+            await self._drain()
+
+        self._timers["drain"] = asyncio.create_task(wake())
+
+    def queued(self) -> list[dict]:
+        return [{"run_id": e.run_id, "agent_id": e.agent_id, "position": i + 1}
+                for i, e in enumerate(sorted(self.queue, key=_Entry.order))]
+
+    # launch ----------------------------------------------------------------------------------
+
+    async def _launch(self, e: _Entry) -> None:
+        self._launching += 1
+        try:
+            await self._launch_inner(e)
+        finally:
+            self._launching -= 1
+
+    async def _launch_inner(self, e: _Entry) -> None:
+        with self._db() as c:
+            project, agent, task, role = self._load(c, e.project_id, e.agent_id, None)
+            setup = resolve_setup(role, agent)
+            seat = self._seat(c, agent)
+            repo = Path(project["repo_path"])
+            baseline = self._cost_baseline(c, e.resume_session_id) if e.resume_session_id else 0.0
+            rules = [r["body"] for r in c.execute(
+                f"SELECT body FROM rule_set WHERE project_id = ? AND id IN ({','.join('?' * len(setup['rule_sets']))})",
+                (e.project_id, *setup["rule_sets"]))] if setup["rule_sets"] else []
+        if self.auth_check:
+            st = await self.adapter.check(seat)
+            if not st.ok:
+                with self._db() as c:
+                    if seat.user_id != "default":
+                        c.execute("UPDATE user SET seat_status = 'auth_failed' WHERE id = ?", (seat.user_id,))
+                        c.commit()
+                self._fail_start(e, "auth", f"seat login failed: {st.detail}")
+                return
+        extra = self._named_servers(repo, setup["mcp_servers"])
+        live = _Live(e, role["id"], task["id"], setup, None, e.seat_key, e.lead)  # type: ignore[arg-type]
+        tools = _Tools(self, live)
+        budget = setup["budget"]
+        live.spec = RunSpec(
+            run_id=e.run_id, agent_id=e.agent_id, workdir=task["worktree_path"], prompt=e.prompt,
+            system_append="\n\n".join([role["prompt"], agent["prompt_additions"], *rules]).strip() + RULES_FOOTER,
+            model=setup["model"], mode=setup["mode"],
+            allowed_tools=list(setup["tools"].get("allow", [])), disallowed_tools=list(setup["tools"].get("deny", [])),
+            max_turns=budget.get("max_turns"), budget=Budget(max_usd=budget.get("usd_per_task")),
+            resume_session_id=e.resume_session_id, seat=seat, moshpit_server=build_server(tools, e.lead),
+            mcp_servers=extra, cost_baseline_usd=baseline)
+        with self._db() as c:
+            n_def = c.execute("SELECT synced_commit FROM project WHERE id = ?", (e.project_id,)).fetchone()[0]
+            c.execute(
+                "INSERT INTO run (project_id, id, uid, agent_id, mode, status, resumed_from, handoff_from,"
+                " handoff_note_ref, definition_commit, started_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (e.project_id, e.run_id, db.new_uid(), e.agent_id, setup["mode"], "running", e.resumed_from,
+                 e.handoff_from, e.handoff_note_ref, n_def, db.now(), db.now()))
+            audit.record(c, e.project_id, "started run", "run", e.run_id,
+                         {"agent": e.agent_id, "seat": seat.user_id, "auth_mode": seat.auth, "model": setup["model"]},
+                         actor_type="moshpit", actor_id="moshpit")
+            c.commit()
+        self._set_agent(e.project_id, e.agent_id, status="starting", step=None, started_at=db.now(), ended_at=None)
+        self.live[(e.project_id, e.run_id)] = live
+        live.driver = asyncio.create_task(self._drive(live))
+        await live.ready.wait()
+
+    def _fail_start(self, e: _Entry, kind: str, message: str) -> None:
+        with self._db() as c:
+            c.execute(
+                "INSERT INTO run (project_id, id, uid, agent_id, mode, status, exit_reason, started_at, ended_at,"
+                " created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (e.project_id, e.run_id, db.new_uid(), e.agent_id, "build", "failed", kind, db.now(), db.now(), db.now()))
+            c.commit()
+        self._event(e.project_id, e.run_id, "error", {"kind": kind, "message": message})
+        self._set_agent(e.project_id, e.agent_id, status="paused" if kind == "auth" else "failed", step=message)
+
+    def _seat(self, c, agent: dict) -> Seat:
+        uid = agent["seat_user_id"]
+        row = c.execute("SELECT * FROM user WHERE id = ?", (uid,)).fetchone() if uid else None
+        return Seat(uid or "default", row["claude_config_dir"] if row else None, agent["auth_mode"])
+
+    def _cost_baseline(self, c, session_id: str) -> float:
+        row = c.execute(
+            "SELECT COALESCE(SUM(u.cost_estimate_usd_micro), 0) AS m FROM usage_record u JOIN run r"
+            " ON r.project_id = u.project_id AND r.id = u.run_id WHERE r.session_id = ?", (session_id,)).fetchone()
+        return row["m"] / 1e6
+
+    @staticmethod
+    def _named_servers(repo: Path, names: list[str]) -> dict:
+        """Extra MCP servers of a role, looked up by name in .moshpit/mcp.json. None by default."""
+        if not names:
+            return {}
+        path = repo / ".moshpit" / "mcp.json"
+        known = json.loads(path.read_text()).get("servers", {}) if path.exists() else {}
+        missing = [n for n in names if n not in known]
+        if missing:
+            raise RunError(422, "UNKNOWN_MCP_SERVER", f"MCP server(s) not defined in .moshpit/mcp.json: {missing}")
+        return {n: known[n] for n in names}
+
+    # driver ----------------------------------------------------------------------------------
+
+    async def _drive(self, live: _Live) -> None:
+        e = live.entry
+        try:
+            if e.resume_session_id:
+                live.turn_active = bool(live.spec.prompt)
+                live.handle = await self.adapter.resume(SessionRef(e.resume_session_id, live.spec.workdir), live.spec)
+            else:
+                live.turn_active = True
+                live.handle = await self.adapter.start(live.spec)
+            live.ready.set()
+            self._set_run(live.project_id, live.run_id, session_id=live.handle.session_id)
+            self._set_agent(live.project_id, live.agent_id, status="running", session_id=live.handle.session_id)
+            async for ev in self.adapter.events(live.handle):
+                await self._on_event(live, ev)
+        except Exception as ex:  # a broken driver must not leave the run hanging
+            live.exit_reason = "crashed"
+            self._event(live, None, "error", {"kind": "crashed", "message": f"{type(ex).__name__}: {ex}"})
+        finally:
+            live.ready.set()
+            await self._finish(live)
+
+    async def _on_event(self, live: _Live, ev: WorkerEvent) -> None:
+        kind = STORED_KIND.get(ev.kind, ev.kind)
+        payload = dict(ev.data)
+        if kind == "system":
+            payload["event"] = ev.kind
+        self._event(live, None, kind, payload)
+        d = ev.data
+        if ev.kind == "started":
+            self._set_run(live.project_id, live.run_id, worker_version=d.get("version"))
+        elif ev.kind in ("permission_request", "question"):
+            t = asyncio.create_task(self._gate_request(live, ev))
+            live.gate_tasks.add(t)
+            t.add_done_callback(live.gate_tasks.discard)
+        elif ev.kind == "usage":
+            self._record_usage(live, d)
+        elif ev.kind == "rate_limit":
+            await self._on_rate_limit(live, d)
+        elif ev.kind == "error" and d.get("kind") == "rate_limited":
+            resets = self.seats.get(live.seat_key, {}).get("rejected_until") or self._clock() + self.backoff_base_s
+            await self._pause_seat(live.seat_key, resets)
+        elif ev.kind == "turn_end":
+            await self._on_turn_end(live, d)
+        elif ev.kind == "finished":
+            live.exit_reason = live.exit_reason or d.get("exit_reason")
+
+    # gates -----------------------------------------------------------------------------------
+
+    async def _gate_request(self, live: _Live, ev: WorkerEvent) -> None:
+        d = ev.data
+        if ev.kind == "question":
+            point, action = "stuck", {"questions": d["questions"]}
+        elif d["tool"] == "ExitPlanMode":
+            point, action = "spec", {"tool": "ExitPlanMode", "plan": d["input"].get("plan", "")}
+        else:
+            point, action = "risky", {"tool": d["tool"], "input": d["input"]}
+        decision = await self._ask_gate(live, point, action, {"request_id": d["request_id"]})
+        try:
+            await self.adapter.answer(live.handle, d["request_id"], decision)
+        except UnknownRequest:
+            pass
+
+    async def _ask_gate(self, live: _Live, point: str, action: dict, extra: dict | None = None) -> Decision:
+        ctx = {"project_id": live.project_id, "run_id": live.run_id, "agent_id": live.agent_id,
+               "task_id": live.task_id, **(extra or {})}
+        live.waiting += 1
+        self._set_agent(live.project_id, live.agent_id, status="waiting", step=f"waiting at {point} gate")
+        try:
+            return await self.gate.request_decision(point, live.role_id, action, ctx)
+        except Exception as ex:
+            return Decision(False, f"gate error: {type(ex).__name__}: {ex}")
+        finally:
+            live.waiting -= 1
+            if not live.waiting and not live.paused:
+                self._set_agent(live.project_id, live.agent_id, status="running", step=None)
+
+    # usage, rate limits ----------------------------------------------------------------------
+
+    def _record_usage(self, live: _Live, d: dict) -> None:
+        with self._db() as c:
+            c.execute(
+                "INSERT INTO usage_record (project_id, uid, run_id, ts, model, tokens_in, tokens_out,"
+                " tokens_cache_read, tokens_cache_write, cost_estimate_usd_micro, plan_utilization, created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (live.project_id, db.new_uid(), live.run_id, db.now(), live.spec.model, d.get("tokens_in", 0),
+                 d.get("tokens_out", 0), d.get("cache_read"), d.get("cache_write"),
+                 round(d.get("cost_estimate", 0.0) * 1e6), self.utilization(live.seat_key), db.now()))
+            c.commit()
+
+    async def _on_rate_limit(self, live: _Live, d: dict) -> None:
+        seat = self.seats.setdefault(live.seat_key, {"windows": {}})
+        if d.get("windows"):
+            seat["windows"] = d["windows"]
+        seat["updated_at"] = db.now()
+        if d.get("status") == "rejected":
+            seat["rejected_until"] = d.get("resets_at")
+            await self._pause_seat(live.seat_key, d.get("resets_at") or self._clock() + self.backoff_base_s)
+        else:
+            seat["fails"] = 0
+            await self._drain()
+
+    async def _pause_seat(self, seat_key: str, resets_at: float) -> None:
+        """Rejected: pause every run on the seat, resume after resets_at (backoff and jitter)."""
+        seat = self.seats.setdefault(seat_key, {"windows": {}})
+        if self.seat_paused(seat_key):
+            return
+        seat["fails"] = seat.get("fails", 0) + 1
+        seat["paused_until"] = resets_at
+        runs = [lv for lv in self.live.values() if lv.seat_key == seat_key and lv.handle]
+        for lv in runs:
+            lv.paused, lv.cut = True, lv.turn_active
+            self._set_agent(lv.project_id, lv.agent_id, status="paused", step="rate limit")
+            with contextlib.suppress(Exception):
+                await self.adapter.interrupt(lv.handle)
+        self._event_all(runs, "rate_limit", {"status": "paused", "resets_at": resets_at})
+        if "resume:" + seat_key not in self._timers or self._timers["resume:" + seat_key].done():
+            self._timers["resume:" + seat_key] = asyncio.create_task(self._resume_seat(seat_key))
+
+    def _event_all(self, runs: list[_Live], kind: str, payload: dict) -> None:
+        for lv in runs:
+            self._event(lv, None, kind, payload)
+
+    async def _resume_seat(self, seat_key: str) -> None:
+        seat = self.seats[seat_key]
+        backoff = min(self.backoff_cap_s, self.backoff_base_s * 2 ** (seat["fails"] - 1))
+        wait = max(0.0, seat["paused_until"] - self._clock()) + backoff * self._jitter(0.5, 1.0)
+        await self._sleep(wait)
+        seat["paused_until"] = None
+        seat["windows"] = {}  # the old readings are stale after the reset
+        paused = [lv for lv in self.live.values() if lv.seat_key == seat_key and lv.paused]
+        for lv in paused:
+            await self._sleep(self._jitter(0.0, self.jitter_max_s))  # do not wake all agents at once
+            if (lv.project_id, lv.run_id) not in self.live:
+                continue
+            lv.paused = False
+            self._set_agent(lv.project_id, lv.agent_id, status="running", step=None)
+            self._event(lv, None, "rate_limit", {"status": "resumed"})
+            if lv.cut:
+                lv.cut = False
+                with contextlib.suppress(Exception):
+                    await self._send(lv, RESUME_PROMPT)
+        await self._drain()
+
+    # turn end, context, handoff --------------------------------------------------------------
+
+    async def _on_turn_end(self, live: _Live, d: dict) -> None:
+        live.turn_active = False
+        ctx = d.get("context")
+        if ctx:
+            live.context_fraction = ctx["fraction"]
+            with self._db() as c:
+                c.execute("UPDATE run SET context_used = ?, context_peak = MAX(COALESCE(context_peak, 0), ?)"
+                          " WHERE project_id = ? AND id = ?", (ctx["fraction"], ctx["fraction"], live.project_id, live.run_id))
+                c.commit()
+        if live.paused:
+            live.cut = True
+            return  # the turn was cut by the rate-limit pause; it continues after the reset
+        if live.done:
+            await self.adapter.stop(live.handle, "completed")
+            return
+        if live.handoff_wanted:
+            if live.note_path:
+                await self.adapter.stop(live.handle, "handoff")
+            elif live.handoff_attempts < 2:
+                live.handoff_attempts += 1
+                await self._send(live, HANDOFF_PROMPT)
+            else:
+                live.handoff_wanted = False
+                self._event(live, None, "error", {"kind": "handoff", "message": "no handoff note written"})
+            return
+        if ctx and ctx["fraction"] >= live.setup["context"]["handoff_at"] and not d.get("is_error"):
+            live.handoff_wanted, live.handoff_attempts = True, 1
+            self._event(live, None, "system", {"event": "handoff_requested", "context": ctx["fraction"]})
+            await self._send(live, HANDOFF_PROMPT)
+            return
+        self._set_agent(live.project_id, live.agent_id, status="waiting", step="idle")
+
+    async def _finish(self, live: _Live) -> None:
+        reason = live.exit_reason or "completed"
+        status = {"completed": "finished", "handoff": "finished", "stopped": "interrupted",
+                  "interrupted": "interrupted"}.get(reason, "failed")
+        for t in list(live.gate_tasks):
+            t.cancel()
+        self._set_run(live.project_id, live.run_id, status=status, exit_reason=reason, ended_at=db.now())
+        agent_status = {"completed": "done", "handoff": "starting", "stopped": "stopped"}.get(reason, "failed")
+        self._set_agent(live.project_id, live.agent_id, status=agent_status, ended_at=db.now())
+        self.live.pop((live.project_id, live.run_id), None)
+        if reason == "handoff":
+            await self._handoff_run(live)
+        await self._drain()
+
+    async def _handoff_run(self, live: _Live) -> None:
+        with self._db() as c:
+            task = dict(c.execute("SELECT * FROM task WHERE project_id = ? AND id = ?",
+                                  (live.project_id, live.task_id)).fetchone())
+            agent = dict(c.execute("SELECT * FROM agent WHERE project_id = ? AND id = ?",
+                                   (live.project_id, live.agent_id)).fetchone())
+            sessions, rid = 1, live.run_id
+            while True:
+                r = c.execute("SELECT handoff_from FROM run WHERE project_id = ? AND id = ?",
+                              (live.project_id, rid)).fetchone()
+                if not r or not r["handoff_from"]:
+                    break
+                sessions, rid = sessions + 1, r["handoff_from"]
+        if sessions >= live.setup["context"]["max_sessions_per_task"]:
+            self._set_agent(live.project_id, live.agent_id, status="stuck", step="task too big")
+            d = await self._ask_gate(live, "stuck", {"reason": "task too big", "sessions": sessions}, {})
+            if not d.allow:
+                self._set_agent(live.project_id, live.agent_id, status="stuck", step="task too big")
+                return
+        note = Path(live.note_path).read_text()
+        with self._db() as c:
+            n = db.next_id(c, live.project_id, "run:" + live.agent_id)
+            c.commit()
+        e = self._entry(live.project_id, live.agent_id, f"{live.agent_id}.{n}", build_prompt(task, note), task,
+                        live.lead, agent)
+        e.handoff_from, e.handoff_note_ref, e.resuming = live.run_id, live.note_path, True
+        self._event(live, None, "system", {"event": "handoff", "to": e.run_id, "note": live.note_path})
+        await self._enqueue(e, live.setup["mode"])
+
+    async def _send(self, live: _Live, text: str) -> None:
+        live.turn_active = True
+        try:
+            await self.adapter.send(live.handle, text)
+        except Exception:
+            live.turn_active = False
+            raise
+
+    # controls --------------------------------------------------------------------------------
+
+    def _live(self, pid: str, run_id: str) -> _Live:
+        lv = self.live.get((pid, run_id))
+        if not lv or not lv.handle:
+            raise RunError(409, "RUN_NOT_ACTIVE", f"run '{run_id}' is not active")
+        return lv
+
+    async def send_message(self, pid: str, run_id: str, text: str) -> None:
+        lv = self._live(pid, run_id)
+        if lv.paused or self.seat_paused(lv.seat_key):
+            raise RunError(409, "SEAT_PAUSED", "the seat is paused by a rate limit")
+        try:
+            await self._send(lv, text)
+        except RuntimeError as e:
+            raise RunError(409, "TURN_RUNNING", str(e))
+        self._set_agent(pid, lv.agent_id, status="running", step=None)
+
+    async def interrupt(self, pid: str, run_id: str) -> None:
+        lv = self._live(pid, run_id)
+        await self.adapter.interrupt(lv.handle)
+
+    async def stop(self, pid: str, run_id: str) -> None:
+        lv = self._live(pid, run_id)
+        lv.exit_reason = "stopped"
+        await self.adapter.stop(lv.handle, "stopped")
+
+    async def stop_all(self) -> None:
+        for lv in list(self.live.values()):
+            if lv.handle:
+                lv.exit_reason = "stopped"
+                with contextlib.suppress(Exception):
+                    await self.adapter.stop(lv.handle, "stopped")
+        for t in self._timers.values():
+            t.cancel()
+
+    def recover(self) -> None:
+        """After a restart no process is alive: mark leftover running runs interrupted."""
+        with self._db() as c:
+            for r in c.execute("SELECT project_id, id, agent_id FROM run WHERE status = 'running'").fetchall():
+                c.execute("UPDATE run SET status = 'interrupted', exit_reason = 'interrupted', ended_at = ?"
+                          " WHERE project_id = ? AND id = ?", (db.now(), r["project_id"], r["id"]))
+                c.execute("UPDATE agent SET status = 'paused' WHERE project_id = ? AND id = ?",
+                          (r["project_id"], r["agent_id"]))
+            c.commit()
+
+    # reads -----------------------------------------------------------------------------------
+
+    def run_state(self, pid: str, run_id: str) -> str | None:
+        if any(e.project_id == pid and e.run_id == run_id for e in self.queue):
+            return "queued"
+        lv = self.live.get((pid, run_id))
+        if lv:
+            return "paused" if lv.paused else "waiting" if lv.waiting else "running"
+        return None
+
+    def get_run(self, pid: str, run_id: str, after_seq: int = 0) -> dict:
+        with self._db() as c:
+            row = c.execute("SELECT * FROM run WHERE project_id = ? AND id = ?", (pid, run_id)).fetchone()
+            queued = next((e for e in self.queue if e.project_id == pid and e.run_id == run_id), None)
+            if not row and not queued:
+                raise RunError(404, "RUN_NOT_FOUND", f"run '{run_id}' not found")
+            out = dict(row) if row else {"id": run_id, "project_id": pid, "agent_id": queued.agent_id,
+                                         "status": "running"}
+            events = [{**dict(r), "payload": json.loads(r["payload"])} for r in c.execute(
+                "SELECT * FROM run_event WHERE project_id = ? AND run_id = ? AND seq > ? ORDER BY seq",
+                (pid, run_id, after_seq))]
+            cost = c.execute("SELECT COALESCE(SUM(cost_estimate_usd_micro), 0) AS m FROM usage_record"
+                             " WHERE project_id = ? AND run_id = ?", (pid, run_id)).fetchone()["m"]
+        out["state"] = self.run_state(pid, run_id) or out["status"]
+        out["cost_estimate_usd_micro"] = cost
+        out["events"] = [{k: v for k, v in ev.items() if k not in ("uid", "created_at")} for ev in events]
+        return out
+
+    def meter(self) -> list[dict]:
+        """Latest 5-hour and weekly utilization per seat."""
+        out = []
+        for key, s in sorted(self.seats.items()):
+            w = s.get("windows", {})
+            out.append({"seat": key, "five_hour": w.get("five_hour"), "seven_day": w.get("seven_day"),
+                        "paused_until": s.get("paused_until"), "updated_at": s.get("updated_at")})
+        return out
+
+
+class _Tools:
+    """The moshpit MCP tools of one run (workers/mcp.py RunTools)."""
+
+    def __init__(self, mgr: RunManager, live: _Live):
+        self.m, self.lv = mgr, live
+
+    async def status(self, text: str) -> str:
+        self.m._set_agent(self.lv.project_id, self.lv.agent_id, step=text[:200])
+        self.m._event(self.lv, None, "system", {"event": "status", "text": text})
+        return "ok"
+
+    async def ask(self, question: str, options: list[str], recommendation: str | None) -> str:
+        lv = self.lv
+        task = lv.asks.get(question)
+        if task is None:
+            self.m._event(lv, None, "question", {"via": "moshpit_ask", "question": question, "options": options})
+            task = asyncio.create_task(self.m._ask_gate(
+                lv, "stuck", {"question": question, "options": options, "recommendation": recommendation}))
+            lv.asks[question] = task
+        try:
+            d: Decision = await asyncio.wait_for(asyncio.shield(task), self.m.ask_wait_s)
+        except asyncio.TimeoutError:
+            return "Still waiting for an answer. Continue with other work, or call moshpit_ask again with the same question."
+        lv.asks.pop(question, None)
+        if not d.allow:
+            return f"The question was refused: {d.message or 'no reason given'}"
+        answer = (d.updated_input or {}).get("answer")
+        return str(answer if answer is not None else d.message or "approved")
+
+    async def handoff(self, note: str) -> str:
+        words = len(note.split())
+        if not words:
+            raise ValueError("the note is empty")
+        if words > HANDOFF_MAX_WORDS:
+            raise ValueError(f"the note has {words} words; the limit is {HANDOFF_MAX_WORDS}. Shorten it.")
+        path = self.m.data_dir / "handoff" / self.lv.task_id / f"{self.lv.run_id}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(note)
+        self.lv.note_path = str(path)
+        self.m._event(self.lv, None, "system", {"event": "handoff_note", "path": str(path), "words": words})
+        return "saved"
+
+    async def done(self, summary: str, commits: list[str]) -> str:
+        lv = self.lv
+        lv.done = True
+        self.m._event(lv, None, "system", {"event": "done", "summary": summary, "commits": commits})
+        with self.m._db() as c:
+            try:
+                gate_tasks.transition(c, self.m.bus, lv.project_id, lv.task_id, "review",
+                                      actor_id=lv.agent_id, actor_type="agent", note=summary[:200])
+            except GateError as e:
+                self.m._event(lv, None, "system", {"event": "task_not_moved", "reason": e.message})
+        return "ok. The task is marked ready for review. Stop now."
+
+    async def decide(self, approval_id: str, decision: str, reason: str) -> str:
+        if decision not in ("approve", "reject"):
+            raise ValueError("decision must be approve or reject")
+        return json.dumps(await self.m.gate.decide(approval_id, decision, reason, self.lv.agent_id))
+
+    async def propose_role(self, role: dict) -> str:
+        d = await self.m._ask_gate(self.lv, "role", {"role": role})
+        return "approved" if d.allow else f"rejected: {d.message or 'no reason given'}"

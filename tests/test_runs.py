@@ -1,0 +1,694 @@
+import asyncio
+import json
+
+import pytest
+
+from moshpit.runs.manager import HANDOFF_PROMPT, RESUME_PROMPT, RunError
+from moshpit.workers.base import AuthStatus, Decision
+from tests.fakes import (init_msg, rate_limit_msg, result_msg, text_msg)
+from tests.run_env import Env
+
+
+@pytest.fixture
+def env(tmp_path, repo, monkeypatch):
+    e = Env(tmp_path, repo, monkeypatch)
+    yield e
+    e.close()
+
+
+def tools_of(client):
+    return client.options.mcp_servers["moshpit"]["tools"]
+
+
+def finish_behavior(cost=0.2):
+    """A worker that writes one line and calls moshpit_done."""
+    async def behavior(client, text):
+        yield init_msg()
+        yield text_msg("working")
+        await tools_of(client).done("all done", ["abc123"])
+        yield result_msg(cost=cost)
+    return behavior
+
+
+def hang_behavior():
+    """A worker that waits until it is interrupted, then ends the turn with an error."""
+    async def behavior(client, text):
+        yield init_msg()
+        await client._gate.wait()
+        yield result_msg(subtype="error_during_execution", is_error=True)
+    return behavior
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+# start and finish -----------------------------------------------------------------------------
+
+def test_run_to_done(env):
+    env.sdk.behavior = finish_behavior()
+    tid = env.task()
+
+    async def go():
+        r = await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: env.run(r["id"])["status"] != "running")
+        return r
+
+    r = run(go())
+    assert r["id"] == "A-05.1"
+    row = env.run("A-05.1")
+    assert row["status"] == "finished" and row["exit_reason"] == "completed"
+    assert row["session_id"] and row["worker_version"] == "claude 2.1.337" and row["mode"] == "build"
+    assert env.agent("A-05")["status"] == "done" and env.agent("A-05")["task_id"] == tid
+    assert env.q("SELECT status, agent_id FROM task WHERE id=?", tid)[0] == {"status": "review", "agent_id": "A-05"}
+    kinds = [e["kind"] for e in env.events("A-05.1")]
+    assert kinds[0] == "system" and "assistant" in kinds and "usage" in kinds and "turn_end" in kinds
+    u = env.q("SELECT cost_estimate_usd_micro, tokens_in FROM usage_record WHERE run_id='A-05.1'")
+    assert u == [{"cost_estimate_usd_micro": 200000, "tokens_in": 10}]
+    wt = env.q("SELECT worktree_path FROM task WHERE id=?", tid)[0]["worktree_path"]
+    assert env.client().options.cwd == wt and "/.worktrees/" in wt
+    assert any(a["action"] == "started run" for a in env.q("SELECT action FROM audit_event"))
+
+
+def test_events_published_on_bus(env):
+    env.sdk.behavior = finish_behavior()
+    tid = env.task()
+
+    async def go():
+        q = env.bus.subscribe()
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: env.run("A-05.1")["status"] != "running")
+        out = []
+        while not q.empty():
+            out.append(q.get_nowait())
+        return out
+
+    evs = run(go())
+    assert any(e.get("run_id") == "A-05.1" and e.get("kind") == "turn_end" for e in evs)
+
+
+def test_agent_cannot_have_two_runs(env):
+    env.sdk.behavior = hang_behavior()
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        with pytest.raises(RunError) as e:
+            await env.mgr.start_run("demo", "A-05", env.task("other"))
+        await env.mgr.stop("demo", "A-05.1")
+        return e.value
+
+    assert run(go()).code == "AGENT_BUSY"
+
+
+def test_unknown_agent_and_task(env):
+    async def go():
+        with pytest.raises(RunError) as e:
+            await env.mgr.start_run("demo", "A-99", "T-1")
+        assert e.value.code == "AGENT_NOT_FOUND"
+        with pytest.raises(RunError) as e:
+            await env.mgr.start_run("demo", "A-05", "T-99")
+        assert e.value.code == "TASK_NOT_FOUND"
+
+    run(go())
+
+
+def test_auth_failure_pauses_agent(env):
+    async def bad(seat):
+        return AuthStatus(False, None, "not logged in")
+
+    env.mgr.adapter.check = bad
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+
+    run(go())
+    assert env.run("A-05.1")["status"] == "failed" and env.agent("A-05")["status"] == "paused"
+    assert env.events("A-05.1", "error")[0]["kind"] == "auth"
+    assert not env.sdk.clients
+
+
+# isolation and setup ----------------------------------------------------------------------------
+
+def test_default_setup_resolves_role_and_isolates(env):
+    env.sdk.behavior = finish_behavior()
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: env.run("A-05.1")["status"] != "running")
+
+    run(go())
+    o = env.client().options
+    assert o.model == "sonnet" and o.permission_mode == "acceptEdits"
+    assert "Bash(pytest*)" in o.allowed_tools and "Bash(git push*)" in o.disallowed_tools
+    assert o.strict_mcp_config and o.setting_sources == [] and o.max_turns == 60
+    assert set(o.mcp_servers) == {"moshpit"}  # role mcp_servers is empty: nothing else
+    assert "backend developer" in o.system_prompt["append"] and "Write the failing test first" in o.system_prompt["append"]
+    assert o.mcp_servers["moshpit"]["lead"] is False
+
+
+def test_lead_gets_lead_tools_and_plan_mode(env):
+    env.sdk.behavior = finish_behavior()
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-01", tid)
+        await env.until(lambda: env.run("A-01.1")["status"] != "running")
+
+    run(go())
+    o = env.client().options
+    assert o.mcp_servers["moshpit"]["lead"] is True and o.permission_mode == "plan"
+    assert env.run("A-01.1")["mode"] == "plan"
+
+
+def test_agent_setup_overrides_and_named_mcp_servers(env):
+    env.sdk.behavior = finish_behavior()
+    env.conn.execute("UPDATE agent SET setup = ? WHERE id = 'A-05'",
+                     (json.dumps({"model": "haiku", "mcp_servers": ["docs"]}),))
+    env.conn.commit()
+    tid = env.task()
+
+    async def go():
+        with pytest.raises(RunError) as e:
+            await env.mgr.start_run("demo", "A-05", tid)  # not defined anywhere
+        assert e.value.code == "UNKNOWN_MCP_SERVER"
+        (env.repo / ".moshpit" / "mcp.json").write_text(json.dumps({"servers": {"docs": {"command": "docs-mcp"}}}))
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: env.run("A-05.1")["status"] != "running")
+
+    run(go())
+    o = env.client().options
+    assert o.model == "haiku" and set(o.mcp_servers) == {"moshpit", "docs"}
+
+
+# gates ------------------------------------------------------------------------------------------
+
+def test_gate_points(env):
+    q = {"questions": [{"question": "which?", "options": [{"label": "a"}, {"label": "b"}]}]}
+
+    async def behavior(client, text):
+        yield init_msg()
+        r1 = await client.call_tool_gate("Bash", {"command": "git push"})
+        r2 = await client.call_tool_gate("ExitPlanMode", {"plan": "the plan"})
+        r3 = await client.call_tool_gate("AskUserQuestion", q)
+        r4 = await client.call_tool_gate("Bash", {"command": "pytest -q"})  # in the allow list: no gate
+        client.results = (r1, r2, r3, r4)
+        yield result_msg()
+
+    env.sdk.behavior = behavior
+    env.gate.decisions = {
+        "risky": Decision(False, "no push"),
+        "spec": Decision(True),
+        "stuck": Decision(True, updated_input={"answers": {"which?": "b"}}),
+    }
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: hasattr(env.client(), "results"))
+
+    run(go())
+    points = [c[0] for c in env.gate.calls]
+    assert points == ["risky", "spec", "stuck"]
+    assert env.gate.calls[0][1] == "backend-dev"
+    assert env.gate.calls[0][2] == {"tool": "Bash", "input": {"command": "git push"}}
+    assert env.gate.calls[1][2]["plan"] == "the plan"
+    ctx = env.gate.calls[0][3]
+    assert ctx["run_id"] == "A-05.1" and ctx["agent_id"] == "A-05" and ctx["task_id"] == tid and ctx["request_id"]
+    r1, r2, r3, r4 = env.client().results
+    assert r1.message == "no push" and r3.updated_input["answers"] == {"which?": "b"}
+    kinds = [e["kind"] for e in env.events("A-05.1")]
+    assert "permission_request" in kinds and "question" in kinds
+
+
+def test_agent_waits_while_gate_is_open(env):
+    async def behavior(client, text):
+        yield init_msg()
+        await client.call_tool_gate("Bash", {"command": "git push"})
+        yield result_msg()
+
+    env.sdk.behavior = behavior
+    env.gate.hold = asyncio.Event()
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: env.agent("A-05")["status"] == "waiting")
+        assert env.mgr.run_state("demo", "A-05.1") == "waiting"
+        env.gate.hold.set()
+        await env.until(lambda: env.agent("A-05")["status"] == "waiting" and env.events("A-05.1", "turn_end"))
+
+    run(go())
+
+
+# moshpit tools ----------------------------------------------------------------------------------
+
+def test_status_ask_handoff_validation_and_decide(env):
+    results = {}
+
+    async def behavior(client, text):
+        yield init_msg()
+        t = tools_of(client)
+        results["status"] = await t.status("reading code")
+        results["ask"] = await t.ask("how big?", ["small", "big"], "small")
+        results["empty"] = None
+        try:
+            await t.handoff("   ")
+        except ValueError as e:
+            results["empty"] = str(e)
+        try:
+            await t.handoff("word " * 2000)
+        except ValueError as e:
+            results["long"] = str(e)
+        results["ok"] = await t.handoff("goal: x. done: y. next: z.")
+        yield result_msg()
+
+    env.sdk.behavior = behavior
+    env.gate.decisions = {"stuck": Decision(True, updated_input={"answer": "small"})}
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: "ok" in results)
+
+    run(go())
+    assert results["status"] == "ok" and results["ask"] == "small"
+    assert "empty" in results["empty"] and "limit is 1500" in results["long"] and results["ok"] == "saved"
+    assert any(e.get("event") == "status" and e["text"] == "reading code" for e in env.events("A-05.1", "system"))
+    note = env.mgr.data_dir / "handoff" / tid / "A-05.1.md"
+    assert note.read_text().startswith("goal: x")
+    assert env.gate.calls[0][2]["question"] == "how big?"
+
+
+def test_ask_times_out_then_returns_the_answer(env):
+    env.mgr.ask_wait_s = 0.05
+    results = []
+
+    async def behavior(client, text):
+        yield init_msg()
+        t = tools_of(client)
+        results.append(await t.ask("why?", [], None))
+        env.gate.hold.set()
+        await asyncio.sleep(0.05)
+        results.append(await t.ask("why?", [], None))  # same question: same pending request
+        yield result_msg()
+
+    env.sdk.behavior = behavior
+    env.gate.hold = asyncio.Event()
+    env.gate.decisions = {"stuck": Decision(True, updated_input={"answer": "because"})}
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: len(results) == 2)
+
+    run(go())
+    assert results[0].startswith("Still waiting") and results[1] == "because"
+    assert len(env.gate.calls) == 1
+
+
+def test_lead_decide_and_propose_role(env):
+    out = {}
+
+    async def behavior(client, text):
+        yield init_msg()
+        t = tools_of(client)
+        out["decide"] = await t.decide("AP-3", "approve", "tests pass")
+        out["role"] = await t.propose_role({"id": "devops"})
+        try:
+            await t.decide("AP-3", "maybe", "x")
+        except ValueError as e:
+            out["bad"] = str(e)
+        yield result_msg()
+
+    env.sdk.behavior = behavior
+    env.gate.decisions = {"role": Decision(False, "not now")}
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-01", tid)
+        await env.until(lambda: "bad" in out)
+
+    run(go())
+    assert env.gate.decided == [("AP-3", "approve", "tests pass", "A-01")]
+    assert out["role"] == "rejected: not now"
+    assert env.gate.calls[0][0] == "role" and env.gate.calls[0][2] == {"role": {"id": "devops"}}
+
+
+# concurrency queue ------------------------------------------------------------------------------
+
+def set_limits(env, max_parallel=None, queue_at=None):
+    if max_parallel:
+        env.conn.execute("UPDATE project SET max_parallel_agents = ?", (max_parallel,))
+    if queue_at:
+        env.conn.execute("UPDATE project SET queue_at = ?", (queue_at,))
+    env.conn.commit()
+
+
+def test_queue_at_parallel_limit_and_order(env):
+    set_limits(env, max_parallel=1)
+    env.sdk.behavior = hang_behavior()
+    t_old, t_mid, t_new, t_lead = env.task("old"), env.task("mid"), env.task("new"), env.task("lead")
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", t_old)
+        r2 = await env.mgr.start_run("demo", "A-06", t_new)  # queued, newer task
+        await env.mgr.start_run("demo", "A-04", t_mid)  # queued, older task
+        await env.mgr.start_run("demo", "A-01", t_lead)  # lead
+        assert r2["state"] == "queued" and env.agent("A-06")["status"] == "starting"
+        assert [q["agent_id"] for q in env.mgr.queued()] == ["A-01", "A-04", "A-06"]
+        order = []
+        for expected in ("A-01", "A-04", "A-06"):
+            running = next(iter(env.mgr.live.values()))
+            await env.mgr.stop("demo", running.run_id)
+            await env.until(lambda: any(lv.agent_id == expected for lv in env.mgr.live.values()))
+            order.append(next(iter(env.mgr.live.values())).agent_id)
+        await env.mgr.stop_all()
+        return order
+
+    assert run(go()) == ["A-01", "A-04", "A-06"]
+
+
+def test_resuming_runs_go_before_new_ones(env):
+    set_limits(env, max_parallel=1)
+    env.sdk.behavior = hang_behavior()
+    t1, t2, t3 = env.task("a"), env.task("b"), env.task("c")
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", t1)
+        await env.mgr.stop("demo", "A-05.1")
+        await env.until(lambda: not env.mgr.live)
+        await env.mgr.start_run("demo", "A-06", t2)  # takes the slot
+        await env.mgr.start_run("demo", "A-04", t3)  # queued, older than A-05's task? no: newer
+        await env.mgr.resume_run("demo", "A-05.1")  # resuming: first in the queue
+        assert [q["agent_id"] for q in env.mgr.queued()] == ["A-05", "A-04"]
+        await env.mgr.stop_all()
+
+    run(go())
+
+
+def test_queue_when_seat_utilization_high_then_drain_on_reset(env):
+    env.sdk.behavior = finish_behavior()
+    t1, t2 = env.task("a"), env.task("b")
+    env.mgr.seats["default"] = {"windows": {"five_hour": {"utilization": 0.9, "resets_at": env.now + 100},
+                                            "seven_day": {"utilization": 0.3, "resets_at": env.now + 9000}}}
+
+    async def go():
+        r = await env.mgr.start_run("demo", "A-05", t1)
+        assert r["state"] == "queued" and not env.sdk.clients
+        await env.settle()  # the wake-up timer starts its sleep
+        env.now += 200  # the five-hour window has reset
+        await env.mgr._drain()
+        await env.until(lambda: env.run("A-05.1")["status"] == "finished")
+
+    run(go())
+    assert env.mgr.utilization("default") == 0.3
+    # a wake-up was scheduled for the reset
+    assert any(s >= 100 for s in env.sleeps), env.sleeps
+
+
+def test_utilization_from_rate_limit_events_queues_new_runs(env):
+    async def behavior(client, text):
+        yield init_msg()
+        yield rate_limit_msg(five=0.9, seven=0.2, resets=int(env.now) + 5000)
+        await client._gate.wait()
+        yield result_msg()
+
+    env.sdk.behavior = behavior
+    t1, t2 = env.task("a"), env.task("b")
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", t1)
+        await env.until(lambda: env.mgr.utilization("default") == 0.9)
+        r2 = await env.mgr.start_run("demo", "A-06", t2)
+        meter = env.mgr.meter()
+        await env.mgr.stop_all()
+        return r2, meter
+
+    r2, meter = run(go())
+    assert r2["state"] == "queued"
+    assert meter[0]["seat"] == "default" and meter[0]["five_hour"]["utilization"] == 0.9
+    assert meter[0]["seven_day"]["utilization"] == 0.2
+
+
+# rate-limit pause -------------------------------------------------------------------------------
+
+def test_rejected_pauses_all_runs_on_the_seat_and_resumes(env):
+    reject = asyncio.Event()
+
+    async def behavior(client, text):
+        yield init_msg()
+        if text == RESUME_PROMPT:
+            await tools_of(client).done("finished after pause", [])
+            yield result_msg()
+            return
+        if env.sdk.clients.index(client) == 0:
+            await reject.wait()
+            yield rate_limit_msg(five=1.0, status="rejected", window_status={"five_hour": "rejected"},
+                                 resets=int(env.now) + 3600)
+        await client._gate.wait()
+        yield result_msg(subtype="error_during_execution", is_error=True)
+
+    env.sdk.behavior = behavior
+    t1, t2 = env.task("a"), env.task("b")
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", t1)
+        await env.mgr.start_run("demo", "A-06", t2)
+        reject.set()
+        await env.until(lambda: env.run("A-05.1")["status"] == "finished" and env.run("A-06.1")["status"] == "finished")
+
+    run(go())
+    for c in env.sdk.clients:
+        assert c.interrupted == 1
+        assert RESUME_PROMPT in c.prompts
+    assert env.run("A-05.1")["exit_reason"] == "completed"
+    # wait until reset (3600 s from now) plus backoff, and a jitter per run
+    waits = [s for s in env.sleeps if s > 0]
+    assert any(s >= 3600 for s in waits)
+    rl = [e for e in env.events("A-05.1", "rate_limit")]
+    assert [e.get("status") for e in rl][-2:] == ["paused", "resumed"]
+    assert env.mgr.seats["default"]["paused_until"] is None
+
+
+def test_paused_seat_queues_new_runs(env):
+    env.sdk.behavior = hang_behavior()
+    env.mgr.seats["default"] = {"windows": {}, "paused_until": env.now + 100}
+    t1 = env.task()
+
+    async def go():
+        r = await env.mgr.start_run("demo", "A-05", t1)
+        assert r["state"] == "queued"
+
+    run(go())
+
+
+def test_backoff_grows_with_repeated_rejections(env):
+    env.sdk.behavior = hang_behavior()
+    t1 = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", t1)
+        await env.until(lambda: env.sdk.clients)
+        seat = env.mgr.seats.setdefault("default", {"windows": {}})
+        seat["fails"] = 2
+        await env.mgr._pause_seat("default", env.now + 10)
+        await env.until(lambda: seat.get("paused_until") is None)
+        await env.mgr.stop_all()
+
+    run(go())
+    # reset wait 10 s + backoff 30 * 2**2 = 120 s times the jitter (0.5 in tests: lower bound)
+    assert any(abs(s - 70) < 1e-6 for s in env.sleeps), env.sleeps
+
+
+# context meter and handoff ------------------------------------------------------------------------
+
+def handoff_behavior():
+    async def behavior(client, text):
+        yield init_msg()
+        if text == HANDOFF_PROMPT:
+            await tools_of(client).handoff("goal: add(). done: stub. next: tests.")
+            yield result_msg(cost=0.2)
+        elif "handoff note" in text:  # the fresh session
+            await tools_of(client).done("finished in the fresh session", [])
+            yield result_msg(cost=0.05)
+        else:
+            yield text_msg("lots of work")
+            yield result_msg(cost=0.1)
+    return behavior
+
+
+def test_context_meter_and_handoff_to_fresh_session(env):
+    env.sdk.behavior = handoff_behavior()
+    env.sdk.contexts[:] = [{"totalTokens": 800, "maxTokens": 1000, "percentage": 80.0},
+                           {"totalTokens": 820, "maxTokens": 1000, "percentage": 82.0},
+                           {"totalTokens": 100, "maxTokens": 400, "percentage": 25.0}]
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: env.run("A-05.1")["status"] == "finished" and
+                        env.q("SELECT 1 FROM run WHERE id='A-05.2' AND status='finished'"))
+
+    run(go())
+    r1, r2 = env.run("A-05.1"), env.run("A-05.2")
+    assert r1["exit_reason"] == "handoff" and r1["context_used"] == pytest.approx(0.82)
+    assert r1["context_peak"] == pytest.approx(0.82)
+    assert env.client(0).prompts == ["Task %s: Add add()\n\nBranch: task/%s\n\ntiny" % (tid, tid), HANDOFF_PROMPT]
+    assert r2["handoff_from"] == "A-05.1" and r2["handoff_note_ref"].endswith("A-05.1.md")
+    assert r2["session_id"] != r1["session_id"]
+    assert "goal: add()" in env.client(1).prompts[0]
+    assert r2["context_used"] == pytest.approx(0.25)  # uses maxTokens of that reading (400... fraction of 100/400)
+    assert any(e.get("event") == "handoff" for e in env.events("A-05.1", "system"))
+    assert env.agent("A-05")["status"] == "done"
+
+
+def test_no_handoff_below_threshold(env):
+    env.sdk.behavior = handoff_behavior()
+    env.sdk.contexts[:] = [{"totalTokens": 300, "maxTokens": 1000, "percentage": 30.0}]
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: env.agent("A-05")["status"] == "waiting" and env.events("A-05.1", "turn_end"))
+        await env.mgr.stop_all()
+
+    run(go())
+    assert len(env.client(0).prompts) == 1 and len(env.sdk.clients) == 1
+
+
+def test_too_many_sessions_raises_stuck_gate(env):
+    env.sdk.behavior = handoff_behavior()
+    env.sdk.contexts[:] = [{"totalTokens": 800, "maxTokens": 1000, "percentage": 80.0}]
+    env.conn.execute("UPDATE agent SET setup = ? WHERE id = 'A-05'",
+                     (json.dumps({"context": {"max_sessions_per_task": 1}}),))
+    env.conn.commit()
+    env.gate.decisions = {"stuck": Decision(False, "split the task")}
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: env.agent("A-05")["status"] == "stuck" and env.gate.calls)
+
+    run(go())
+    assert env.gate.calls[0][0] == "stuck" and env.gate.calls[0][2]["reason"] == "task too big"
+    assert len(env.sdk.clients) == 1  # no new session
+    assert env.agent("A-05")["step"] == "task too big"
+
+
+def test_handoff_without_note_gives_up_after_two_tries(env):
+    async def behavior(client, text):
+        yield init_msg()
+        yield text_msg("no note, sorry")
+        yield result_msg()
+
+    env.sdk.behavior = behavior
+    env.sdk.contexts[:] = [{"totalTokens": 800, "maxTokens": 1000, "percentage": 80.0}]
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: any(e.get("kind") == "handoff" for e in env.events("A-05.1", "error")))
+        await env.mgr.stop_all()
+
+    run(go())
+    assert env.client(0).prompts.count(HANDOFF_PROMPT) == 2
+
+
+# controls ---------------------------------------------------------------------------------------
+
+def test_interrupt_message_stop_and_resume(env):
+    state = {"n": 0}
+
+    async def behavior(client, text):
+        yield init_msg()
+        state["n"] += 1
+        if text.startswith("Task"):
+            await client._gate.wait()
+            yield result_msg(cost=0.3, subtype="error_during_execution", is_error=True)
+        else:
+            yield text_msg("ok")
+            yield result_msg(cost=0.45 if text == "carry on" else 0.1)
+
+    env.sdk.behavior = behavior
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: env.sdk.clients)
+        await env.mgr.interrupt("demo", "A-05.1")
+        await env.until(lambda: env.events("A-05.1", "turn_end"))
+        await env.mgr.send_message("demo", "A-05.1", "carry on")
+        await env.until(lambda: len(env.events("A-05.1", "turn_end")) == 2)
+        await env.mgr.stop("demo", "A-05.1")
+        await env.until(lambda: env.run("A-05.1")["status"] != "running")
+        r2 = await env.mgr.resume_run("demo", "A-05.1", "again")
+        await env.until(lambda: len(env.events("A-05.2", "turn_end")) == 1)
+        with pytest.raises(RunError) as e:
+            await env.mgr.stop("demo", "A-05.1")
+        await env.mgr.stop_all()
+        return r2, e.value
+
+    r2, err = run(go())
+    assert env.run("A-05.1")["status"] == "interrupted" and env.run("A-05.1")["exit_reason"] == "stopped"
+    assert env.agent("A-05")["status"] in ("stopped", "waiting")
+    assert err.code == "RUN_NOT_ACTIVE"
+    row = env.run("A-05.2")
+    assert row["resumed_from"] == "A-05.1" and row["session_id"] == env.run("A-05.1")["session_id"]
+    assert env.client(1).options.resume == row["session_id"]
+    costs = [u["cost_estimate_usd_micro"] for u in env.q(
+        "SELECT run_id, cost_estimate_usd_micro FROM usage_record ORDER BY rowid")]
+    # per run delta of the cumulative session cost: 0.3, then 0.45-0.3, then the resumed 0.1 total
+    # is below the baseline 0.45 so it counts as 0
+    assert costs[:2] == [300000, 150000]
+
+
+def test_resume_cost_is_delta_to_session_total(env):
+    async def behavior(client, text):
+        yield init_msg()
+        yield result_msg(cost=0.5 if text == "again" else 0.3)
+
+    env.sdk.behavior = behavior
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: env.events("A-05.1", "turn_end"))
+        await env.mgr.stop("demo", "A-05.1")
+        await env.until(lambda: env.run("A-05.1")["status"] != "running")
+        await env.mgr.resume_run("demo", "A-05.1", "again")
+        await env.until(lambda: env.events("A-05.2", "turn_end"))
+        await env.mgr.stop_all()
+
+    run(go())
+    rows = env.q("SELECT run_id, cost_estimate_usd_micro AS c FROM usage_record ORDER BY rowid")
+    assert [(r["run_id"], r["c"]) for r in rows] == [("A-05.1", 300000), ("A-05.2", 200000)]
+
+
+def test_crash_marks_run_failed(env):
+    async def behavior(client, text):
+        yield init_msg()
+        raise RuntimeError("boom")
+
+    env.sdk.behavior = behavior
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: env.run("A-05.1")["status"] != "running")
+
+    run(go())
+    assert env.run("A-05.1")["status"] == "failed" and env.run("A-05.1")["exit_reason"] == "crashed"
+    assert env.agent("A-05")["status"] == "failed"
+
+
+def test_recover_marks_leftover_runs_interrupted(env):
+    tid = env.task()
+    env.conn.execute(
+        "INSERT INTO run (project_id, id, uid, agent_id, mode, status, started_at, created_at)"
+        " VALUES ('demo', 'A-05.9', 'u9', 'A-05', 'build', 'running', 'x', 'x')")
+    env.conn.commit()
+    env.mgr.recover()
+    assert env.run("A-05.9")["status"] == "interrupted" and env.agent("A-05")["status"] == "paused"
