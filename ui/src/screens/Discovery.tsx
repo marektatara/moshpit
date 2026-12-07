@@ -3,6 +3,7 @@ import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { api, type Approval, type Discovery as Disc, type DiscoveryMessage, type DocBlock, type Estimate, type Section } from '../api'
 import { useAsync } from '../hooks'
 import { Avatar, Icon, RoleTag, specFor, stateOf } from '../lib/avatar'
+import { SourcesCard } from './Sources'
 import { useProject } from '../Shell'
 import { Bar, Confirm, Empty, ErrorBox, Guard, PageHead, ago, useAction } from '../ui'
 
@@ -185,6 +186,7 @@ export default function Discovery() {
           </section>
 
           <div className="stack">
+            <SourcesCard pid={pid!} items={disc?.sources ?? []} fetching={!!disc?.runs?.fetcher} onChange={reload} />
             <section className="card">
               <div className="tabs" role="tablist">
                 {TABS.map(([k, label]) => <button key={k} role="tab" aria-selected={tab === k} onClick={() => setTab(k)}>{label}</button>)}

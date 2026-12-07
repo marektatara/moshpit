@@ -110,11 +110,18 @@ export interface DocBlock { sections: Section[]; required_total: number; require
 export interface EstimateTask { id: string; title: string; role: string; hours: number; priority: string; input?: string; output?: string; refs?: string[]; blocker?: string | null; assumption?: string | null }
 export interface EstimateEpic { id: string; title: string; conditional?: boolean; tasks: EstimateTask[] }
 export interface Estimate { epics: EstimateEpic[]; totals?: Record<string, any>; problems?: string[] }
+export type SourceKind = 'discord' | 'estimate' | 'drive' | 'gmail' | 'text'
+export interface SourceDraft { kind: SourceKind; ref: string; note?: string; text?: string }
+export interface SourceInfo {
+  id: string; kind: string; ref?: string | null; note?: string | null; title?: string | null; status: 'pending' | 'fetched' | 'failed'
+  added_by?: string; added_at?: string; fetched_at?: string | null; fetched_by?: string | null; sha256?: string | null; error?: string | null
+  chars?: number; path?: string
+}
 export interface Discovery {
   stage: string; project_type?: string; brief: DocBlock; architecture: DocBlock; estimate: Estimate | null
   challenge?: { ba_on_architecture?: string; architect_on_brief?: string } | null
   verdict?: { best?: boolean; summary?: string; tradeoffs?: string[] } | null
-  material?: { name: string; size: number }[]; runs?: Record<string, string | null>
+  material?: { name: string; size: number }[]; runs?: Record<string, string | null>; sources?: SourceInfo[]
 }
 export interface DiscoveryMessage {
   id: string; run_id?: string; from: 'human' | 'agent'; role?: string; agent_id?: string; text: string; type?: string
@@ -130,7 +137,7 @@ export interface Design { current: number | null; accepted: number | null; versi
 export interface DesignComment { uid: string; screen: string; x: number; y: number; text: string; status: string; version: number; author?: string }
 export interface ProjectType { id: string; name: string; description: string }
 export interface CreateProjectBody {
-  name: string; repo_path: string; id?: string; create_repo?: boolean; project_type?: string; share?: number; first_message?: string
+  name: string; repo_path: string; id?: string; create_repo?: boolean; project_type?: string; share?: number; first_message?: string; sources?: SourceDraft[]
 }
 
 // ---- endpoints -----------------------------------------------------------------------------
@@ -172,6 +179,11 @@ export const api = {
   discoveryMaterial: (pid: string, file: File) =>
     req<{ name: string; size: number; path: string }>('POST', `${P(pid)}/discovery/material?filename=${encodeURIComponent(file.name)}`,
       undefined, file, { 'Content-Type': file.type || 'application/octet-stream' }),
+  sources: (pid: string) => get<{ items: SourceInfo[] }>(`${P(pid)}/discovery/sources`),
+  source: (pid: string, sid: string) => get<SourceInfo & { content: string }>(`${P(pid)}/discovery/sources/${encodeURIComponent(sid)}`),
+  sourceAdd: (pid: string, b: SourceDraft) => post<{ source: SourceInfo; fetch: unknown }>(`${P(pid)}/discovery/sources`, b),
+  sourcesFetch: (pid: string) => post<unknown>(`${P(pid)}/discovery/sources/fetch`),
+  sourceRetry: (pid: string, sid: string) => post<unknown>(`${P(pid)}/discovery/sources/${encodeURIComponent(sid)}/retry`),
   discoverySection: (pid: string, key: string, b: { text?: string; complete?: boolean }) => put<unknown>(`${P(pid)}/discovery/sections/${key}`, b),
   discoveryChecks: (pid: string) => get<{ checks: Check[]; ok: boolean }>(`${P(pid)}/discovery/checks`),
   discoverySign: (pid: string) => post<unknown>(`${P(pid)}/discovery/sign`),

@@ -52,6 +52,29 @@ ESTIMATE = {"epics": [
 ]}
 
 
+SNAPSHOTS = {
+    "discord": ("Boat booking thread", "2026-11-02 Kim (invented): we double booked the four again on Saturday.\n"
+                "2026-11-02 Lee (invented): the paper sheet was wet, nobody could read it.\n"
+                "2026-11-03 Kim: can we get something on the phone? Slots are 90 minutes.\n"
+                "2026-11-03 Captain (invented): I approve outings over 2 h only."),
+    "estimate": ("First estimate", "Epic E1 Booking: 14 h. Epic E2 Cancel: 3 h. Overhead 20 percent. All invented."),
+    "drive": ("Club rules", "Rule 4: boats out of the water by sunset. Rule 7: juniors only with a coach."),
+}
+
+
+async def fetcher(client, text, tools):
+    if text.startswith("Fetch the Discovery sources"):
+        for line in text.splitlines():
+            if not line.startswith("- S-"):
+                continue
+            await asyncio.sleep(STEP_S)
+            sid, kind = line[2:7], line.split("(")[1].split(")")[0]
+            if kind in SNAPSHOTS:
+                await tools.source_save(sid, *SNAPSHOTS[kind])
+            else:
+                await tools.source_failed(sid, "no thread matches the search")
+
+
 async def analyst(client, text, tools):
     if text.startswith("Discovery for project"):
         for k, v in BRIEF.items():
@@ -94,7 +117,7 @@ def main() -> None:
     app.state.runs.flow = app.state.flow
     app.state.flow.feasibility_delay_s = 0.5
     script = Script(sdk)
-    script.on.update({"analyst": analyst, "architect": architect, "lead": lead})
+    script.on.update({"analyst": analyst, "architect": architect, "lead": lead, "fetcher": fetcher})
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 
 

@@ -1,10 +1,11 @@
 import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { api, isMissing, type ProjectType } from '../api'
+import { api, isMissing, type ProjectType, type SourceDraft } from '../api'
 import { useAsync } from '../hooks'
 import { Icon } from '../lib/avatar'
 import { useStore } from '../store'
 import { ErrorBox, PageHead, useAction } from '../ui'
+import { KINDS, SourceForm } from './Sources'
 
 const FALLBACK_TYPES: ProjectType[] = [
   { id: 'generic', name: 'Generic software', description: 'A normal app or service.' },
@@ -27,6 +28,7 @@ export default function Wizard() {
   const [type, setType] = useState('generic')
   const [share, setShare] = useState(1)
   const [msg, setMsg] = useState('')
+  const [srcs, setSrcs] = useState<SourceDraft[]>([])
   const act = useAction()
   const types = useAsync(() => api.projectTypes(), [])
   const list = types.data && types.data.length ? types.data : FALLBACK_TYPES
@@ -34,16 +36,16 @@ export default function Wizard() {
 
   const ok1 = name.trim().length > 0 && repo.trim().length > 0
   const submit = async () => {
-    const body = { name: name.trim(), repo_path: repo.trim(), create_repo: create, project_type: type, share, first_message: msg.trim() || undefined }
+    const body = { name: name.trim(), repo_path: repo.trim(), create_repo: create, project_type: type, share, first_message: msg.trim() || undefined, sources: srcs.length ? srcs : undefined }
     const p = await act.run(() => api.createProject(body))
     if (p) { refresh(); nav(msg.trim() ? `/p/${p.id}/discovery` : `/p/${p.id}`) }
   }
 
   return (
     <div className="wiz">
-      <PageHead title="New project" sub="Three steps to the stage" />
+      <PageHead title="New project" sub="Four steps to the stage" />
       <div className="steps" aria-label="Steps">
-        {['Name and repo', 'Type and share', 'What to build'].map((t, i) => (
+        {['Name and repo', 'Type and share', 'Sources', 'What to build'].map((t, i) => (
           <div key={t} className={`s ${step === i + 1 ? 'on' : step > i + 1 ? 'done' : ''}`}>{i + 1}. {t}</div>
         ))}
       </div>
@@ -86,17 +88,37 @@ export default function Wizard() {
         )}
         {step === 3 && (
           <div className="field">
+            <span className="lbl">What already exists?</span>
+            <span className="help">Point at the chat thread, the estimate, the files or the mail thread where this project was discussed, or paste notes.
+              The Crate Diggers read each one with read-only tools and save a snapshot in the repo. The analyst and the architect read them first and ask only about the gaps. Optional.</span>
+            {srcs.length > 0 && (
+              <div className="srcs" style={{ margin: '8px 0' }}>
+                {srcs.map((x, i) => (
+                  <div key={i} className="src">
+                    <span className="pill">{KINDS.find((k) => k.id === x.kind)?.name}</span>
+                    <span className="t">{x.kind === 'text' ? (x.note || `${x.text!.slice(0, 60)}...`) : x.ref}</span>
+                    {x.note && x.kind !== 'text' && <span className="muted" style={{ fontSize: 12 }}>{x.note}</span>}
+                    <button className="btn btn-line btn-sm" aria-label="Remove source" onClick={() => setSrcs(srcs.filter((_, j) => j !== i))}><Icon name="x" /></button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <SourceForm onAdd={(d) => setSrcs([...srcs, d])} />
+          </div>
+        )}
+        {step === 4 && (
+          <div className="field">
             <label htmlFor="w-msg">What do you want to build?</label>
             <textarea id="w-msg" value={msg} onChange={(e) => setMsg(e.target.value)} rows={7} autoFocus
               placeholder="In a few lines: who is it for, what should it do, why now. The analyst will ask the rest." />
-            <span className="help">This is your first message in Discovery. It starts the analyst and the architect. You can skip it and write later.</span>
+            <span className="help">This is your first message in Discovery. It starts the analyst and the architect{srcs.length ? ', right after the sources are fetched' : ''}. You can skip it and write later.</span>
           </div>
         )}
         {act.error && <ErrorBox error={act.error} />}
         <div className="row" style={{ marginTop: 16 }}>
           {step > 1 ? <button className="btn btn-line" onClick={() => setStep(step - 1)}>Back</button> : <Link to="/" className="btn btn-line">Cancel</Link>}
           <span className="grow" />
-          {step < 3
+          {step < 4
             ? <button className="btn btn-go" disabled={step === 1 && !ok1} onClick={() => setStep(step + 1)}>Next<Icon name="chevron" /></button>
             : <button className="btn btn-go" disabled={act.busy || !ok1} onClick={submit}><Icon name="play" />{act.busy ? 'Creating' : msg.trim() ? 'Create and start Discovery' : 'Create project'}</button>}
         </div>
