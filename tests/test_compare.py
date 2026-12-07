@@ -70,6 +70,7 @@ def _seed(path, pid="demo"):
     test("T-3", "skipped")
     stuck("A-05", {"reason": "ended without done"})
     stuck("A-05", {"questions": [{"text": "which db?"}]})  # a question is not stuck
+    stuck("A-05", {"question": "which db?", "options": [], "recommendation": None})  # nor is moshpit_ask
 
     # A-90: one 60 minute run, $3.00, one task approved at first look, tests pass and error
     run("R-4", "A-90", "09:00:00", "10:00:00")

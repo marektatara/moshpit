@@ -5,7 +5,8 @@ Definitions:
 - first_pass: of the tasks that have a review, the share whose first review (oldest) is "approve".
 - test_fail_rate: (fail + error) / (pass + fail + error) over the test results of the agent's tasks.
 - stuck: approvals of the stuck gate raised by the agent, without a question. The run manager raises one each
-  time the agent goes stuck (ended without done, task too big). Questions also use the stuck gate and are not counted.
+  time the agent goes stuck (ended without done, task too big). Questions (moshpit_ask, AskUserQuestion) also use the
+  stuck gate and are not counted.
 - cost comes from usage_record joined to run.agent_id (micro-USD, shown as USD).
 - median_run_min: median of ended_at - started_at over the agent's runs that have ended, in minutes.
 """
@@ -58,7 +59,7 @@ def _agent_row(c: sqlite3.Connection, pid: str, a: sqlite3.Row) -> dict:
     fail_rate = tr["bad"] / tr["n"] if tr["n"] else None
 
     stuck = one("SELECT COUNT(*) FROM approval WHERE project_id = ? AND agent_id = ? AND gate = 'stuck'"
-                " AND json_extract(payload, '$.questions') IS NULL")
+                " AND json_extract(payload, '$.questions') IS NULL AND json_extract(payload, '$.question') IS NULL")
 
     micro = one("SELECT COALESCE(SUM(u.cost_estimate_usd_micro), 0) FROM usage_record u"
                 " JOIN run r ON r.project_id = u.project_id AND r.id = u.run_id"
