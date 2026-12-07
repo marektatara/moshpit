@@ -16,6 +16,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from pydantic import BaseModel, Field
 
 from moshpit import audit, db
+from moshpit.compare import install as install_compare_routes
 from moshpit.events import EventBus, event_stream
 from moshpit.flow import next_action
 from moshpit.flow import sources as sources_mod
@@ -114,6 +115,7 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
     app.state.gate_client = EngineGate(path, app.state.bus)  # workers ask the real gate engine
     install_run_routes(app, lead_auto=lead_auto, meter_poll_s=meter_poll_s)
     install_flow_routes(app)
+    install_compare_routes(app)
 
     def get_conn() -> Iterator[sqlite3.Connection]:
         conn = db.connect(path)
