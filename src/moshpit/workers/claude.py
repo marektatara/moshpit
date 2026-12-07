@@ -398,7 +398,23 @@ class ClaudeAdapter:
         if d.remember:
             sess.always_allow.add(tool)
         updated = {**tool_input, **d.updated_input} if d.updated_input else None
+        if tool == "AskUserQuestion" and updated is not None:
+            updated = _with_answers(tool_input, updated)
         return PermissionResultAllow(updated_input=updated)
+
+
+def _with_answers(tool_input: dict, updated: dict) -> dict:
+    """The CLI reads AskUserQuestion answers from `answers` (question text to answer), as
+    checked in the M0 spike. The gate gives `answer`: a string for every question, or a dict."""
+    if "answers" in updated or "answer" not in updated:
+        return updated
+    answer = updated.pop("answer")
+    texts = [q.get("question", "") for q in tool_input.get("questions", [])]
+    if isinstance(answer, dict):
+        updated["answers"] = {t: str(answer.get(t, "")) for t in texts}
+    else:
+        updated["answers"] = {t: str(answer) for t in texts}
+    return updated
 
 
 def _questions(tool_input: dict) -> list[dict]:

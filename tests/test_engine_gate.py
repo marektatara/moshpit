@@ -116,7 +116,7 @@ def test_auto_rule_allows_at_once(api):
     assert [(i["status"], i["decider_kind"]) for i in items] == [("approved", "auto")]
 
 
-def test_question_answer_goes_in_updated_input(api):
+def test_question_answer_goes_in_answers_map(api):
     q = {"questions": [{"question": "Which database?", "options": [{"label": "sqlite"}, {"label": "pg"}]}]}
     results = script(api, [("AskUserQuestion", q)])
     start(api)
@@ -125,7 +125,7 @@ def test_question_answer_goes_in_updated_input(api):
     r = api.post(f"{P}/approvals/{ap['id']}/decide", json={"outcome": "answer", "answer": "sqlite"})
     assert r.status_code == 200 and r.json()["status"] == "answered"
     until(lambda: results)
-    assert isinstance(results[0], PermissionResultAllow) and results[0].updated_input["answer"] == "sqlite"
+    assert isinstance(results[0], PermissionResultAllow) and results[0].updated_input["answers"] == {"Which database?": "sqlite"}
     assert results[0].updated_input["questions"] == q["questions"]  # the original input is kept
 
 

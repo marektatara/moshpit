@@ -286,3 +286,14 @@ def test_one_process_per_session(tmp_path):
         await a.stop(h)
 
     asyncio.run(go())
+
+
+def test_ask_user_question_answer_becomes_answers_map():
+    from moshpit.workers.claude import _with_answers
+
+    q = {"questions": [{"question": "Which test tool?", "options": [{"label": "pytest"}]}]}
+    out = _with_answers(q, {**q, "answer": "pytest"})
+    assert out["answers"] == {"Which test tool?": "pytest"} and "answer" not in out
+    two = {"questions": [{"question": "A?"}, {"question": "B?"}]}
+    out = _with_answers(two, {**two, "answer": {"A?": "x", "B?": "y"}})
+    assert out["answers"] == {"A?": "x", "B?": "y"}
