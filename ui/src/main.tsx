@@ -1,0 +1,42 @@
+import { StrictMode } from 'react'
+import { createRoot } from 'react-dom/client'
+import { HashRouter, Navigate, Route, Routes } from 'react-router-dom'
+import Shell from './Shell'
+import { StoreProvider } from './store'
+import Home from './screens/Home'
+import Wizard from './screens/Wizard'
+import ProjectHome from './screens/ProjectHome'
+import Approvals from './screens/Approvals'
+import Discovery from './screens/Discovery'
+import DesignReview from './screens/DesignReview'
+import Runs, { RunView } from './screens/Runs'
+import Gates from './screens/Gates'
+import Audit from './screens/Audit'
+import Crew from './screens/Crew'
+import './base.css'
+import './app.css'
+
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <StoreProvider>
+      <HashRouter>
+        <Routes>
+          <Route element={<Shell />}>
+            <Route path="/" element={<Home />} />
+            <Route path="/new" element={<Wizard />} />
+            <Route path="/p/:pid" element={<ProjectHome />} />
+            <Route path="/p/:pid/approvals" element={<Approvals />} />
+            <Route path="/p/:pid/discovery" element={<Discovery />} />
+            <Route path="/p/:pid/design" element={<DesignReview />} />
+            <Route path="/p/:pid/crew" element={<Crew />} />
+            <Route path="/p/:pid/runs" element={<Runs />} />
+            <Route path="/p/:pid/runs/:rid" element={<RunView />} />
+            <Route path="/p/:pid/gates" element={<Gates />} />
+            <Route path="/p/:pid/audit" element={<Audit />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Route>
+        </Routes>
+      </HashRouter>
+    </StoreProvider>
+  </StrictMode>,
+)

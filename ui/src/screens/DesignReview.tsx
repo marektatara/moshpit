@@ -1,0 +1,119 @@
+import { useEffect, useState } from 'react'
+import { Link, Navigate, useNavigate } from 'react-router-dom'
+import { api } from '../api'
+import { useAsync } from '../hooks'
+import { Icon } from '../lib/avatar'
+import { useProject } from '../Shell'
+import { Confirm, Empty, ErrorBox, Guard, NoteDialog, PageHead, useAction } from '../ui'
+
+const FEAS: Record<string, { cls: string; text: string }> = {
+  ok: { cls: 'ok', text: 'The architect says this is buildable' },
+  concerns: { cls: 'warn', text: 'The architect has concerns' },
+  blocker: { cls: 'bad', text: 'The architect sees a blocker' },
+}
+
+export default function DesignReview() {
+  const { pid, detail, tick } = useProject()
+  const nav = useNavigate()
+  const q = useAsync(() => api.design(pid!), [pid], tick)
+  const [ver, setVer] = useState<number | null>(null)
+  const versions = q.data?.versions ?? []
+  const v = versions.find((x) => x.version === (ver ?? q.data?.current)) ?? versions[versions.length - 1]
+  const cm = useAsync(() => (v ? api.designComments(pid!, v.version) : Promise.resolve({ items: [] })), [pid, v?.version], tick)
+  const [draft, setDraft] = useState<{ screen: string; x: number; y: number } | null>(null)
+  const [dtext, setDtext] = useState('')
+  const [dlg, setDlg] = useState<null | 'changes' | 'approve'>(null)
+  const act = useAction()
+  useEffect(() => { setDraft(null) }, [v?.version])
+  if (!pid) return <Navigate to="/" replace />
+
+  const comments = cm.data?.items ?? []
+  const open = comments.filter((c) => c.status === 'open')
+  const place = (screen: string, e: React.MouseEvent<HTMLImageElement>) => {
+    const r = e.currentTarget.getBoundingClientRect()
+    setDraft({ screen, x: Math.round(((e.clientX - r.left) / r.width) * 1000) / 10, y: Math.round(((e.clientY - r.top) / r.height) * 1000) / 10 })
+    setDtext('')
+  }
+  const addPin = async () => {
+    if (!draft || !dtext.trim() || !v) return
+    if (await act.run(() => api.designAddComment(pid, { ...draft, text: dtext.trim(), version: v.version }))) { setDraft(null); cm.reload(); q.reload() }
+  }
+  const feas = v?.feasibility
+  const phaseIsDesign = detail?.current_phase === 'design'
+
+  return (
+    <>
+      <PageHead title="Design review" sub="Album art: look at the mockups">
+        {v && <>
+          <button className="btn btn-line" disabled={act.busy || open.length === 0} onClick={() => setDlg('changes')} title="Send the open pins to the designer for the next version"><Icon name="rework" />Request changes{open.length ? ` (${open.length})` : ''}</button>
+          <button className="btn btn-go" disabled={act.busy} onClick={() => setDlg('approve')}><Icon name="check" />Approve v{v.version}</button>
+        </>}
+      </PageHead>
+      <Guard loading={q.loading && !q.data} error={q.error} what="the design">
+        {versions.length === 0 ? (
+          <Empty icon="image" title="No mockups yet"
+            action={<button className="btn btn-go btn-big" disabled={act.busy || !phaseIsDesign} onClick={() => act.run(() => api.designStart(pid)).then(q.reload)}><Icon name="play" />Start the design</button>}>
+            The designer makes clickable mockups from the signed brief, and screenshots show here as versions you can pin notes on.
+            {!phaseIsDesign && <> The project is still in {detail?.current_phase ?? 'an earlier phase'}. Sign the brief first.</>}
+          </Empty>
+        ) : v && (
+          <>
+            <div className="row wrap" style={{ marginBottom: 14 }}>
+              <span className="lbl">Versions</span>
+              {versions.map((x) => (
+                <button key={x.version} className="btn btn-sm" style={{ background: x.version === v.version ? 'var(--gold)' : 'transparent', color: x.version === v.version ? 'var(--ink)' : 'var(--text)', borderColor: x.version === v.version ? 'var(--ink-hard)' : 'var(--text-2)' }}
+                  onClick={() => setVer(x.version)} aria-pressed={x.version === v.version}>v{x.version}{x.accepted ? ' (accepted)' : ''}{x.comments_open ? `, ${x.comments_open} open` : ''}</button>
+              ))}
+            </div>
+            <div className="card" style={{ marginBottom: 14 }}>
+              <div className="row wrap"><b>Feasibility</b><span className="plain">architect's check</span>
+                {feas ? <span className={`pill ${FEAS[feas.verdict]?.cls ?? ''}`}>{FEAS[feas.verdict]?.text ?? feas.verdict}</span> : <span className="pill">Not checked yet</span>}</div>
+              <div className="muted" style={{ marginTop: 6 }}>{feas?.notes || 'When a new version is saved, the architect checks it against the architecture and leaves a note here.'}</div>
+            </div>
+            {v.screens.length === 0 ? <Empty icon="image" title="No screens in this version">Screenshots appear when the designer saves screens.</Empty> : (
+              <div className="shots">
+                {v.screens.map((s) => {
+                  const key = String(s.name ?? s.title ?? s.png_url)
+                  return (
+                    <figure key={key} className="shot" style={{ margin: 0 }}>
+                      <div style={{ position: 'relative' }}>
+                        <img src={s.png_url} alt={`Mockup ${key}. Click to pin a note.`} onClick={(e) => place(key, e)} />
+                        {comments.filter((c) => c.screen === key).map((c, i) => <span key={c.uid} className={`pinmark ${c.status !== 'open' ? 'done' : ''}`} style={{ left: `${c.x}%`, top: `${c.y}%` }} title={c.text}><span>{i + 1}</span></span>)}
+                        {draft?.screen === key && <span className="pinmark" style={{ left: `${draft.x}%`, top: `${draft.y}%` }}><span>+</span></span>}
+                      </div>
+                      <figcaption className="cap">{String(s.title ?? s.name ?? key)} {s.html_url && <a href={s.html_url} target="_blank" rel="noreferrer" style={{ float: 'right' }}>open mockup</a>}</figcaption>
+                    </figure>
+                  )
+                })}
+              </div>
+            )}
+            {draft && (
+              <div className="card hi" style={{ marginTop: 14 }}>
+                <div className="field"><label htmlFor="pin-t">New pin on {draft.screen} ({draft.x}%, {draft.y}%)</label>
+                  <textarea id="pin-t" value={dtext} onChange={(e) => setDtext(e.target.value)} autoFocus placeholder="What should change here?" /></div>
+                <div className="row"><button className="btn btn-go btn-sm" disabled={act.busy || !dtext.trim()} onClick={addPin}>Pin it</button><button className="btn btn-line btn-sm" onClick={() => setDraft(null)}>Cancel</button></div>
+              </div>
+            )}
+            <h2 className="sec">Pin comments <small>{open.length} open of {comments.length}</small></h2>
+            {comments.length === 0 ? <div className="note">Click on a screenshot to drop a pin with a note. Open pins go to the designer when you request changes.</div> : (
+              <div className="stack">
+                {comments.map((c, i) => (
+                  <div key={c.uid} className="card row">
+                    <span className={`pill ${c.status === 'open' ? 'warn' : 'ok'}`}>{i + 1}. {c.status}</span><span className="plain">{c.screen}</span>
+                    <span className="grow">{c.text}</span>
+                    {c.status === 'open'
+                      ? <><button className="btn btn-line btn-sm" onClick={() => act.run(() => api.designCommentStatus(pid, c.uid, 'done')).then(cm.reload)}>Done</button><button className="btn btn-line btn-sm" onClick={() => act.run(() => api.designCommentStatus(pid, c.uid, 'wontfix')).then(cm.reload)}>Won't fix</button></>
+                      : <button className="btn btn-line btn-sm" onClick={() => act.run(() => api.designCommentStatus(pid, c.uid, 'open')).then(cm.reload)}>Reopen</button>}
+                  </div>
+                ))}
+              </div>
+            )}
+            {act.error && <div style={{ marginTop: 10 }}><ErrorBox error={act.error} /></div>}
+          </>
+        )}
+      </Guard>
+      {dlg === 'changes' && <NoteDialog title="Request changes" text={`${open.length} open pin${open.length === 1 ? '' : 's'} go to the designer. Add a note if you want.`} ok="Send to designer" onCancel={() => setDlg(null)} onOk={(n) => { setDlg(null); act.run(() => api.designRequestChanges(pid, n || undefined)).then(() => { q.reload(); cm.reload() }) }} />}
+      {dlg === 'approve' && v && <Confirm title={`Approve design v${v.version}?`} ok="Raise the pass" text={<>This raises the phase approval for Design{open.length ? ` (${open.length} pins are still open)` : ''}. You decide on it in <Link to={`/p/${pid}/approvals`}>Approvals</Link>.</>} onCancel={() => setDlg(null)} onOk={() => { setDlg(null); act.run(() => api.designApprove(pid, v.version)).then((r) => { if (r !== undefined) nav(`/p/${pid}/approvals`) }) }} />}
+    </>
+  )
+}

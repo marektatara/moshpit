@@ -1,0 +1,36 @@
+import { Navigate } from 'react-router-dom'
+import { api } from '../api'
+import { useAsync } from '../hooks'
+import { useProject } from '../Shell'
+import { Empty, Guard, PageHead } from '../ui'
+import { PassCard } from './Pass'
+
+export default function Approvals() {
+  const { pid, detail, tick } = useProject()
+  const q = useAsync(() => api.approvals(pid!), [pid], tick)
+  if (!pid) return <Navigate to="/" replace />
+  const items = q.data?.items ?? []
+  const open = items.filter((a) => a.status === 'open')
+  const mine = open.filter((a) => a.mode === 'human')
+  const lead = open.filter((a) => a.mode !== 'human')
+  const decided = items.filter((a) => a.status !== 'open')
+  return (
+    <>
+      <PageHead title="Approvals" sub="Backstage passes"><span className="plain">Approval = backstage pass</span></PageHead>
+      <Guard loading={q.loading} error={q.error} what="approvals">
+        <h2 className="sec">Waiting for you <small>{mine.length}</small></h2>
+        {mine.length === 0
+          ? <Empty icon="ticket" title="No passes waiting">When an agent needs a yes, a question answered or a risky action allowed, a pass lands here. Start Discovery or send work to the crew and they will show up.</Empty>
+          : <div className="stack">{mine.map((a) => <PassCard key={a.id} a={a} d={detail} pid={pid} onDone={q.reload} />)}</div>}
+        <h2 className="sec">Waiting for the lead <small>{lead.length}</small></h2>
+        {lead.length === 0
+          ? <div className="note">Nothing is with the lead agent. In Let it rip mode (autonomous) the lead decides most passes and they wait here until it does. You can take one over.</div>
+          : <div className="stack">{lead.map((a) => <PassCard key={a.id} a={a} d={detail} pid={pid} onDone={q.reload} />)}</div>}
+        <h2 className="sec">Decided <small>{decided.length}</small></h2>
+        {decided.length === 0
+          ? <div className="note">Decided passes appear here with who decided and why.</div>
+          : <div className="stack">{decided.map((a) => <PassCard key={a.id} a={a} d={detail} pid={pid} onDone={q.reload} />)}</div>}
+      </Guard>
+    </>
+  )
+}

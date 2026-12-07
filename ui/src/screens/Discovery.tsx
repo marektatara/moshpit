@@ -1,0 +1,255 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Link, Navigate, useNavigate } from 'react-router-dom'
+import { api, type Approval, type Discovery as Disc, type DiscoveryMessage, type DocBlock, type Estimate, type Section } from '../api'
+import { useAsync } from '../hooks'
+import { Avatar, Icon, RoleTag, specFor, stateOf } from '../lib/avatar'
+import { useProject } from '../Shell'
+import { Bar, Confirm, Empty, ErrorBox, Guard, PageHead, ago, useAction } from '../ui'
+
+type Tab = 'brief' | 'architecture' | 'estimate' | 'challenge' | 'verdict'
+const TABS: [Tab, string][] = [['brief', 'Brief'], ['architecture', 'Architecture'], ['estimate', 'Estimate'], ['challenge', 'Challenge'], ['verdict', 'Verdict']]
+const STAGES: Record<string, string> = {
+  not_started: 'Not started: tell the analyst what you want to build.',
+  working: 'Working: the analyst and the architect write in parallel.',
+  challenge: 'Challenge: each checks the other against your goal.',
+  verdict: 'Verdict: the lead asks "is this the best we can ship?".',
+  ready: 'Ready: sign the brief and the architecture.',
+}
+
+function Tick({ ok }: { ok: boolean }) { return <span className={`tick ${ok ? 'ok' : 'no'}`} title={ok ? 'complete' : 'open'}><Icon name={ok ? 'check' : 'clock'} /></span> }
+
+function SectionView({ s, pid, onSaved }: { s: Section; pid: string; onSaved: () => void }) {
+  const [edit, setEdit] = useState(false)
+  const [text, setText] = useState(s.text)
+  const act = useAction()
+  useEffect(() => { if (!edit) setText(s.text) }, [s.text, edit])
+  const save = async (complete?: boolean) => { const r = await act.run(() => api.discoverySection(pid, s.section, { text, ...(complete === undefined ? {} : { complete }) })); if (r !== undefined) { setEdit(false); onSaved() } }
+  return (
+    <div className="sec">
+      <h4><Tick ok={s.complete} />{s.title}{s.required && <span className="plain" title="Required before signing">required</span>}<span className="grow" style={{ flex: 1 }} />
+        {!edit && <button className="btn btn-line btn-sm" onClick={() => setEdit(true)}>Edit</button>}</h4>
+      {edit ? (
+        <div className="stack">
+          <textarea value={text} onChange={(e) => setText(e.target.value)} rows={6} aria-label={`Edit ${s.title}`} />
+          <div className="row"><button className="btn btn-go btn-sm" disabled={act.busy} onClick={() => save()}>Save</button>
+            <button className="btn btn-line btn-sm" disabled={act.busy} onClick={() => save(!s.complete)}>{s.complete ? 'Save and mark open' : 'Save and mark complete'}</button>
+            <button className="btn btn-line btn-sm" onClick={() => setEdit(false)}>Cancel</button></div>
+          {act.error && <ErrorBox error={act.error} />}
+        </div>
+      ) : s.text ? <div className="txt">{s.text}</div> : <div className="txt empty-t">Nothing written yet. The {s.required ? 'agent fills this in as you chat' : 'agent may add this'}.</div>}
+    </div>
+  )
+}
+
+function DocView({ doc, pid, onSaved, who }: { doc: DocBlock; pid: string; onSaved: () => void; who: string }) {
+  return (
+    <div className="doc">
+      <div className="row" style={{ marginBottom: 6 }}><span className="plain">{doc.required_complete} of {doc.required_total} required sections complete</span><span className="grow" /><span className="plain">written by the {who}</span></div>
+      <Bar value={doc.required_complete} total={doc.required_total} />
+      {doc.sections.map((s) => <SectionView key={s.section} s={s} pid={pid} onSaved={onSaved} />)}
+    </div>
+  )
+}
+
+function EstimateView({ est }: { est: Estimate | null }) {
+  const calc = useMemo(() => {
+    const byRole: Record<string, number> = {}, byPrio: Record<string, number> = {}
+    let total = 0
+    for (const e of est?.epics ?? []) for (const t of e.tasks) { byRole[t.role] = (byRole[t.role] ?? 0) + t.hours; byPrio[t.priority] = (byPrio[t.priority] ?? 0) + t.hours; total += t.hours }
+    return { byRole, byPrio, total }
+  }, [est])
+  if (!est || est.epics.length === 0) return <Empty icon="list" title="No estimate yet">The architect writes the estimate: epics and tasks with a role, hours and a priority. It appears here once the architect has a first version.</Empty>
+  return (
+    <div className="stack">
+      {est.problems && est.problems.length > 0 && <div className="errbox"><Icon name="alert" /><div><b>Problems in the estimate</b><ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>{est.problems.map((p, i) => <li key={i}>{p}</li>)}</ul></div></div>}
+      <div style={{ overflowX: 'auto' }}>
+        <table className="t">
+          <thead><tr><th>Id</th><th>Task</th><th>Role</th><th className="num">Hours</th><th>Priority</th><th>Notes</th></tr></thead>
+          <tbody>
+            {est.epics.map((e) => (
+              <FragmentRows key={e.id} e={e} />
+            ))}
+          </tbody>
+          <tfoot><tr><td colSpan={3}>Total tasks</td><td className="num">{calc.total} h</td><td colSpan={2} /></tr></tfoot>
+        </table>
+      </div>
+      <div className="grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
+        <div><h4 className="lbl" style={{ margin: '0 0 6px' }}>Hours by role</h4><dl className="kv">{Object.entries(calc.byRole).map(([k, v]) => <><dt key={k}>{k}</dt><dd key={k + 'v'}>{v} h</dd></>)}</dl></div>
+        <div><h4 className="lbl" style={{ margin: '0 0 6px' }}>Hours by priority</h4><dl className="kv">{Object.entries(calc.byPrio).map(([k, v]) => <><dt key={k}>{k}</dt><dd key={k + 'v'}>{v} h</dd></>)}</dl></div>
+      </div>
+      {est.totals && Object.keys(est.totals).length > 0 && (
+        <div><h4 className="lbl" style={{ margin: '0 0 6px' }}>Totals with overhead (from moshpit)</h4>
+          <dl className="kv">{Object.entries(est.totals).map(([k, v]) => <><dt key={k}>{k.replace(/_/g, ' ')}</dt><dd key={k + 'v'}>{typeof v === 'object' ? JSON.stringify(v) : String(v)}</dd></>)}</dl></div>
+      )}
+    </div>
+  )
+}
+
+function FragmentRows({ e }: { e: Estimate['epics'][number] }) {
+  const h = e.tasks.reduce((n, t) => n + t.hours, 0)
+  return (
+    <>
+      <tr className="epic"><td>{e.id}</td><td colSpan={2}>{e.title}{e.conditional && <span className="pill warn" style={{ marginLeft: 8 }} title="Depends on an open PoC or decision">conditional</span>}</td><td className="num">{h} h</td><td colSpan={2} /></tr>
+      {e.tasks.map((t) => (
+        <tr key={t.id}>
+          <td><code>{t.id}</code></td><td>{t.title}{t.output && <div className="muted" style={{ fontSize: 12.5 }}>Output: {t.output}</div>}</td>
+          <td>{t.role}</td><td className="num">{t.hours}</td><td><span className={`prio ${t.priority}`}>{t.priority}</span></td>
+          <td className="muted" style={{ fontSize: 12.5 }}>{[t.blocker && `Blocked by ${t.blocker}`, t.assumption && `Assumes: ${t.assumption}`, t.refs?.length ? t.refs.join(', ') : ''].filter(Boolean).join('. ')}</td>
+        </tr>
+      ))}
+    </>
+  )
+}
+
+export default function Discovery() {
+  const { pid, detail, tick } = useProject()
+  const nav = useNavigate()
+  const d = useAsync(() => api.discovery(pid!), [pid], tick)
+  const m = useAsync(() => api.discoveryMessages(pid!), [pid], tick)
+  const c = useAsync(() => api.discoveryChecks(pid!), [pid], tick)
+  const [tab, setTab] = useState<Tab>('brief')
+  const [text, setText] = useState('')
+  const [to, setTo] = useState<'both' | 'analyst' | 'architect'>('both')
+  const [signAsk, setSignAsk] = useState(false)
+  const send = useAction(), sign = useAction(), attach = useAction()
+  const file = useRef<HTMLInputElement>(null)
+  const log = useRef<HTMLDivElement>(null)
+  const items = m.data?.items ?? []
+  useEffect(() => { if (log.current) log.current.scrollTop = log.current.scrollHeight }, [items.length, m.data?.pending_questions.length])
+  if (!pid) return <Navigate to="/" replace />
+
+  const disc: Disc | null = d.data
+  const stage = disc?.stage ?? 'not_started'
+  const reload = () => { d.reload(); m.reload(); c.reload() }
+  const sendMsg = async () => {
+    const t = text.trim(); if (!t) return
+    if (await send.run(() => api.discoverySend(pid, t, to))) { setText(''); reload() }
+  }
+  const sections = [...(disc?.brief.sections ?? []), ...(disc?.architecture.sections ?? [])]
+  const bothReady = sections.filter((s) => s.required).every((s) => s.complete)
+  const failing = (c.data?.checks ?? []).filter((x) => !x.ok)
+  const doSign = async () => { setSignAsk(false); if (await sign.run(() => api.discoverySign(pid)) !== undefined) nav(`/p/${pid}/approvals`) }
+
+  const who = (msg: DiscoveryMessage) => {
+    const ag = detail?.agents.find((a) => a.id === msg.agent_id) ?? detail?.agents.find((a) => a.role_id === msg.role)
+    const role = detail?.roles.find((r) => r.id === (ag?.role_id ?? msg.role))
+    return { ag, role }
+  }
+  const answerQ = async (a: Approval, ans: string) => { await api.decide(pid, a.id, 'answer', undefined, ans); reload() }
+
+  return (
+    <>
+      <PageHead title="Discovery" sub="Soundcheck: find out what to build">
+        <span className="plain">Stage: {stage.replace('_', ' ')}</span>
+      </PageHead>
+      <div className="note" style={{ marginBottom: 14 }}>{STAGES[stage] ?? stage}</div>
+      <Guard loading={d.loading && !disc} error={d.error} what="Discovery">
+        <div className="disc">
+          <section className="card chat" aria-label="Discovery chat">
+            <div className="log" ref={log} aria-live="polite">
+              {items.length === 0 && (m.data?.pending_questions.length ?? 0) === 0 && (
+                <Empty icon="msg" title="Say what you want to build">The analyst and the architect answer here and ask you questions. Write a few lines below and press Send. That starts both of them.</Empty>
+              )}
+              {items.map((msg) => {
+                const { ag, role } = who(msg)
+                const me = msg.from === 'human'
+                return (
+                  <div key={msg.id} className={`msg ${me ? 'me' : ''}`}>
+                    {!me && <Avatar spec={specFor(role, ag)} size={40} state={ag ? stateOf(ag.status) : undefined} />}
+                    <div>
+                      <div className="who">{me ? 'You' : <>{ag?.stage_name ?? msg.role ?? 'Agent'}{role && <RoleTag role={role} />}</>}<span style={{ fontWeight: 400 }}>{ago(msg.ts)}</span></div>
+                      <div className="bub">{msg.type === 'question' && msg.questions?.length ? msg.questions.map((q, i) => <div key={i}>{q.text}</div>) : msg.text}{msg.attachment && <div className="plain" style={{ marginTop: 4 }}>Attached: {msg.attachment.name}</div>}</div>
+                    </div>
+                  </div>
+                )
+              })}
+              {(m.data?.pending_questions ?? []).map((a) => <QuestionCard key={a.id} a={a} onAnswer={answerQ} who={(() => { const ag = detail?.agents.find((x) => x.id === a.agent_id); return { ag, role: detail?.roles.find((r) => r.id === ag?.role_id) } })()} />)}
+            </div>
+            <div className="compose">
+              <textarea value={text} onChange={(e) => setText(e.target.value)} placeholder="Write to the crew. Ctrl+Enter sends." aria-label="Message"
+                onKeyDown={(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) sendMsg() }} />
+              <div className="row wrap">
+                <label className="plain" htmlFor="to">To</label>
+                <select id="to" value={to} onChange={(e) => setTo(e.target.value as typeof to)} style={{ width: 'auto' }}>
+                  <option value="both">Both</option><option value="analyst">Analyst</option><option value="architect">Architect</option>
+                </select>
+                <input ref={file} type="file" hidden onChange={async (e) => { const f = e.target.files?.[0]; if (f) { await attach.run(() => api.discoveryMaterial(pid, f)); e.target.value = ''; reload() } }} />
+                <button className="btn btn-line btn-sm" onClick={() => file.current?.click()} disabled={attach.busy}><Icon name="paperclip" />Attach file</button>
+                <span className="grow" />
+                <button className="btn btn-go" disabled={send.busy || !text.trim()} onClick={sendMsg}><Icon name="send" />Send</button>
+              </div>
+              {(send.error || attach.error) && <ErrorBox error={send.error || attach.error} />}
+              {(disc?.material?.length ?? 0) > 0 && <div className="plain">Material: {disc!.material!.map((x) => x.name).join(', ')}</div>}
+            </div>
+          </section>
+
+          <div className="stack">
+            <section className="card">
+              <div className="tabs" role="tablist">
+                {TABS.map(([k, label]) => <button key={k} role="tab" aria-selected={tab === k} onClick={() => setTab(k)}>{label}</button>)}
+              </div>
+              {disc && tab === 'brief' && <DocView doc={disc.brief} pid={pid} onSaved={reload} who="analyst" />}
+              {disc && tab === 'architecture' && <DocView doc={disc.architecture} pid={pid} onSaved={reload} who="architect" />}
+              {disc && tab === 'estimate' && <EstimateView est={disc.estimate} />}
+              {disc && tab === 'challenge' && (
+                disc.challenge && (disc.challenge.ba_on_architecture || disc.challenge.architect_on_brief) ? (
+                  <div className="doc">
+                    <div className="sec"><h4>Analyst on the architecture</h4><div className="txt">{disc.challenge.ba_on_architecture || 'Not written yet.'}</div></div>
+                    <div className="sec"><h4>Architect on the brief</h4><div className="txt">{disc.challenge.architect_on_brief || 'Not written yet.'}</div></div>
+                  </div>
+                ) : <Empty icon="swords" title="No challenge yet">When both documents are ready, each agent reviews the other against your goal. Their notes show here.</Empty>
+              )}
+              {disc && tab === 'verdict' && (
+                disc.verdict ? (
+                  <div className="doc">
+                    <div className="sec"><h4><span className={`pill ${disc.verdict.best ? 'ok' : 'warn'}`}>{disc.verdict.best ? 'Best we can ship: yes' : 'Best we can ship: no'}</span></h4><div className="txt">{disc.verdict.summary}</div></div>
+                    {(disc.verdict.tradeoffs?.length ?? 0) > 0 && <div className="sec"><h4>Open trade-offs</h4><ul style={{ margin: 0, paddingLeft: 18 }}>{disc.verdict.tradeoffs!.map((t, i) => <li key={i}>{t}</li>)}</ul></div>}
+                  </div>
+                ) : <Empty icon="crown" title="No verdict yet">After the challenge round the lead agent says whether this is the best we can ship, with the trade-offs still open.</Empty>
+              )}
+            </section>
+
+            <section className="card">
+              <h4 className="lbl" style={{ margin: '0 0 10px' }}>Checks</h4>
+              {c.error ? <ErrorBox error={c.error} /> : (c.data?.checks.length ?? 0) === 0
+                ? <div className="muted">Checks run on the brief, the architecture and the estimate. They show here once there is something to check.</div>
+                : <div className="checks">{c.data!.checks.map((x) => <div key={x.id} className="c"><span className={`tick ${x.ok ? 'ok' : 'bad'}`}><Icon name={x.ok ? 'check' : 'x'} /></span><div>{x.id.replace(/_/g, ' ')}{x.detail && <small>{x.detail}</small>}</div></div>)}</div>}
+            </section>
+
+            <section className="card hi">
+              <div className="row wrap">
+                <div style={{ flex: 1, minWidth: 220 }}>
+                  <b>Sign the brief and architecture</b>
+                  <div className="muted" style={{ fontSize: 13 }}>{bothReady ? 'Both documents have their required sections.' : 'Some required sections are still open. Signing then is possible once both documents are complete.'}{failing.length > 0 && ` ${failing.length} check${failing.length > 1 ? 's' : ''} failing; the gate shows them.`}{stage !== 'ready' && stage !== 'not_started' && bothReady ? ' The challenge or verdict step is not finished and will be skipped.' : ''}</div>
+                </div>
+                <button className="btn btn-go btn-big" disabled={!bothReady || sign.busy} onClick={() => setSignAsk(true)}><Icon name="pen" />Sign it</button>
+              </div>
+              {sign.error && <div style={{ marginTop: 8 }}><ErrorBox error={sign.error} /></div>}
+              <div className="plain" style={{ marginTop: 6 }}>Signing raises a backstage pass in <Link to={`/p/${pid}/approvals`}>Approvals</Link>. Approving it moves the project to Design.</div>
+            </section>
+          </div>
+        </div>
+      </Guard>
+      {signAsk && <Confirm title="Sign the brief and architecture?" ok="Raise the pass" text={`This raises the phase approval. ${failing.length ? `${failing.length} check${failing.length > 1 ? 's are' : ' is'} failing (${failing.map((f) => f.id).join(', ')}). ` : ''}You decide on it in Approvals.`} onCancel={() => setSignAsk(false)} onOk={doSign} />}
+    </>
+  )
+}
+
+function QuestionCard({ a, onAnswer, who }: { a: Approval; onAnswer: (a: Approval, ans: string) => Promise<void>; who: { ag?: { stage_name: string; status: string; id: string; role_id: string; avatar: any } ; role?: any } }) {
+  const [ans, setAns] = useState('')
+  const act = useAction()
+  const opts: string[] = Array.isArray(a.payload?.options) ? a.payload.options.map(String) : []
+  return (
+    <div className="msg" style={{ maxWidth: '100%' }}>
+      <Avatar spec={specFor(who.role, who.ag as any)} size={40} state="waiting" />
+      <div className="qcard" style={{ flex: 1 }}>
+        <div className="who" style={{ color: 'var(--card-text-2)' }}>{who.ag?.stage_name ?? 'Agent'} asks you{who.role && <RoleTag role={who.role} />}<span title="Question = mic check">(mic check)</span></div>
+        <div>{String(a.payload?.question ?? a.title)}</div>
+        {opts.length > 0 && <div className="row wrap">{opts.map((o) => <button key={o} className="btn btn-no btn-sm" onClick={() => setAns(o)}>{o}</button>)}</div>}
+        <textarea value={ans} onChange={(e) => setAns(e.target.value)} placeholder="Your answer" aria-label="Your answer" />
+        <div className="row"><button className="btn btn-go btn-sm" disabled={act.busy || !ans.trim()} onClick={() => act.run(() => onAnswer(a, ans.trim()))}>Answer</button></div>
+        {act.error && <ErrorBox error={act.error} />}
+      </div>
+    </div>
+  )
+}

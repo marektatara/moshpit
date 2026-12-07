@@ -1,0 +1,95 @@
+import { useState } from 'react'
+import { api, type Approval, type ProjectDetail } from '../api'
+import { Avatar, Icon, RoleTag, specFor, stateOf } from '../lib/avatar'
+import { ErrorBox, NoteDialog, ago, useAction } from '../ui'
+
+/** Gate kinds in band words, with the plain term always shown. */
+export const GATE_INFO: Record<string, { fun: string; plain: string; cls: string; icon: string }> = {
+  stuck: { fun: 'Mic check', plain: 'Question', cls: 'g-mic', icon: 'mic' },
+  risky: { fun: 'Pyro', plain: 'Risky action', cls: 'g-pyro', icon: 'flame' },
+  merge: { fun: 'Press it', plain: 'Merge', cls: 'g-press', icon: 'disc' },
+  budget: { fun: 'Bar tab', plain: 'Budget', cls: 'g-tab', icon: 'coins' },
+  role: { fun: 'Audition', plain: 'New role', cls: 'g-aud', icon: 'userplus' },
+  phase: { fun: 'Backstage pass', plain: 'Phase approval', cls: 'g-pass', icon: 'ticket' },
+  spec: { fun: 'Backstage pass', plain: 'Spec approval', cls: 'g-pass', icon: 'scroll' },
+}
+
+function summary(a: Approval): string {
+  const p = a.payload || {}
+  if (a.gate === 'stuck') return String(p.question || '')
+  if (a.gate === 'risky') return [p.tool || p.action, typeof p.input === 'string' ? p.input : p.command].filter(Boolean).join(': ')
+  if (a.gate === 'phase' && Array.isArray(p.checks)) {
+    const bad = p.checks.filter((c: any) => !c.ok)
+    return bad.length ? `${bad.length} check${bad.length > 1 ? 's' : ''} failing: ${bad.map((c: any) => c.id).join(', ')}` : 'All checks pass.'
+  }
+  if (a.gate === 'phase' && Array.isArray(p.incomplete) && p.incomplete.length) return `Open sections: ${p.incomplete.join(', ')}`
+  return ''
+}
+
+export function PassCard({ a, d, pid, onDone, readOnly }: { a: Approval; d: ProjectDetail | null; pid: string; onDone: () => void; readOnly?: boolean }) {
+  const info = GATE_INFO[a.gate] || { fun: a.gate, plain: a.gate, cls: 'g-pass', icon: 'ticket' }
+  const agent = d?.agents.find((x) => x.id === a.agent_id)
+  const role = d?.roles.find((r) => r.id === (agent?.role_id || a.payload?.role))
+  const act = useAction()
+  const [dlg, setDlg] = useState<null | 'reject' | 'reverse'>(null)
+  const [answer, setAnswer] = useState('')
+  const open = a.status === 'open'
+  const opts: string[] = Array.isArray(a.payload?.options) ? a.payload.options.map(String) : []
+  const go = async (fn: () => Promise<unknown>) => { await act.run(fn); onDone() }
+  const waitingLead = open && a.mode !== 'human'
+
+  return (
+    <article className={`pass ${open ? '' : 'done'} ${info.cls}`} aria-label={`${info.plain}: ${a.title}`}>
+      <div className="strip"><span className="hole" /><Icon name={info.icon} /><span className="vt" title={info.fun}>{info.plain}</span><span className="hole" /></div>
+      <div className="body">
+        <div className="top2">
+          {agent && <Avatar spec={specFor(role, agent)} size={28} state={stateOf(agent.status)} />}
+          {agent && <span>{agent.stage_name}</span>}
+          {role && <RoleTag role={role} />}
+          <span title={info.plain}>{info.fun}</span>
+          <span className="age">{open ? ago(a.created_at) : `${ago(a.decided_at)}`}</span>
+        </div>
+        <div className="t">{a.title}</div>
+        {summary(a) && <p className="detail">{summary(a)}</p>}
+        {a.gate === 'stuck' && a.payload?.recommendation && <p className="detail">Agent suggests: {String(a.payload.recommendation)}</p>}
+        {!open && (
+          <div className="row wrap">
+            <span className={`verdict ${a.status}`}><Icon name={a.status === 'rejected' || a.status === 'expired' ? 'x' : 'check'} />{a.status}</span>
+            <span className="detail" style={{ margin: 0 }}>
+              by {a.decider_kind === 'human' ? 'you' : a.decider_kind || 'moshpit'}{a.decided_by && a.decider_kind !== 'human' ? ` (${a.decided_by})` : ''}
+              {a.decision_note ? `. Why: ${a.decision_note}` : a.answer ? `. Answer: ${typeof a.answer === 'string' ? a.answer : JSON.stringify(a.answer)}` : '. No reason given.'}
+            </span>
+            {!readOnly && (a.status === 'approved' || a.status === 'rejected') && a.gate !== 'stuck' && (
+              <button className="btn btn-no btn-sm" onClick={() => setDlg('reverse')}><Icon name="undo" />Reverse</button>
+            )}
+          </div>
+        )}
+        {open && !readOnly && a.mode === 'human' && (
+          <>
+            {a.gate === 'stuck' && (
+              <div className="stack" style={{ marginBottom: 8 }}>
+                {opts.length > 0 && <div className="row wrap">{opts.map((o) => <button key={o} className="btn btn-no btn-sm" onClick={() => setAnswer(o)}>{o}</button>)}</div>}
+                <textarea value={answer} onChange={(e) => setAnswer(e.target.value)} placeholder="Your answer" rows={2} aria-label="Your answer" style={{ background: 'var(--card-2)', color: 'var(--card-text)' }} />
+              </div>
+            )}
+            <div className="acts">
+              {a.gate === 'stuck'
+                ? <button className="btn btn-go" disabled={act.busy || !answer.trim()} onClick={() => go(() => api.decide(pid, a.id, 'answer', undefined, answer.trim()))}><Icon name="send" />Answer</button>
+                : <button className="btn btn-go" disabled={act.busy} onClick={() => go(() => api.decide(pid, a.id, 'approve'))}><Icon name="check" />Approve</button>}
+              <button className="btn btn-no" disabled={act.busy} onClick={() => setDlg('reject')}><Icon name="x" />Reject</button>
+            </div>
+          </>
+        )}
+        {waitingLead && !readOnly && (
+          <div className="acts">
+            <span className="detail" style={{ margin: 0 }}>The lead agent is deciding.</span>
+            <button className="btn btn-no btn-sm" disabled={act.busy} onClick={() => go(() => api.takeOver(pid, a.id))} title="Take the decision away from the lead agent"><Icon name="user" />Take over</button>
+          </div>
+        )}
+        {act.error && <ErrorBox error={act.error} />}
+      </div>
+      {dlg === 'reject' && <NoteDialog title="Reject with a note" text="The agent gets your note and can try again." ok="Reject" required onCancel={() => setDlg(null)} onOk={(n) => { setDlg(null); go(() => api.decide(pid, a.id, 'reject', n)) }} />}
+      {dlg === 'reverse' && <NoteDialog title="Reverse this decision" text="The decision is undone and the approval opens again if it is still possible." ok="Reverse" onCancel={() => setDlg(null)} onOk={(n) => { setDlg(null); go(() => api.reverse(pid, a.id, n)) }} />}
+    </article>
+  )
+}

@@ -1,0 +1,62 @@
+import { Link, useNavigate } from 'react-router-dom'
+import { Icon } from '../lib/avatar'
+import { useStore } from '../store'
+import { Bar, Empty, ErrorBox, Loading, PageHead, PhaseBar, screenPath } from '../ui'
+
+export default function Home() {
+  const { overview, overviewError, overviewLoading, fallback } = useStore()
+  const nav = useNavigate()
+  const list = overview?.projects ?? []
+  return (
+    <>
+      <PageHead title="All projects" sub="The whole tour at a glance">
+        <Link to="/new" className="btn btn-go"><Icon name="plus" />New project</Link>
+      </PageHead>
+      {overviewError && <ErrorBox error={overviewError} what="Could not load projects." />}
+      {overviewLoading && !overview && <Loading />}
+      {fallback && <div className="note" style={{ marginBottom: 14 }}>The backend has no overview endpoint yet, so progress and next actions are simplified.</div>}
+      {overview && list.length === 0 && (
+        <Empty icon="disc" title="No tour dates yet"
+          action={<Link to="/new" className="btn btn-go btn-big"><Icon name="plus" />Start a new project</Link>}>
+          Every project you create shows up here as a card with its phase, progress, waiting approvals and the one thing to do next. The wizard takes three steps.
+        </Empty>
+      )}
+      <div className="grid cards">
+        {list.map((p) => {
+          const pct = p.progress.total ? Math.round((p.progress.done / p.progress.total) * 100) : 0
+          return (
+            <article key={p.id} className="card pcard">
+              <div className="row">
+                <h3><Link to={`/p/${p.id}`}>{p.name}</Link></h3>
+                <span className="grow" />
+                <span className="chip" title={p.autonomy === 'autonomous' ? 'Let it rip: autonomous' : 'Crowd control: supervised'}>
+                  <Icon name={p.autonomy === 'autonomous' ? 'flame' : 'lock'} />{p.autonomy === 'autonomous' ? 'Let it rip' : 'Crowd control'}
+                </span>
+              </div>
+              <PhaseBar phases={p.phases} small />
+              <div>
+                <div className="row" style={{ marginBottom: 4 }}>
+                  <span className="plain">Progress</span><span className="grow" />
+                  <span className="plain" style={{ color: 'var(--text)' }}>{p.progress.total ? `${p.progress.done} of ${p.progress.total}` : 'not started'}{p.progress.total ? ` (${pct}%)` : ''}</span>
+                </div>
+                <Bar value={p.progress.done} total={p.progress.total} />
+                {p.progress.label && <div className="muted" style={{ fontSize: 12.5, marginTop: 4 }}>{p.progress.label}</div>}
+              </div>
+              <div className="stats">
+                <span title="Approvals waiting for you (backstage passes)"><Icon name="ticket" className="" /> <b>{p.pending_approvals}</b> waiting</span>
+                <span title="Agents running now"><Icon name="zap" /> <b>{p.agents_running}</b> of {p.agents_total} agents</span>
+              </div>
+              <div className="next">
+                <span className="plain">Your move</span>
+                <span className="t">{p.next.title}</span>
+                <div>
+                  <button className="btn btn-go" onClick={() => nav(screenPath(p.id, p.next.screen))}>{p.next.primary}</button>
+                </div>
+              </div>
+            </article>
+          )
+        })}
+      </div>
+    </>
+  )
+}

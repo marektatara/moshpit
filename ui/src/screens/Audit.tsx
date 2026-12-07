@@ -1,0 +1,57 @@
+import { useMemo, useState } from 'react'
+import { Navigate } from 'react-router-dom'
+import { api, type AuditEvent } from '../api'
+import { useAsync } from '../hooks'
+import { useProject } from '../Shell'
+import { Empty, Guard, PageHead } from '../ui'
+
+export default function Audit() {
+  const { pid, tick } = useProject()
+  const [more, setMore] = useState<AuditEvent[]>([])
+  const [cursor, setCursor] = useState<number | null | undefined>(undefined)
+  const q = useAsync(async () => { const r = await api.audit(pid!, undefined, 100); setMore([]); setCursor(r.nextCursor); return r }, [pid], tick)
+  const [actor, setActor] = useState('')
+  const [obj, setObj] = useState('')
+  const [text, setText] = useState('')
+  const all = useMemo(() => [...(q.data?.items ?? []), ...more], [q.data, more])
+  const actors = useMemo(() => Array.from(new Set(all.map((e) => e.actor_type))), [all])
+  const objs = useMemo(() => Array.from(new Set(all.map((e) => e.object_type))).sort(), [all])
+  if (!pid) return <Navigate to="/" replace />
+  const rows = all.filter((e) => (!actor || e.actor_type === actor) && (!obj || e.object_type === obj)
+    && (!text || `${e.action} ${e.object_id} ${e.actor_id} ${JSON.stringify(e.detail)}`.toLowerCase().includes(text.toLowerCase())))
+  const loadMore = async () => { if (cursor) { const r = await api.audit(pid, cursor, 100); setMore((m) => [...m, ...r.items]); setCursor(r.nextCursor) } }
+  return (
+    <>
+      <PageHead title="Audit" sub="Everything that happened, newest first" />
+      <Guard loading={q.loading} error={q.error} what="the audit log">
+        {all.length === 0 ? <Empty icon="scroll" title="Nothing on the record yet">Every state change (approvals, runs, edits) is written here with who did it. Create a task or decide a pass and it shows up.</Empty> : (
+          <>
+            <div className="row wrap" style={{ marginBottom: 12 }}>
+              <select aria-label="Actor" value={actor} onChange={(e) => setActor(e.target.value)} style={{ width: 'auto' }}><option value="">Any actor</option>{actors.map((a) => <option key={a}>{a}</option>)}</select>
+              <select aria-label="Object" value={obj} onChange={(e) => setObj(e.target.value)} style={{ width: 'auto' }}><option value="">Any object</option>{objs.map((a) => <option key={a}>{a}</option>)}</select>
+              <input type="search" aria-label="Search" placeholder="Search" value={text} onChange={(e) => setText(e.target.value)} style={{ maxWidth: 260 }} />
+              <span className="plain">{rows.length} of {all.length}</span>
+            </div>
+            <div className="card" style={{ padding: 6 }}>
+              <table className="t">
+                <thead><tr><th>When</th><th>Who</th><th>Action</th><th>Object</th><th>Detail</th></tr></thead>
+                <tbody>
+                  {rows.map((e) => (
+                    <tr key={e.id}>
+                      <td style={{ whiteSpace: 'nowrap' }}>{new Date(e.ts).toLocaleString()}</td>
+                      <td><span className="pill">{e.actor_type}</span> {e.actor_id}</td>
+                      <td>{e.action}</td>
+                      <td>{e.object_type} <code>{e.object_id}</code></td>
+                      <td className="muted" style={{ maxWidth: 360, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={JSON.stringify(e.detail)}>{Object.keys(e.detail).length ? JSON.stringify(e.detail) : ''}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {cursor && <div style={{ marginTop: 12 }}><button className="btn btn-line" onClick={loadMore}>Load older</button></div>}
+          </>
+        )}
+      </Guard>
+    </>
+  )
+}
