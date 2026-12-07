@@ -50,6 +50,9 @@ class RunSpec:
     # When set, the seat's claude.ai connectors load; the adapter allows only these read tools and
     # denies every other connector tool and every other MCP server. None: full MCP isolation.
     connectors: tuple | None = None
+    # Paths the run must not read: moshpit itself, its data, other projects (runs/manager.deny_read).
+    # The file tools are held to the workdir anyway; this also covers Bash through the CLI sandbox.
+    deny_read: tuple[str, ...] = ()
 
 
 @dataclass

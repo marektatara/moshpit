@@ -1211,6 +1211,8 @@ class FlowService:
             if phase == "design":
                 design.write_accepted(c, p)
             self._stop_phase_runs(pid, phase)
+            if self.advisor_auto:  # the advisor looks at each phase step
+                self._later(self.advisor_check, pid)
         elif a["gate"] == "merge" and a["task_id"]:
             try:
                 r = self.merge(c, pid, a["task_id"])

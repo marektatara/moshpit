@@ -48,6 +48,12 @@ from moshpit.workers.base import (
 )
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+READ_TOOLS = ("Read", "Grep", "Glob", "LS", "NotebookRead")  # held to the workdir by the permission callback
+GATED_TOOLS = EDIT_TOOLS + READ_TOOLS
+# Bash runs in the CLI sandbox (bubblewrap on Linux) unless MOSHPIT_BASH_SANDBOX=0. Package registries stay
+# reachable so builds can install dependencies.
+SANDBOX_DOMAINS = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "github.com",
+                   "objects.githubusercontent.com"]
 SUMMARY_LIMIT = 500
 STOP_GRACE_S = 5.0
 _env_lock = asyncio.Lock()
@@ -98,8 +104,57 @@ def tool_allowed(patterns: list[str], tool: str, tool_input: dict) -> bool:
 
 def inside(workdir: str, path: str) -> bool:
     root = Path(workdir).resolve()
-    p = (root / path).resolve()
+    p = (root / Path(path).expanduser()).resolve()
     return p == root or root in p.parents
+
+
+def read_target(tool: str, tool_input: dict) -> str:
+    """The path a read tool looks at ('' means the workdir). For Glob, the fixed part of the pattern."""
+    path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or tool_input.get("path") or "")
+    if tool == "Glob" and not path:
+        pattern = str(tool_input.get("pattern") or "")
+        fixed = pattern.split("*")[0].split("?")[0].split("[")[0].split("{")[0]
+        if fixed.startswith(("/", "~", "..")):
+            path = fixed.rsplit("/", 1)[0] or "/"
+    return path
+
+
+class SandboxUnavailable(RuntimeError):
+    pass
+
+
+def sandbox_missing() -> list[str]:
+    """Tools the CLI sandbox needs and this machine lacks. Linux needs bubblewrap and socat; macOS has its own."""
+    if os.uname().sysname != "Linux":
+        return []
+    return [t for t in ("bwrap", "socat") if not shutil.which(t)]
+
+
+def bash_reads_denied(command: str, deny_read: tuple[str, ...]) -> str | None:
+    """A denied path named in a Bash command, after expanding ~ and $HOME. Only a first check: the sandbox is
+    what really holds Bash to the workdir, since a command can build a path the text does not show."""
+    home = str(Path.home())
+    text = command.replace("${HOME}", home).replace("$HOME", home)
+    text = text.replace("~/", home + "/").replace("~ ", home + " ")
+    for p in deny_read:
+        if p and p.rstrip("/") in text:
+            return p
+    return None
+
+
+def sandbox_settings(deny_read: tuple[str, ...]) -> tuple[dict | None, str | None]:
+    """The CLI sandbox for Bash and the Read deny rules (they hold for the tools and for sandboxed Bash).
+    Fails closed: when the sandbox is wanted and cannot run, the CLI would run Bash without it, so no run starts."""
+    rules = [f"Read(/{p.rstrip('/')}/**)" for p in deny_read if p.startswith("/")]
+    settings = json.dumps({"permissions": {"deny": rules}}) if rules else None
+    if os.environ.get("MOSHPIT_BASH_SANDBOX", "1") == "0":
+        return None, settings
+    missing = sandbox_missing()
+    if missing:
+        raise SandboxUnavailable(f"the Bash sandbox needs {' and '.join(missing)}: install it "
+                                 f"(apt install bubblewrap socat), or set MOSHPIT_BASH_SANDBOX=0 to run Bash without it")
+    return ({"enabled": True, "autoAllowBashIfSandboxed": False, "allowUnsandboxedCommands": False,
+             "network": {"allowedDomains": SANDBOX_DOMAINS}}, settings)
 
 
 # Rate limits ---------------------------------------------------------------------------------
@@ -223,7 +278,15 @@ class ClaudeAdapter:
             servers["moshpit"] = spec.moshpit_server
         moshpit_tools = [f"mcp__moshpit__{n}" for n in ALL_NAMES]
 
-        async def keepalive(_input, _tool_use_id, _ctx):  # the Python SDK needs a PreToolUse hook
+        async def keepalive(hook_input, _tool_use_id, _ctx):  # the Python SDK needs a PreToolUse hook
+            # Hooks run before the allow rules, so this also covers pre-allowed Bash patterns.
+            if (hook_input or {}).get("tool_name") == "Bash":
+                hit = bash_reads_denied(str(((hook_input or {}).get("tool_input") or {}).get("command") or ""),
+                                        spec.deny_read)
+                if hit:
+                    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                   "permissionDecisionReason": "Outside your workdir: read only files "
+                                                                               "of this project."}}
             return {"continue_": True}
 
         kw: dict[str, Any] = dict(
@@ -236,13 +299,18 @@ class ClaudeAdapter:
             permission_mode="plan" if spec.mode == "plan" else "default",  # not acceptEdits: it auto-allows some Bash and skips the gate
             # Edit tools stay out: the SDK would approve them before can_use_tool checks the path.
             # The callback applies the role's allow list for them instead.
-            allowed_tools=[*(t for t in spec.allowed_tools if t.split("(")[0] not in EDIT_TOOLS), *moshpit_tools],
+            allowed_tools=[*(t for t in spec.allowed_tools if t.split("(")[0] not in GATED_TOOLS), *moshpit_tools],
             disallowed_tools=list(spec.disallowed_tools),
             can_use_tool=lambda tool, tool_input, ctx: self._can_use_tool(sess, tool, tool_input),
             hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[keepalive])]},
             env={**clean_env({}, spec.seat), **spec.env,
                  **({"ENABLE_CLAUDEAI_MCP_SERVERS": "true"} if spec.connectors is not None else {})},
         )
+        sandbox, settings = sandbox_settings(spec.deny_read)
+        if sandbox:
+            kw["sandbox"] = sandbox
+        if settings:
+            kw["settings"] = settings
         if resume:
             kw["resume"] = resume
         else:
@@ -433,6 +501,10 @@ class ClaudeAdapter:
             path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
             if path and not inside(sess.spec.workdir, path):
                 return PermissionResultDeny(message="Outside your worktree.")
+        if tool in READ_TOOLS:
+            path = read_target(tool, tool_input)
+            if path and not inside(sess.spec.workdir, path):
+                return PermissionResultDeny(message="Outside your workdir: read only files of this project.")
         if tool.startswith("mcp__moshpit__") or tool in sess.always_allow \
                 or tool_allowed(sess.spec.allowed_tools, tool, tool_input):
             return PermissionResultAllow()

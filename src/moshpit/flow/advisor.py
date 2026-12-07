@@ -8,6 +8,7 @@ Triggers are cheap SQL checks after task, test and review events. Each fires onc
 - scope:tasks:<n>    3 or more open tasks made outside the plan (no roadmap item), again every further 3
 - scope:brief:<time> the brief scope or out_of_scope section changed after Discovery was signed
 - milestone:<id>     every task of every roadmap item of a milestone is done
+- phase:<id>         the Discovery or the Design gate was signed (the advisor looks before Design and Build)
 """
 
 import json
@@ -117,6 +118,9 @@ def check(conn, project: dict) -> list[dict]:
                            " AND section IN ('scope','out_of_scope') AND updated_at > ?", (pid, signed["ended_at"])).fetchone()
         if row and row["t"]:
             add(f"scope:brief:{row['t']}", "scope", "the brief scope changed after Discovery was signed")
+    for ph in conn.execute("SELECT id, name FROM phase WHERE project_id = ? AND status = 'done'"
+                           " AND id IN ('discovery','design') ORDER BY position", (pid,)):
+        add(f"phase:{ph['id']}", "phase", f"the {ph['name']} gate was signed; the next phase starts")
     for m in _roadmap(project["repo_path"]):
         items = [str(i.get("id")) for i in m.get("items") or [] if isinstance(i, dict)]
         if not items:

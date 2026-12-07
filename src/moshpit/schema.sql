@@ -351,7 +351,7 @@ CREATE TABLE IF NOT EXISTS test_result (
 CREATE TABLE IF NOT EXISTS advisor_trigger (
   project_id TEXT NOT NULL REFERENCES project(id),
   key TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('demand','failures','cost','scope','milestone')),
+  kind TEXT NOT NULL CHECK (kind IN ('demand','failures','cost','scope','milestone','phase')),
   reason TEXT NOT NULL,
   run_id TEXT,
   fired_at TEXT NOT NULL,

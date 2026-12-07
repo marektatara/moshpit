@@ -1,3 +1,4 @@
+import os
 import subprocess
 
 import pytest
@@ -38,6 +39,14 @@ class _NoLiveSDK:
 
     def __init__(self, *a, **kw):
         raise RuntimeError("real Claude SDK session in a test; use a fake adapter or set MOSHPIT_LIVE=1")
+
+
+@pytest.fixture(autouse=True)
+def _sandbox_tools(monkeypatch):
+    """Tests do not depend on bubblewrap and socat being installed; test_claude_adapter checks the missing case."""
+    if os.environ.get("MOSHPIT_LIVE") != "1":
+        from moshpit.workers import claude
+        monkeypatch.setattr(claude, "sandbox_missing", lambda: [])
 
 
 @pytest.fixture(autouse=True)

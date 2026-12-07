@@ -134,6 +134,9 @@ def test_triggers_fire_once_per_key(build):
     flow = f.c.app.state.flow
     with flow.conn() as c:
         p = flow.project(c, "demo")
+        first = advisor.check(c, p)                                         # both phase gates were signed
+        assert [t["key"] for t in first] == ["phase:discovery", "phase:design"]
+        advisor.record(c, "demo", first)
         assert advisor.check(c, p) == []
         for i in range(2):
             c.execute("INSERT INTO test_result (project_id, uid, task_id, kind, command, outcome, ran_at)"

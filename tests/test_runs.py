@@ -149,6 +149,23 @@ def test_default_setup_resolves_role_and_isolates(env):
     assert o.mcp_servers["moshpit"]["lead"] is False
 
 
+def test_runs_may_not_read_moshpit_data_or_other_projects(env, tmp_path, monkeypatch):
+    from moshpit.runs.manager import deny_read
+    other = tmp_path / "other-repo"
+    env.conn.execute("INSERT INTO project (id, uid, name, repo_path, created_at) VALUES"
+                     " ('other', 'u-other', 'Other', ?, '2026-01-01')", (str(other),))
+    env.conn.commit()
+    monkeypatch.setenv("MOSHPIT_DENY_READ", f"{tmp_path / 'extra'}:{env.repo.parent}")
+    project = dict(env.conn.execute("SELECT * FROM project WHERE id = 'demo'").fetchone())
+    out = deny_read(env.conn, project, tmp_path / "data")
+    assert str((tmp_path / "data").resolve()) in out and str(other.resolve()) in out
+    assert str((tmp_path / "extra").resolve()) in out
+    from pathlib import Path
+    assert str(Path.home() / ".ssh") in out
+    assert str(env.repo.parent.resolve()) not in out  # holds the own repo: skipped
+    assert str(env.repo.resolve()) not in out
+
+
 def test_lead_gets_lead_tools_and_plan_mode(env):
     env.sdk.behavior = finish_behavior()
     tid = env.task()

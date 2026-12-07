@@ -119,6 +119,31 @@ def decisions_block(repo) -> str:
         return ""
 
 
+def deny_read(c, project: dict, data_dir) -> tuple[str, ...]:
+    """What a run must not read: moshpit's own source (when run from a checkout), its data dir, ~/.ssh and the
+    gh login, the repos
+    of the other projects, and MOSHPIT_DENY_READ (paths split by ':'). A path that holds this project's
+    repo is skipped, or the run could not read its own files."""
+    import moshpit
+    repo = Path(project["repo_path"]).resolve()
+    src = Path(moshpit.__file__).resolve().parents[2]
+    # Keys and tokens on this machine (deploy keys, the gh login) are never for agents: moshpit's own push
+    # step uses them, not the run.
+    cands = [Path(data_dir).resolve(), Path(db.default_db_path()).resolve().parent,
+             Path.home() / ".ssh", Path.home() / ".config" / "gh"]
+    if (src / "pyproject.toml").is_file():
+        cands.append(src)
+    cands += [Path(r["repo_path"]).resolve() for r in c.execute("SELECT repo_path FROM project WHERE id != ?",
+                                                                (project["id"],))]
+    cands += [Path(p).expanduser().resolve() for p in os.environ.get("MOSHPIT_DENY_READ", "").split(":") if p.strip()]
+    out = []
+    for p in cands:
+        if p == repo or p in repo.parents or str(p) in out:
+            continue
+        out.append(str(p))
+    return tuple(out)
+
+
 def build_prompt(task: dict, note: str | None = None, decisions: str = "") -> str:
     parts = [f"Task {task['id']}: {task['title']}", f"Branch: {task['branch']}"]
     if task.get("description"):
@@ -503,6 +528,7 @@ class RunManager:
             self.known_seats[e.seat_key] = seat
             repo = Path(project["repo_path"])
             baseline = self._cost_baseline(c, e.resume_session_id) if e.resume_session_id else 0.0
+            denied = deny_read(c, dict(project), self.data_dir)
             rules = [r["body"] for r in c.execute(
                 f"SELECT body FROM rule_set WHERE project_id = ? AND id IN ({','.join('?' * len(setup['rule_sets']))})",
                 (e.project_id, *setup["rule_sets"]))] if setup["rule_sets"] else []
@@ -530,7 +556,7 @@ class RunManager:
             max_turns=budget.get("max_turns"), budget=Budget(max_usd=budget.get("usd_per_task")),
             resume_session_id=e.resume_session_id, seat=seat, moshpit_server=build_server(tools, e.lead, role["id"]),
             mcp_servers=extra, cost_baseline_usd=baseline,
-            connectors=source_rules(repo) if role["id"] in CONNECTOR_ROLES else None)
+            connectors=source_rules(repo) if role["id"] in CONNECTOR_ROLES else None, deny_read=denied)
         with self._db() as c:
             n_def = c.execute("SELECT synced_commit FROM project WHERE id = ?", (e.project_id,)).fetchone()[0]
             c.execute(

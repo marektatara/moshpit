@@ -1,7 +1,9 @@
 import asyncio
+import json
 import os
 
 import pytest
+from pathlib import Path
 from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
 
 from moshpit.workers.base import Decision, RunSpec, Seat, SessionRef, UnknownRequest
@@ -68,7 +70,9 @@ def test_options_are_isolated(tmp_path, monkeypatch):
     assert o.session_id == h.session_id and o.resume is None
     assert o.permission_mode == "default" and o.cwd == str(tmp_path)
     assert o.system_prompt["append"] == "be good"
-    assert "mcp__moshpit__status" in o.allowed_tools and "Read" in o.allowed_tools
+    assert "mcp__moshpit__status" in o.allowed_tools and "Read" not in o.allowed_tools  # held to the workdir
+    assert o.sandbox["enabled"] is True and o.sandbox["autoAllowBashIfSandboxed"] is False
+    assert o.sandbox["allowUnsandboxedCommands"] is False
     assert o.hooks["PreToolUse"]
     # the child started with a scrubbed environment, and ours is restored
     assert "ANTHROPIC_API_KEY" not in c.env_at_connect and "CLAUDE_CODE_OAUTH_TOKEN" not in c.env_at_connect
@@ -199,7 +203,7 @@ def test_allowed_edit_tools_still_get_the_path_check(tmp_path):
         return c.options, outside, inside_
 
     o, outside, inside_ = asyncio.run(go())
-    assert "Read" in o.allowed_tools
+    assert "Read" not in o.allowed_tools
     assert not any(t.split("(")[0] in ("Write", "Edit") for t in o.allowed_tools)
     assert isinstance(outside, PermissionResultDeny)
     assert isinstance(inside_, PermissionResultAllow)
@@ -319,3 +323,65 @@ def test_ask_user_question_answer_becomes_answers_map():
     two = {"questions": [{"question": "A?"}, {"question": "B?"}]}
     out = _with_answers(two, {**two, "answer": {"A?": "x", "B?": "y"}})
     assert out["answers"] == {"A?": "x", "B?": "y"}
+
+
+def test_read_tools_stay_in_the_workdir_and_bash_is_sandboxed(tmp_path, monkeypatch):
+    """Read, Grep and Glob are held to the workdir; the CLI also gets Read deny rules for moshpit and other
+    projects, which hold for sandboxed Bash too."""
+    sdk = FakeSDK()
+    a = ClaudeAdapter(sdk)
+    other = "/home/someone/projects/tool-source"
+
+    async def go():
+        h = await a.start(spec(tmp_path, allowed_tools=["Read", "Grep", "Glob", "Bash(pytest*)"], deny_read=(other,)))
+        await collect(a, h)
+        c = sdk.clients[0]
+        out = {}
+        for name, tool, inp in [
+                ("read_out", "Read", {"file_path": other + "/README.md"}),
+                ("read_up", "Read", {"file_path": "../../x"}),
+                ("read_home", "Read", {"file_path": "~/.ssh/id_rsa"}),
+                ("grep_out", "Grep", {"pattern": "x", "path": "/home"}),
+                ("glob_out", "Glob", {"pattern": "/home/**/*.py"}),
+                ("glob_up", "Glob", {"pattern": "../**/*.md"}),
+                ("read_in", "Read", {"file_path": str(tmp_path / "a.py")}),
+                ("read_rel", "Read", {"file_path": "src/a.py"}),
+                ("grep_in", "Grep", {"pattern": "x"}),
+                ("glob_in", "Glob", {"pattern": "**/*.py"})]:
+            out[name] = await c.call_tool_gate(tool, inp)
+        await a.stop(h)
+        return c.options, out
+
+    o, out = asyncio.run(go())
+    for k in ("read_out", "read_up", "read_home", "grep_out", "glob_out", "glob_up"):
+        assert isinstance(out[k], PermissionResultDeny), k
+    for k in ("read_in", "read_rel", "grep_in", "glob_in"):
+        assert isinstance(out[k], PermissionResultAllow), k
+    assert not {"Read", "Grep", "Glob"} & set(o.allowed_tools)
+    assert json.loads(o.settings)["permissions"]["deny"] == [f"Read(/{other}/**)"]
+    hook = o.hooks["PreToolUse"][0].hooks[0]
+
+    def bash(cmd):
+        return asyncio.run(hook({"tool_name": "Bash", "tool_input": {"command": cmd}}, "t1", None))
+
+    assert bash(f"pytest -q; cat {other}/README.md")["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert bash("pytest -q tests/") == {"continue_": True}
+    from moshpit.workers.claude import bash_reads_denied
+    data = str(Path.home() / ".moshpit")
+    assert bash_reads_denied("cat ~/.moshpit/moshpit.db", (data,)) == data
+    assert bash_reads_denied("ls $HOME/.moshpit", (data,)) == data
+    assert bash_reads_denied("ls ~/work", (data,)) is None
+    monkeypatch.setenv("MOSHPIT_BASH_SANDBOX", "0")
+    from moshpit.workers.claude import sandbox_settings
+    assert sandbox_settings(())[0] is None
+
+
+def test_no_run_starts_when_the_bash_sandbox_cannot_run(tmp_path, monkeypatch):
+    """The CLI would quietly run Bash without the sandbox (seen live with socat missing): fail closed."""
+    from moshpit.workers import claude as cl
+    monkeypatch.setattr(cl, "sandbox_missing", lambda: ["socat"])
+    a = ClaudeAdapter(FakeSDK())
+    with pytest.raises(cl.SandboxUnavailable, match="socat"):
+        asyncio.run(a.start(spec(tmp_path, allowed_tools=["Bash(pytest*)"])))
+    monkeypatch.setenv("MOSHPIT_BASH_SANDBOX", "0")
+    assert cl.sandbox_settings(())[0] is None  # an explicit opt out still works
