@@ -216,6 +216,7 @@ export const api = {
   discoverySection: (pid: string, key: string, b: { text?: string; complete?: boolean }) => put<unknown>(`${P(pid)}/discovery/sections/${key}`, b),
   discoveryChecks: (pid: string) => get<{ checks: Check[]; ok: boolean }>(`${P(pid)}/discovery/checks`),
   discoverySign: (pid: string) => post<unknown>(`${P(pid)}/discovery/sign`),
+  discoverySendBack: (pid: string, note: string) => post<unknown>(`${P(pid)}/discovery/send-back`, { note }),
 
   design: (pid: string) => get<Design>(`${P(pid)}/design`),
   designStart: (pid: string) => post<unknown>(`${P(pid)}/design/start`),

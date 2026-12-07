@@ -254,6 +254,16 @@ def sign_discovery(pid: str, request: Request, c: sqlite3.Connection = Conn):
     return _flow(request).sign_discovery(c, pid)
 
 
+class SendBack(BaseModel):
+    note: str = Field(min_length=1, max_length=4000)
+
+
+@router.post("/discovery/send-back", status_code=201)
+def send_back_discovery(pid: str, body: SendBack, request: Request, c: sqlite3.Connection = Conn):
+    """Send Discovery back to fix: resets ready, challenge and verdict and sends the note to both roles."""
+    return _flow(request).send_back_discovery(c, pid, body.note)
+
+
 @router.get("/next")
 def next_action(pid: str, request: Request, c: sqlite3.Connection = Conn):
     """Your move: the one thing the human should do next in this project."""

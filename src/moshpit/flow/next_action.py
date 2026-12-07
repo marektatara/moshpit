@@ -82,6 +82,10 @@ def compute(conn: sqlite3.Connection, project_id: str, mgr=None) -> dict:
         if rest:
             return act("approve", f"Check {_plural(len(rest), 'backstage pass', 'backstage passes')}",
                        "Approvals are waiting for your decision.", "approvals", "Check", len(rest))
+        if phase == "discovery" and st["stage"] == "ready" and (st.get("verdict") or {}).get("best") is False:
+            return act("send_back", "Send Discovery back to fix",
+                       "The verdict says this is not the best we can ship yet. Send it back with a note, or sign anyway.",
+                       "discovery", "Review", 0)
         if phase == "discovery" and st["stage"] == "ready":
             return act("sign", discovery.GATE_TITLE, "Discovery is ready. Read both documents, then sign.", "discovery", "Sign", 0)
         if phase == "discovery" and st["stage"] == "not_started":

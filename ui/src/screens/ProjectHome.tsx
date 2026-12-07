@@ -9,7 +9,7 @@ import { Bar, Empty, ErrorBox, Guard, Loading, PageHead, PhaseBar, ago, screenPa
 import { CrewCard, CrewLink, crewSorted } from './CrewCard'
 import { PassCard } from './Pass'
 
-const ICON: Record<string, string> = { sign: 'pen', answer: 'mic', approve: 'ticket', start: 'msg', start_design: 'image', review_design: 'image', plan: 'map', dispatch: 'send', wait: 'hourglass', idle: 'disc' }
+const ICON: Record<string, string> = { sign: 'pen', send_back: 'undo', answer: 'mic', approve: 'ticket', start: 'msg', start_design: 'image', review_design: 'image', plan: 'map', dispatch: 'send', wait: 'hourglass', idle: 'disc' }
 
 function AdvisorCard({ pid, tick }: { pid: string; tick: number }) {
   const q = useAsync(() => api.advisor(pid), [pid], tick)

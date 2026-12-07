@@ -133,6 +133,28 @@ def test_reject_sends_the_note_to_both_agents_and_goes_back_to_working(flow):
     assert not f.approvals("phase")
 
 
+def test_send_back_when_the_verdict_is_not_best_resets_and_tells_both_agents(flow):
+    """With best=false the next step is "send back", not "sign"; sending back needs no gate."""
+    f = flow
+    scripted(f)
+    f.ok(f.post("/discovery/messages", {"text": "go"}), 202)
+    f.until(lambda: stage(f) == "ready", "ready")
+    with f.c.app.state.flow.conn() as c:
+        p = f.c.app.state.flow.project(c, "demo")
+        st = discovery.state(c, p)
+        discovery.set_state(c, p, verdict={**st["verdict"], "best": False})
+        c.commit()
+    assert next_of(f)["action"]["kind"] == "send_back"
+    assert f.post("/discovery/send-back", {"note": "  "}).status_code == 422
+    f.ok(f.post("/discovery/send-back", {"note": "Align the roadmap with phase 1"}), 201)
+    d = f.get("/discovery").json()
+    assert d["stage"] == "working" and d["verdict"] is None
+    assert d["challenged"] == {"analyst": False, "architect": False}
+    f.until(lambda: len([1 for _, t in f.script.calls if "Align the roadmap" in t]) == 2, "note to both agents")
+    assert not f.approvals("phase")
+    assert "sent back discovery" in [e["action"] for e in f.get("/audit").json()["items"]]
+
+
 def test_autonomous_mode_raises_the_gate_for_the_lead_after_the_verdict(flow):
     f = flow
     assert f.c.put(f.p + "/autonomy", json={"autonomy": "autonomous"}).status_code == 200
