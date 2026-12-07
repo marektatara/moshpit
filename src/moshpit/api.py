@@ -15,6 +15,7 @@ from moshpit import audit, db
 from moshpit.events import EventBus, event_stream
 from moshpit.gates.routes import install as install_gate_routes
 from moshpit.loader import LoadError
+from moshpit.runs.routes import install as install_run_routes
 from moshpit.sync import ProjectExists, sync_project
 from moshpit.template import TemplateError, slugify, write_template
 from moshpit.worktree import WorktreeError, WorktreeManager
@@ -65,6 +66,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     app.state.actor = getpass.getuser()
     app.state.db_path = path
     install_gate_routes(app)
+    install_run_routes(app)  # wiring point: pass gate=<GateClient> here once the gate engine has one
 
     def get_conn() -> Iterator[sqlite3.Connection]:
         conn = db.connect(path)

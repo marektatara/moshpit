@@ -18,12 +18,27 @@ Done in M1:
 - REST API under `/v1`, server-sent events for run events, an audit event for every change.
 - CLI: `moshpit serve`, `moshpit init <repo>`.
 
-Not in M1: Claude workers, lead agent, UI.
+Not in M1: Claude workers, lead agent, UI (workers came in M2 part B).
 
 M2 part A (`src/moshpit/gates/`): pure gate engine (`engine.py`), approvals with audit and bus
 events plus `wait_for_decision` for workers (`approvals.py`), task transitions (`tasks.py`),
 phase exit (`phases.py`), autonomy switch (`autonomy.py`), routes (`routes.py`). Approval, task
 and autonomy changes are sent on the project event stream as `approval`, `task` and `project` events.
+
+M2 part B (`src/moshpit/workers/`, `src/moshpit/runs/`): the worker adapter interface
+(`workers/base.py`), the Claude Code adapter on the Agent SDK (`workers/claude.py`: clean env,
+strict MCP config, permission callback to gate requests, cost delta, rate limits), the moshpit
+MCP server for workers (`workers/mcp.py`) and the run manager (`runs/manager.py`): queue
+(`max_parallel_agents`, `queue_at`), rate-limit pause with backoff and jitter, context meter and
+handoff to a fresh session, interrupt, stop, resume. Gate wiring: pass a `GateClient`
+(`workers/base.py`) to `install_run_routes(app, gate=...)` in `api.py`; until then every gate
+request is refused. Extra MCP servers of a role are read by name from `.moshpit/mcp.json`
+(`{"servers": {"name": {...}}}`); a role with none gets only the moshpit server.
+
+Run endpoints: `POST /v1/projects/{id}/runs`, `GET .../runs/{rid}` (with events, `?after_seq=`),
+`POST .../runs/{rid}/messages|interrupt|stop|resume`, `GET .../queue`, `GET /v1/usage/meter`.
+
+Live smoke test (uses the seat, model haiku, tiny): `MOSHPIT_LIVE=1 uv run pytest tests/test_live_smoke.py -s`.
 
 ## Run
 

@@ -89,9 +89,7 @@ def install(app: FastAPI, adapter=None, gate=None, data_dir: Path | None = None,
         return JSONResponse({"error": {"code": e.code, "message": e.message, "details": []}},
                             status_code=e.status)
 
-    @app.on_event("shutdown")
-    async def _stop_runs():
-        await mgr.stop_all()
+    app.router.on_shutdown.append(mgr.stop_all)
 
     app.include_router(router)
     return mgr
