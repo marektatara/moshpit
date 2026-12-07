@@ -29,19 +29,13 @@ class RaiseGate(BaseModel):
 
 class Decide(BaseModel):
     outcome: Literal["approve", "reject", "answer"]
-    decider_kind: Literal["human", "lead"] = "human"
-    decider_id: str | None = None  # required for the lead; defaults to the local user for a human
+    decider_kind: Literal["human", "lead"] = "human"  # lead is refused: the lead decides in its own session
     note: str | None = None
     answer: dict | str | list | None = None
 
 
 class Note(BaseModel):
     note: str | None = None
-
-
-class Escalate(BaseModel):
-    decider_id: str
-    note: str = Field(min_length=1)
 
 
 class SetAutonomy(BaseModel):
@@ -88,11 +82,11 @@ def get_approval(pid: str, aid: str, conn: sqlite3.Connection = Conn):
 @router.post("/approvals/{aid}/decide")
 def decide(pid: str, aid: str, body: Decide, request: Request, conn: sqlite3.Connection = Conn):
     _check_project(conn, pid)
-    who = body.decider_id or (request.app.state.actor if body.decider_kind == "human" else None)
-    if not who:
-        raise GateError(422, "DECIDER_REQUIRED", "decider_id is required for the lead agent")
-    return approvals.decide(conn, request.app.state.bus, pid, aid, body.outcome, decider_kind=body.decider_kind,
-                            decider_id=who, note=body.note, answer=body.answer)
+    if body.decider_kind != "human":
+        raise GateError(403, "LEAD_SESSION_ONLY", "the HTTP API decides as the human; the lead agent decides "
+                        "through moshpit_decide in its own session")
+    return approvals.decide(conn, request.app.state.bus, pid, aid, body.outcome, decider_kind="human",
+                            decider_id=request.app.state.actor, note=body.note, answer=body.answer)
 
 
 @router.post("/approvals/{aid}/reverse")
@@ -109,9 +103,10 @@ def take_over(pid: str, aid: str, request: Request, conn: sqlite3.Connection = C
 
 
 @router.post("/approvals/{aid}/escalate")
-def escalate(pid: str, aid: str, body: Escalate, request: Request, conn: sqlite3.Connection = Conn):
-    _check_project(conn, pid)
-    return approvals.escalate(conn, request.app.state.bus, pid, aid, decider_id=body.decider_id, note=body.note)
+def escalate(pid: str, aid: str):
+    """Not available over HTTP: the lead agent escalates with moshpit_escalate in its own session.
+    A human who wants the decision uses take-over."""
+    raise GateError(403, "LEAD_SESSION_ONLY", "only the lead agent's session can escalate; a human uses take-over")
 
 
 @router.get("/gates/preview")

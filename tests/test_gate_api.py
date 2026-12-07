@@ -1,11 +1,17 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from moshpit import db
 from moshpit.api import create_app
+from moshpit.gates import approvals
 
 from .conftest import run_git
 
 LEAD, DEV = "A-01", "A-05"
+
+
+def lead_conn(client):
+    return db.connect(client.app.state.db_path)
 
 
 @pytest.fixture
@@ -60,12 +66,16 @@ def test_autonomy_lead_decides_human_reverses(client, project):
     out = raise_gate(client, project, "spec", agent_id=DEV)
     aid = out["approval"]["id"]
     assert out["approval"]["mode"] == "lead" and out["approval"]["configured_mode"] == "human"
-    r = client.post(f"{project}/approvals/{aid}/decide",
-                    json={"outcome": "approve", "decider_kind": "lead", "decider_id": LEAD})
-    assert r.status_code == 422 and r.json()["error"]["code"] == "NOTE_REQUIRED"
-    r = client.post(f"{project}/approvals/{aid}/decide",
-                    json={"outcome": "approve", "decider_kind": "lead", "decider_id": LEAD, "note": "ok"})
-    assert r.json()["decider_kind"] == "lead"
+    # The public API cannot claim to be the lead, with or without a reason.
+    for body in ({"outcome": "approve", "decider_kind": "lead", "decider_id": LEAD},
+                 {"outcome": "approve", "decider_kind": "lead", "decider_id": LEAD, "note": "ok"}):
+        r = client.post(f"{project}/approvals/{aid}/decide", json=body)
+        assert r.status_code == 403 and r.json()["error"]["code"] == "LEAD_SESSION_ONLY"
+    assert client.get(f"{project}/approvals/{aid}").json()["status"] == "open"
+    # The lead decides from its own session (moshpit_decide), which calls approvals.decide.
+    with lead_conn(client) as conn:
+        out = approvals.decide(conn, None, "demo", aid, "approve", decider_kind="lead", decider_id=LEAD, note="ok")
+    assert out["decider_kind"] == "lead"
     r = client.post(f"{project}/approvals/{aid}/reverse", json={"note": "no"})
     assert r.status_code == 200 and r.json()["status"] == "reversed"
 
@@ -77,7 +87,10 @@ def test_take_over_and_escalate(client, project):
     r = client.post(f"{project}/approvals/{a}/take-over")
     assert r.json()["mode"] == "human"
     r = client.post(f"{project}/approvals/{b}/escalate", json={"decider_id": LEAD, "note": "ask a human"})
-    assert r.json()["escalated"] == 1 and r.json()["mode"] == "human"
+    assert r.status_code == 403 and r.json()["error"]["code"] == "LEAD_SESSION_ONLY"
+    with lead_conn(client) as conn:
+        out = approvals.escalate(conn, None, "demo", b, decider_id=LEAD, note="ask a human")
+    assert out["escalated"] == 1 and out["mode"] == "human"
 
 
 def test_switch_back_to_supervised_returns_open_lead_decisions(client, project):
