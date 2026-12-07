@@ -1,0 +1,288 @@
+import asyncio
+import os
+
+import pytest
+from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
+
+from moshpit.workers.base import Decision, RunSpec, Seat, SessionRef, UnknownRequest
+from moshpit.workers.claude import ClaudeAdapter, clean_env, rate_limit_data, tool_allowed
+from tests.fakes import (FakeSDK, init_msg, rate_limit_msg, result_msg, text_msg, tool_msg,
+                         tool_result_msg)
+
+
+def spec(tmp_path, **kw):
+    base = dict(run_id="A-01.1", agent_id="A-01", workdir=str(tmp_path), prompt="go",
+                system_append="be good", model="haiku", mode="build",
+                allowed_tools=["Read", "Bash(pytest*)"], disallowed_tools=["Bash(rm -rf*)"],
+                seat=Seat("u1", "/seat/dir"))
+    base.update(kw)
+    return RunSpec(**base)
+
+
+async def collect(adapter, handle, until="turn_end", n=1):
+    out, seen = [], 0
+    async for ev in adapter.events(handle):
+        out.append(ev)
+        if ev.kind == until:
+            seen += 1
+            if seen >= n:
+                break
+    return out
+
+
+def test_clean_env_drops_claude_and_anthropic_keeps_seat_dir():
+    base = {"PATH": "/bin", "ANTHROPIC_API_KEY": "k", "CLAUDE_CODE_OAUTH_TOKEN": "t", "CLAUDECODE": "1",
+            "CLAUDE_CONFIG_DIR": "/parent", "HOME": "/h"}
+    env = clean_env(base, Seat("u", "/seat"))
+    assert env == {"PATH": "/bin", "HOME": "/h", "CLAUDE_CONFIG_DIR": "/seat",
+                   "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
+
+
+def test_tool_allowed_patterns():
+    pats = ["Read", "Bash(pytest*)", "Edit"]
+    assert tool_allowed(pats, "Read", {})
+    assert tool_allowed(pats, "Bash", {"command": "pytest -q"})
+    assert not tool_allowed(pats, "Bash", {"command": "git push"})
+    assert not tool_allowed(pats, "Write", {})
+
+
+def test_options_are_isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "secret")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "tok")
+    sdk = FakeSDK()
+    a = ClaudeAdapter(sdk)
+
+    async def go():
+        h = await a.start(spec(tmp_path, moshpit_server={"type": "sdk", "name": "moshpit"},
+                               mcp_servers={"docs": {"command": "x"}}))
+        await collect(a, h)
+        await a.stop(h)
+        return h
+
+    h = asyncio.run(go())
+    c = sdk.clients[0]
+    o = c.options
+    assert o.strict_mcp_config is True and o.setting_sources == []
+    assert set(o.mcp_servers) == {"moshpit", "docs"}
+    assert o.env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false" and o.env["CLAUDE_CONFIG_DIR"] == "/seat/dir"
+    assert o.session_id == h.session_id and o.resume is None
+    assert o.permission_mode == "acceptEdits" and o.cwd == str(tmp_path)
+    assert o.system_prompt["append"] == "be good"
+    assert "mcp__moshpit__status" in o.allowed_tools and "Read" in o.allowed_tools
+    assert o.hooks["PreToolUse"]
+    # the child started with a scrubbed environment, and ours is restored
+    assert "ANTHROPIC_API_KEY" not in c.env_at_connect and "CLAUDE_CODE_OAUTH_TOKEN" not in c.env_at_connect
+    assert c.env_at_connect["CLAUDE_CONFIG_DIR"] == "/seat/dir"
+    assert os.environ["ANTHROPIC_API_KEY"] == "secret"
+
+
+def test_plan_mode_and_resume_options(tmp_path):
+    sdk = FakeSDK()
+    a = ClaudeAdapter(sdk)
+
+    async def go():
+        h = await a.resume(SessionRef("sess-9", str(tmp_path)), spec(tmp_path, mode="plan", prompt=""))
+        await a.stop(h)
+
+    asyncio.run(go())
+    o = sdk.clients[0].options
+    assert o.permission_mode == "plan" and o.resume == "sess-9" and o.session_id is None
+    assert sdk.clients[0].prompts == []
+
+
+def test_events_in_order_and_cost_delta(tmp_path):
+    async def behavior(client, text):
+        yield init_msg()
+        yield text_msg("hi")
+        yield tool_msg("Read", {"file_path": "a"})
+        yield tool_result_msg(content="file text")
+        yield rate_limit_msg(five=0.4, seven=0.5)
+        yield result_msg(cost=0.30 if text == "go" else 0.45, tokens=(7, 3))
+
+    sdk = FakeSDK(behavior, contexts=[{"totalTokens": 20000, "maxTokens": 100000, "percentage": 20.0}])
+    a = ClaudeAdapter(sdk)
+
+    async def go():
+        h = await a.start(spec(tmp_path, cost_baseline_usd=0.1))
+        first = await collect(a, h)
+        await a.send(h, "more")
+        second = await collect(a, h)
+        await a.stop(h)
+        return first, second
+
+    first, second = asyncio.run(go())
+    kinds = [e.kind for e in first]
+    assert kinds == ["started", "assistant_text", "tool_call", "tool_result", "rate_limit", "usage", "turn_end"]
+    assert [e.seq for e in first] == list(range(1, 8))
+    assert first[0].data["version"] == "claude 2.1.337"
+    rl = first[4].data
+    assert rl["utilization"] == 0.5 and rl["windows"]["five_hour"]["utilization"] == 0.4
+    u = first[5].data
+    assert u["tokens_in"] == 7 and u["cache_read"] == 3 and u["cache_write"] == 2
+    assert u["cost_estimate"] == pytest.approx(0.2)  # 0.30 minus baseline 0.1
+    assert second[-2].data["cost_estimate"] == pytest.approx(0.15)  # 0.45 minus 0.30
+    assert first[-1].data["context"]["fraction"] == pytest.approx(0.2)
+    assert first[-1].data["subtype"] == "success"
+    assert second[-1].seq == first[-1].seq + len(second)
+
+
+def test_rate_limit_rejected_data():
+    d = rate_limit_data(rate_limit_msg(status="rejected", window_status={"five_hour": "rejected"},
+                                       resets=1234).rate_limit_info)
+    assert d["status"] == "rejected" and d["resets_at"] == 1234
+    d = rate_limit_data(rate_limit_msg(window_status={"seven_day": "rejected"}, resets=1000).rate_limit_info)
+    assert d["status"] == "rejected" and d["resets_at"] == 2000  # the seven_day window
+
+
+def test_permission_request_waits_for_answer(tmp_path):
+    sdk = FakeSDK()
+    a = ClaudeAdapter(sdk)
+
+    async def go():
+        h = await a.start(spec(tmp_path))
+        await collect(a, h)
+        client = sdk.clients[0]
+        # allow list: no event, allowed at once
+        r_allow = await client.call_tool_gate("Bash", {"command": "pytest -q"})
+        # not in allow list: waits
+        task = asyncio.create_task(client.call_tool_gate("Bash", {"command": "git push"}))
+        ev = await asyncio.wait_for(a.events(h).__anext__(), 1)
+        assert not task.done()
+        await a.answer(h, ev.data["request_id"], Decision(False, "no pushing"))
+        r_deny = await task
+        with pytest.raises(UnknownRequest):
+            await a.answer(h, ev.data["request_id"], Decision(True))
+        await a.stop(h)
+        return ev, r_allow, r_deny
+
+    ev, r_allow, r_deny = asyncio.run(go())
+    assert ev.kind == "permission_request" and ev.data["tool"] == "Bash"
+    assert isinstance(r_allow, PermissionResultAllow)
+    assert isinstance(r_deny, PermissionResultDeny) and r_deny.message == "no pushing"
+
+
+def test_edit_outside_worktree_denied_and_remember(tmp_path):
+    sdk = FakeSDK()
+    a = ClaudeAdapter(sdk)
+
+    async def go():
+        h = await a.start(spec(tmp_path, allowed_tools=[]))
+        await collect(a, h)
+        c = sdk.clients[0]
+        outside = await c.call_tool_gate("Write", {"file_path": "/etc/passwd"})
+        t = asyncio.create_task(c.call_tool_gate("Write", {"file_path": str(tmp_path / "x.py")}))
+        ev = await a.events(h).__anext__()
+        await a.answer(h, ev.data["request_id"], Decision(True, remember=True))
+        first = await t
+        second = await c.call_tool_gate("Write", {"file_path": str(tmp_path / "y.py")})  # remembered
+        await a.stop(h)
+        return outside, first, second
+
+    outside, first, second = asyncio.run(go())
+    assert isinstance(outside, PermissionResultDeny)
+    assert isinstance(first, PermissionResultAllow) and isinstance(second, PermissionResultAllow)
+
+
+def test_ask_user_question_and_exit_plan_mode(tmp_path):
+    sdk = FakeSDK()
+    a = ClaudeAdapter(sdk)
+    q = {"questions": [{"question": "pytest or unittest?", "multiSelect": False,
+                        "options": [{"label": "pytest"}, {"label": "unittest"}]}]}
+
+    async def go():
+        h = await a.start(spec(tmp_path, mode="plan"))
+        await collect(a, h)
+        c = sdk.clients[0]
+        t = asyncio.create_task(c.call_tool_gate("AskUserQuestion", q))
+        qev = await a.events(h).__anext__()
+        await a.answer(h, qev.data["request_id"],
+                       Decision(True, updated_input={"answers": {"pytest or unittest?": "pytest"}}))
+        res = await t
+        t2 = asyncio.create_task(c.call_tool_gate("ExitPlanMode", {"plan": "1. do it"}))
+        pev = await a.events(h).__anext__()
+        await a.answer(h, pev.data["request_id"], Decision(False, "needs tests"))
+        rej = await t2
+        await a.stop(h)
+        return qev, res, pev, rej
+
+    qev, res, pev, rej = asyncio.run(go())
+    assert qev.kind == "question"
+    assert qev.data["questions"] == [{"text": "pytest or unittest?", "multi": False,
+                                      "options": ["pytest", "unittest"]}]
+    assert res.updated_input["answers"] == {"pytest or unittest?": "pytest"}
+    assert res.updated_input["questions"] == q["questions"]
+    assert pev.kind == "permission_request" and pev.data["tool"] == "ExitPlanMode"
+    assert pev.data["input"]["plan"] == "1. do it"
+    assert isinstance(rej, PermissionResultDeny) and rej.message == "needs tests"
+
+
+def test_interrupt_and_stop(tmp_path):
+    async def behavior(client, text):
+        yield init_msg()
+        await client._gate.wait()
+        yield result_msg(subtype="error_during_execution", is_error=True)
+
+    sdk = FakeSDK(behavior)
+    a = ClaudeAdapter(sdk)
+
+    async def go():
+        h = await a.start(spec(tmp_path))
+        await asyncio.sleep(0.05)
+        await a.interrupt(h)
+        evs = await collect(a, h)
+        await a.stop(h)
+        rest = [e async for e in a.events(h)]
+        return evs, rest
+
+    evs, rest = asyncio.run(go())
+    assert evs[-1].kind == "turn_end" and evs[-1].data["subtype"] == "error_during_execution"
+    assert sdk.clients[0].interrupted == 1 and sdk.clients[0].disconnected
+    assert [e.kind for e in rest] == ["finished"] and rest[0].data["exit_reason"] == "stopped"
+
+
+def test_stop_during_turn_interrupts_first(tmp_path):
+    async def behavior(client, text):
+        yield init_msg()
+        await client._gate.wait()
+        yield result_msg(subtype="error_during_execution", is_error=True)
+
+    sdk = FakeSDK(behavior)
+    a = ClaudeAdapter(sdk)
+
+    async def go():
+        h = await a.start(spec(tmp_path))
+        await asyncio.sleep(0.05)
+        await a.stop(h, "completed")
+        return [e async for e in a.events(h)]
+
+    evs = asyncio.run(go())
+    assert sdk.clients[0].interrupted == 1
+    assert evs[-1].kind == "finished" and evs[-1].data["exit_reason"] == "completed"
+
+
+def test_crash_emits_error_and_finished(tmp_path):
+    async def behavior(client, text):
+        yield init_msg()
+        raise RuntimeError("boom")
+
+    a = ClaudeAdapter(FakeSDK(behavior))
+
+    async def go():
+        h = await a.start(spec(tmp_path))
+        return [e async for e in a.events(h)]
+
+    evs = asyncio.run(go())
+    assert [e.kind for e in evs][-2:] == ["error", "finished"]
+    assert evs[-2].data["kind"] == "crashed" and evs[-1].data["exit_reason"] == "crashed"
+
+
+def test_one_process_per_session(tmp_path):
+    a = ClaudeAdapter(FakeSDK())
+
+    async def go():
+        h = await a.start(spec(tmp_path))
+        with pytest.raises(RuntimeError):
+            await a.resume(SessionRef(h.session_id, str(tmp_path)), spec(tmp_path, run_id="A-01.2"))
+        await a.stop(h)
+
+    asyncio.run(go())

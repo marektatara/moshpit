@@ -1,0 +1,415 @@
+"""Claude Code worker adapter, driven through the Agent SDK (Driver S).
+
+One ClaudeSDKClient (one Claude Code process) per session. The adapter never decides a gate:
+it turns can_use_tool calls into events and waits for answer(). See worker-adapter.md.
+"""
+
+import asyncio
+import contextlib
+import fnmatch
+import json
+import os
+import shutil
+import uuid
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable, Mapping
+
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    ClaudeSDKClient,
+    HookMatcher,
+    PermissionResultAllow,
+    PermissionResultDeny,
+    RateLimitEvent,
+    ResultMessage,
+    SystemMessage,
+    TextBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
+)
+
+from moshpit.db import now
+from moshpit.workers.base import (
+    AuthStatus,
+    Capabilities,
+    Decision,
+    RunHandle,
+    RunSpec,
+    Seat,
+    SessionRef,
+    UnknownRequest,
+    WorkerEvent,
+)
+
+EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+SUMMARY_LIMIT = 500
+STOP_GRACE_S = 5.0
+_env_lock = asyncio.Lock()
+
+
+# Isolation -----------------------------------------------------------------------------------
+
+def clean_env(base: Mapping[str, str], seat: Seat | None = None) -> dict[str, str]:
+    """Env for a worker: no ANTHROPIC_*, no CLAUDE_* except CLAUDE_CONFIG_DIR of the seat user."""
+    env = {k: v for k, v in base.items() if not k.startswith(("ANTHROPIC_", "CLAUDE_", "CLAUDECODE"))}
+    config_dir = (seat.config_dir if seat else None) or base.get("CLAUDE_CONFIG_DIR")
+    if config_dir:
+        env["CLAUDE_CONFIG_DIR"] = config_dir
+    env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
+    return env
+
+
+@contextlib.asynccontextmanager
+async def scrubbed_process_env(seat: Seat | None):
+    """The SDK merges os.environ into the child env and options.env cannot remove keys, so the
+    parent env is scrubbed while the child starts, then restored."""
+    async with _env_lock:
+        saved = dict(os.environ)
+        cleaned = clean_env(saved, seat)
+        os.environ.clear()
+        os.environ.update(cleaned)
+        try:
+            yield
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+
+# Allow list ----------------------------------------------------------------------------------
+
+def tool_allowed(patterns: list[str], tool: str, tool_input: dict) -> bool:
+    """Does the role's allow list cover this call? `Read`, or `Bash(pytest*)` style patterns."""
+    for p in patterns:
+        if "(" in p and p.endswith(")"):
+            name, _, arg = p[:-1].partition("(")
+            subject = tool_input.get("command") or tool_input.get("file_path") or ""
+            if name == tool and fnmatch.fnmatch(str(subject), arg):
+                return True
+        elif p == tool or fnmatch.fnmatch(tool, p):
+            return True
+    return False
+
+
+def inside(workdir: str, path: str) -> bool:
+    root = Path(workdir).resolve()
+    p = (root / path).resolve()
+    return p == root or root in p.parents
+
+
+# Rate limits ---------------------------------------------------------------------------------
+
+def rate_limit_data(info: Any) -> dict:
+    """status, resets_at, utilization (highest window) and both windows, from raw.unifiedWindows."""
+    raw = getattr(info, "raw", None) or {}
+    windows = {}
+    for name, w in (raw.get("unifiedWindows") or {}).items():
+        windows[name] = {"utilization": w.get("utilization"), "resets_at": w.get("resetsAt"),
+                         "status": w.get("status")}
+    status = info.status
+    if status != "rejected" and any(w["status"] == "rejected" for w in windows.values()):
+        status = "rejected"
+    resets_at = info.resets_at
+    if status == "rejected":
+        rejected = [w["resets_at"] for w in windows.values() if w["status"] == "rejected" and w["resets_at"]]
+        if rejected:
+            resets_at = max(rejected)
+    utils = [w["utilization"] for w in windows.values() if w["utilization"] is not None]
+    util = max(utils) if utils else info.utilization
+    return {"status": status, "resets_at": resets_at, "utilization": util, "windows": windows}
+
+
+# Adapter -------------------------------------------------------------------------------------
+
+class _Session:
+    def __init__(self, spec: RunSpec, session_id: str):
+        self.spec = spec
+        self.handle = RunHandle(spec.run_id, session_id)
+        self.client: Any = None
+        self.queue: asyncio.Queue[WorkerEvent | None] = asyncio.Queue()
+        self.seq = 0
+        self.pending: dict[str, asyncio.Future] = {}
+        self.always_allow: set[str] = set()
+        self.turn: asyncio.Task | None = None
+        self.cost_total = spec.cost_baseline_usd
+        self.started = False
+        self.closed = False
+        self.last_result: Any = None
+
+
+class ClaudeAdapter:
+    name = "claude"
+
+    def __init__(self, client_factory: Callable[[ClaudeAgentOptions], Any] = ClaudeSDKClient,
+                 cli_version: str | None = None):
+        self._factory = client_factory
+        self._sessions: dict[str, _Session] = {}
+        self.version = cli_version
+
+    def capabilities(self) -> Capabilities:
+        return Capabilities(plan_mode=True, permission_requests=True, questions=True, resume=True,
+                            interrupt=True, usage_cost=True, rate_limit_events=True, seats=True)
+
+    async def check(self, seat: Seat | None) -> AuthStatus:
+        """`claude auth status` with the seat's config dir. Never reads the token."""
+        exe = shutil.which("claude")
+        if not exe:
+            return AuthStatus(False, None, "claude CLI not found")
+        env = clean_env(os.environ, seat)
+        proc = await asyncio.create_subprocess_exec(
+            exe, "auth", "status", env=env, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE)
+        out, err = await proc.communicate()
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            return AuthStatus(False, None, (err or out).decode()[:200])
+        return AuthStatus(bool(data.get("loggedIn")), data.get("authMethod"), data.get("subscriptionType") or "")
+
+    # options ---------------------------------------------------------------------------------
+
+    def build_options(self, sess: _Session, resume: str | None = None) -> ClaudeAgentOptions:
+        spec = sess.spec
+        servers = dict(spec.mcp_servers)
+        if spec.moshpit_server is not None:
+            servers["moshpit"] = spec.moshpit_server
+        moshpit_tools = [f"mcp__moshpit__{n}" for n in ("status", "ask", "handoff", "done", "decide",
+                                                        "propose_role")]
+
+        async def keepalive(_input, _tool_use_id, _ctx):  # the Python SDK needs a PreToolUse hook
+            return {"continue_": True}
+
+        kw: dict[str, Any] = dict(
+            cwd=spec.workdir,
+            model=spec.model,
+            system_prompt={"type": "preset", "preset": "claude_code", "append": spec.system_append},
+            mcp_servers=servers,
+            strict_mcp_config=True,
+            setting_sources=[],
+            permission_mode="plan" if spec.mode == "plan" else "acceptEdits",
+            allowed_tools=[*spec.allowed_tools, *moshpit_tools],
+            disallowed_tools=list(spec.disallowed_tools),
+            can_use_tool=lambda tool, tool_input, ctx: self._can_use_tool(sess, tool, tool_input),
+            hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[keepalive])]},
+            env={**clean_env({}, spec.seat), **spec.env},
+        )
+        if resume:
+            kw["resume"] = resume
+        else:
+            kw["session_id"] = sess.handle.session_id
+        if spec.max_turns:
+            kw["max_turns"] = spec.max_turns
+        if spec.budget.max_usd:
+            kw["max_budget_usd"] = spec.budget.max_usd
+        return ClaudeAgentOptions(**kw)
+
+    # lifecycle -------------------------------------------------------------------------------
+
+    async def start(self, spec: RunSpec) -> RunHandle:
+        return await self._open(spec, str(uuid.uuid4()), resume=None)
+
+    async def resume(self, ref: SessionRef, spec: RunSpec) -> RunHandle:
+        return await self._open(spec, ref.session_id, resume=ref.session_id)
+
+    async def _open(self, spec: RunSpec, session_id: str, resume: str | None) -> RunHandle:
+        if self._active_on_session(session_id):
+            raise RuntimeError(f"session {session_id} already has a process")  # one process per session
+        sess = _Session(spec, session_id)
+        sess.client = self._factory(self.build_options(sess, resume))
+        async with scrubbed_process_env(spec.seat):
+            await sess.client.connect()
+        self._sessions[spec.run_id] = sess
+        if spec.prompt:
+            self._start_turn(sess, spec.prompt)
+        return sess.handle
+
+    def _active_on_session(self, session_id: str) -> bool:
+        return any(s.handle.session_id == session_id and not s.closed for s in self._sessions.values())
+
+    def _get(self, handle: RunHandle) -> _Session:
+        return self._sessions[handle.run_id]
+
+    async def send(self, handle: RunHandle, text: str) -> None:
+        sess = self._get(handle)
+        if sess.closed:
+            raise RuntimeError("session is closed")
+        if sess.turn and not sess.turn.done():
+            raise RuntimeError("a turn is already running")
+        self._start_turn(sess, text)
+
+    async def answer(self, handle: RunHandle, request_id: str, decision: Decision) -> None:
+        sess = self._get(handle)
+        fut = sess.pending.get(request_id)
+        if fut is None or fut.done():
+            raise UnknownRequest(request_id)
+        fut.set_result(decision)
+
+    async def interrupt(self, handle: RunHandle) -> None:
+        sess = self._get(handle)
+        if sess.turn and not sess.turn.done():
+            await sess.client.interrupt()
+
+    async def stop(self, handle: RunHandle, reason: str = "stopped") -> None:
+        """Interrupt, wait a short time, then end the process. Emits finished."""
+        sess = self._get(handle)
+        if sess.closed:
+            return
+        if sess.turn and not sess.turn.done():
+            with contextlib.suppress(Exception):
+                await sess.client.interrupt()
+            _, pending = await asyncio.wait({sess.turn}, timeout=STOP_GRACE_S)
+            if pending:
+                sess.turn.cancel()
+                with contextlib.suppress(BaseException):
+                    await sess.turn
+        await self._close(sess, reason)
+
+    async def _close(self, sess: _Session, reason: str) -> None:
+        if sess.closed:
+            return
+        sess.closed = True
+        for fut in sess.pending.values():
+            if not fut.done():
+                fut.set_result(Decision(False, "The run was stopped."))
+        try:
+            await asyncio.wait_for(sess.client.disconnect(), timeout=STOP_GRACE_S)
+        except Exception:
+            pass
+        self._emit(sess, "finished", exit_reason=reason)
+        sess.queue.put_nowait(None)
+
+    async def events(self, handle: RunHandle) -> AsyncIterator[WorkerEvent]:
+        sess = self._get(handle)
+        while True:
+            ev = await sess.queue.get()
+            if ev is None:
+                return
+            yield ev
+
+    # events ----------------------------------------------------------------------------------
+
+    def _emit(self, sess: _Session, event: str, **data: Any) -> None:
+        sess.seq += 1
+        sess.queue.put_nowait(WorkerEvent(sess.handle.run_id, sess.seq, now(), event, data))
+
+    def _emit_started(self, sess: _Session, version: str | None = None) -> None:
+        if not sess.started:
+            sess.started = True
+            self._emit(sess, "started", session_id=sess.handle.session_id, model=sess.spec.model,
+                       version=version or self.version)
+
+    def _start_turn(self, sess: _Session, text: str) -> None:
+        sess.turn = asyncio.create_task(self._run_turn(sess, text))
+
+    async def _run_turn(self, sess: _Session, text: str) -> None:
+        try:
+            await sess.client.query(text)
+            async for msg in sess.client.receive_response():
+                self._translate(sess, msg)
+            self._emit_started(sess)
+            self._emit_turn_end(sess, await self._context(sess))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self._emit(sess, "error", kind="crashed", message=f"{type(e).__name__}: {e}")
+            await self._close(sess, "crashed")
+
+    async def _context(self, sess: _Session) -> dict | None:
+        try:
+            c = await sess.client.get_context_usage()
+        except Exception:
+            return None
+        total, mx = c.get("totalTokens"), c.get("maxTokens")
+        if total is not None and mx:
+            return {"total_tokens": total, "max_tokens": mx, "fraction": total / mx}
+        if c.get("percentage") is not None:
+            return {"total_tokens": total, "max_tokens": mx, "fraction": c["percentage"] / 100}
+        return None
+
+    def _emit_turn_end(self, sess: _Session, context: dict | None) -> None:
+        r = sess.last_result
+        self._emit(sess, "turn_end", result=getattr(r, "result", None),
+                   is_error=bool(getattr(r, "is_error", False)),
+                   subtype=getattr(r, "subtype", "success"), context=context)
+        sess.last_result = None
+
+    def _translate(self, sess: _Session, msg: Any) -> None:
+        if isinstance(msg, SystemMessage):
+            if msg.subtype == "init":
+                v = msg.data.get("claude_code_version")
+                self._emit_started(sess, f"claude {v}" if v else None)
+        elif isinstance(msg, AssistantMessage):
+            self._emit_started(sess)
+            if getattr(msg, "error", None) == "rate_limit":
+                self._emit(sess, "error", kind="rate_limited", message="rate limit")
+            for b in msg.content:
+                if isinstance(b, TextBlock) and b.text:
+                    self._emit(sess, "assistant_text", text=b.text)
+                elif isinstance(b, ToolUseBlock):
+                    self._emit(sess, "tool_call", id=b.id, name=b.name, input=b.input)
+        elif isinstance(msg, UserMessage) and isinstance(msg.content, list):
+            for b in msg.content:
+                if isinstance(b, ToolResultBlock):
+                    self._emit(sess, "tool_result", id=b.tool_use_id, ok=not b.is_error,
+                               summary=_summary(b.content))
+        elif isinstance(msg, RateLimitEvent):
+            self._emit(sess, "rate_limit", **rate_limit_data(msg.rate_limit_info))
+        elif isinstance(msg, ResultMessage):
+            self._on_result(sess, msg)
+
+    def _on_result(self, sess: _Session, msg: ResultMessage) -> None:
+        u = msg.usage or {}
+        delta = 0.0
+        if msg.total_cost_usd is not None:
+            delta = max(0.0, msg.total_cost_usd - sess.cost_total)  # the CLI total is per session
+            sess.cost_total = msg.total_cost_usd
+        self._emit(sess, "usage", tokens_in=u.get("input_tokens", 0), tokens_out=u.get("output_tokens", 0),
+                   cache_read=u.get("cache_read_input_tokens"), cache_write=u.get("cache_creation_input_tokens"),
+                   cost_estimate=delta, cost_total=sess.cost_total)
+        if msg.is_error and msg.api_error_status == 429:
+            self._emit(sess, "error", kind="rate_limited", message=msg.result or "rate limit")
+        sess.last_result = msg
+
+    # permission callback ---------------------------------------------------------------------
+
+    async def _can_use_tool(self, sess: _Session, tool: str, tool_input: dict):
+        if tool in EDIT_TOOLS:
+            path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
+            if path and not inside(sess.spec.workdir, path):
+                return PermissionResultDeny(message="Outside your worktree.")
+        if tool.startswith("mcp__moshpit__") or tool in sess.always_allow \
+                or tool_allowed(sess.spec.allowed_tools, tool, tool_input):
+            return PermissionResultAllow()
+        if tool == "AskUserQuestion":
+            kind, data = "question", {"questions": _questions(tool_input)}
+        else:  # includes ExitPlanMode: the orchestrator maps it to the spec gate
+            kind, data = "permission_request", {"tool": tool, "input": tool_input}
+        request_id = uuid.uuid4().hex
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        sess.pending[request_id] = fut
+        self._emit(sess, kind, request_id=request_id, **data)
+        try:
+            d: Decision = await fut
+        finally:
+            sess.pending.pop(request_id, None)
+        if not d.allow:
+            return PermissionResultDeny(message=d.message or "Refused.")
+        if d.remember:
+            sess.always_allow.add(tool)
+        updated = {**tool_input, **d.updated_input} if d.updated_input else None
+        return PermissionResultAllow(updated_input=updated)
+
+
+def _questions(tool_input: dict) -> list[dict]:
+    out = []
+    for q in tool_input.get("questions", []):
+        out.append({"text": q.get("question", ""), "multi": bool(q.get("multiSelect")),
+                    "options": [o.get("label", "") for o in q.get("options") or []]})
+    return out
+
+
+def _summary(content: Any) -> str:
+    if isinstance(content, list):
+        content = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
+    return str(content or "")[:SUMMARY_LIMIT]

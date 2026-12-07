@@ -1,0 +1,143 @@
+"""Worker adapter interface and normalized events (docs/spec/worker-adapter.md)."""
+
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Literal, Protocol
+
+Mode = Literal["plan", "build"]
+
+
+class UnknownRequest(Exception):
+    """answer() got a request id that is unknown or already answered."""
+
+
+@dataclass
+class Seat:
+    user_id: str
+    config_dir: str | None
+    auth: Literal["seat", "api_key", "none"] = "seat"
+
+
+@dataclass
+class Budget:
+    max_usd: float | None = None
+    max_gpu_seconds: int | None = None
+    max_tokens: int | None = None
+
+
+@dataclass
+class RunSpec:
+    run_id: str
+    agent_id: str
+    workdir: str
+    prompt: str
+    system_append: str
+    model: str
+    mode: Mode
+    allowed_tools: list[str] = field(default_factory=list)
+    disallowed_tools: list[str] = field(default_factory=list)
+    max_turns: int | None = None
+    budget: Budget = field(default_factory=Budget)
+    env: dict[str, str] = field(default_factory=dict)
+    resume_session_id: str | None = None
+    seat: Seat | None = None
+    timeout_s: int | None = None
+    # The in-process moshpit MCP server for this run, and the extra servers the role may use.
+    moshpit_server: Any = None
+    mcp_servers: dict[str, Any] = field(default_factory=dict)
+    # Cumulative cost already counted for this session (the CLI total is per session).
+    cost_baseline_usd: float = 0.0
+
+
+@dataclass
+class RunHandle:
+    run_id: str
+    session_id: str | None
+    pid: int | None = None
+
+
+@dataclass
+class SessionRef:
+    session_id: str
+    workdir: str
+
+
+@dataclass
+class Capabilities:
+    plan_mode: bool
+    permission_requests: bool
+    questions: bool
+    resume: bool
+    interrupt: bool
+    usage_cost: bool
+    rate_limit_events: bool
+    seats: bool
+
+
+@dataclass
+class AuthStatus:
+    ok: bool
+    method: str | None = None
+    detail: str = ""
+
+
+@dataclass
+class Decision:
+    allow: bool
+    message: str | None = None
+    updated_input: dict | None = None
+    remember: bool = False
+
+
+@dataclass
+class WorkerEvent:
+    """kind: started, assistant_text, tool_call, tool_result, permission_request, question,
+    usage, rate_limit, turn_end, finished, error. `data` holds the kind-specific fields."""
+    run_id: str
+    seq: int
+    ts: str
+    kind: str
+    data: dict = field(default_factory=dict)
+
+
+class WorkerAdapter(Protocol):
+    name: str
+
+    def capabilities(self) -> Capabilities: ...
+    async def check(self, seat: Seat | None) -> AuthStatus: ...
+    async def start(self, spec: RunSpec) -> RunHandle: ...
+    async def resume(self, ref: SessionRef, spec: RunSpec) -> RunHandle: ...
+    async def send(self, handle: RunHandle, text: str) -> None: ...
+    async def answer(self, handle: RunHandle, request_id: str, decision: Decision) -> None: ...
+    async def interrupt(self, handle: RunHandle) -> None: ...
+    async def stop(self, handle: RunHandle) -> None: ...
+    def events(self, handle: RunHandle) -> AsyncIterator[WorkerEvent]: ...
+
+
+class GateClient(Protocol):
+    """The wiring point to the gate engine (src/moshpit/gates/).
+
+    gate_point: "spec" (ExitPlanMode), "risky" (tool call), "stuck" (question or stuck task),
+    "role" (propose role).
+    action: what is asked, for example {"tool": "Bash", "input": {...}} or {"question": ...}.
+    context: {"project_id", "run_id", "agent_id", "task_id", "request_id"}.
+    request_decision waits until the gate has decided (it may create an approval and wait for
+    the decision). For a question the answer text is in decision.updated_input["answer"].
+    """
+
+    async def request_decision(self, gate_point: str, role: str, action: dict,
+                               context: dict) -> Decision: ...
+
+    async def decide(self, approval_id: str, decision: str, reason: str, decided_by: str) -> dict:
+        """Lead agent decision on an open approval (moshpit_decide)."""
+        ...
+
+
+class UnwiredGate:
+    """Default until the gate engine is wired: refuses everything, so nothing runs unchecked."""
+
+    async def request_decision(self, gate_point: str, role: str, action: dict,
+                               context: dict) -> Decision:
+        return Decision(False, "The gate engine is not wired yet; refused.")
+
+    async def decide(self, approval_id: str, decision: str, reason: str, decided_by: str) -> dict:
+        raise RuntimeError("The gate engine is not wired yet.")
