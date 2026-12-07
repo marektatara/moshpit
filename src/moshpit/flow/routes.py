@@ -1,0 +1,261 @@
+"""API routes of the project flow under /v1/projects/{pid}. Errors use GateError and its envelope."""
+
+import sqlite3
+from typing import Iterator, Literal
+
+from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from moshpit import audit, db
+from moshpit.flow import brief, checks, design, plan
+from moshpit.flow.gitio import commit_paths
+from moshpit.flow.service import FlowService
+from moshpit.gates import tasks
+from moshpit.gates.errors import GateError
+
+router = APIRouter(prefix="/v1/projects/{pid}")
+
+
+class ChatMessage(BaseModel):
+    text: str = Field(min_length=1, max_length=20_000)
+
+
+class SectionEdit(BaseModel):
+    text: str | None = None
+    complete: bool | None = None
+
+
+class NewComment(BaseModel):
+    screen: str
+    x: float
+    y: float
+    text: str = Field(min_length=1)
+    version: int | None = None
+
+
+class CommentStatus(BaseModel):
+    status: Literal["open", "done", "wontfix"]
+
+
+class ChangeRequest(BaseModel):
+    note: str | None = None
+
+
+class ApproveDesign(BaseModel):
+    version: int | None = None
+
+
+class Assign(BaseModel):
+    agent_id: str | None = None
+
+
+def _conn(request: Request) -> Iterator[sqlite3.Connection]:
+    c = db.connect(request.app.state.db_path)
+    try:
+        yield c
+    finally:
+        c.close()
+
+
+Conn = Depends(_conn)
+
+
+def _flow(request: Request) -> FlowService:
+    return request.app.state.flow
+
+
+def _proj(request: Request, c, pid: str) -> dict:
+    return _flow(request).project(c, pid)
+
+
+# Intake -------------------------------------------------------------------------------------
+
+@router.get("/brief")
+def get_brief(pid: str, request: Request, c: sqlite3.Connection = Conn):
+    return brief.get_brief(c, _proj(request, c, pid))
+
+
+@router.put("/brief/sections/{section}")
+def edit_section(pid: str, section: str, body: SectionEdit, request: Request, c: sqlite3.Connection = Conn):
+    """The human edits a section or overrides its completeness flag."""
+    p = _proj(request, c, pid)
+    return brief.update_section(c, request.app.state.bus, p, section, body.text, body.complete,
+                                actor_type="human", actor_id=request.app.state.actor)
+
+
+@router.post("/brief/material", status_code=201)
+async def upload_material(pid: str, filename: str, request: Request):
+    """Raw request body is the file. `filename` is cleaned to a safe base name; the size is limited."""
+    flow = _flow(request)
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > brief.MAX_ATTACHMENT:
+        raise GateError(413, "FILE_TOO_LARGE", f"attachments are limited to {brief.MAX_ATTACHMENT // (1024 * 1024)} MB")
+    chunks, size = [], 0
+    async for ch in request.stream():
+        size += len(ch)
+        if size > brief.MAX_ATTACHMENT:
+            raise GateError(413, "FILE_TOO_LARGE", f"attachments are limited to {brief.MAX_ATTACHMENT // (1024 * 1024)} MB")
+        chunks.append(ch)
+    with flow.conn() as c:
+        p = flow.project(c, pid)
+        info = brief.save_material(p, filename, b"".join(chunks))
+        commit_paths(p["repo_path"], [".moshpit/brief/material"], f"Add brief material: {info['name']}")
+        audit.record(c, pid, "attached material", "brief", info["name"], {"size": info["size"]},
+                     actor_id=request.app.state.actor)
+        c.commit()
+    brief.publish(request.app.state.bus, pid, "brief", event="material", name=info["name"])
+    await flow.attached(pid, info)
+    return info
+
+
+@router.get("/intake/messages")
+def intake_messages(pid: str, request: Request, c: sqlite3.Connection = Conn):
+    """The intake chat: human messages and what the analyst said or asked. New items also arrive on /events."""
+    _proj(request, c, pid)
+    return _flow(request).chat(c, pid, "analyst")
+
+
+@router.post("/intake/messages", status_code=202)
+async def post_intake_message(pid: str, body: ChatMessage, request: Request):
+    return await _flow(request).intake_message(pid, body.text)
+
+
+@router.post("/brief/sign", status_code=201)
+def sign_brief(pid: str, request: Request, c: sqlite3.Connection = Conn):
+    """Raise the phase exit gate of Intake. It is decided like any approval."""
+    return _flow(request).sign_brief(c, pid)
+
+
+# Design -------------------------------------------------------------------------------------
+
+@router.post("/design/start", status_code=201)
+async def start_design(pid: str, request: Request):
+    return await _flow(request).start_design(pid)
+
+
+@router.get("/design")
+def get_design(pid: str, request: Request, c: sqlite3.Connection = Conn):
+    return design.get_design(c, _proj(request, c, pid))
+
+
+@router.get("/design/v{version}/{name}")
+def design_file(pid: str, version: int, name: str, request: Request, c: sqlite3.Connection = Conn):
+    p = _proj(request, c, pid)
+    path = design.asset_path(p, version, name)
+    headers = {"Cache-Control": "no-cache"}
+    if name.endswith(".html"):  # mockups are untrusted: no network, no access to this origin
+        headers["Content-Security-Policy"] = ("sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; "
+                                              "script-src 'unsafe-inline'; img-src data:; font-src data:")
+    return FileResponse(path, media_type="text/html" if name.endswith(".html") else "image/png", headers=headers)
+
+
+@router.post("/design/v{version}/render")
+def render_design(pid: str, version: int, request: Request, c: sqlite3.Connection = Conn):
+    return design.rerender(c, request.app.state.bus, _proj(request, c, pid), version, actor_id=request.app.state.actor)
+
+
+@router.get("/design/comments")
+def list_comments(pid: str, request: Request, version: int | None = None, status: str | None = None,
+                  c: sqlite3.Connection = Conn):
+    _proj(request, c, pid)
+    return {"items": design.list_comments(c, pid, version, status)}
+
+
+@router.post("/design/comments", status_code=201)
+def add_comment(pid: str, body: NewComment, request: Request, c: sqlite3.Connection = Conn):
+    """A pin. x and y are percent (0 to 100) of the screenshot."""
+    return design.add_comment(c, request.app.state.bus, _proj(request, c, pid), screen=body.screen, x=body.x, y=body.y,
+                              text=body.text, author=request.app.state.actor, version=body.version)
+
+
+@router.patch("/design/comments/{uid}")
+def patch_comment(pid: str, uid: str, body: CommentStatus, request: Request, c: sqlite3.Connection = Conn):
+    _proj(request, c, pid)
+    return design.set_comment_status(c, request.app.state.bus, pid, uid, body.status, request.app.state.actor)
+
+
+@router.post("/design/request-changes", status_code=201)
+async def request_changes(pid: str, request: Request, body: ChangeRequest | None = None):
+    """Send the open comments to the designer and start the next version."""
+    return await _flow(request).request_changes(pid, body.note if body else None)
+
+
+@router.post("/design/approve", status_code=201)
+def approve_design(pid: str, request: Request, body: ApproveDesign | None = None, c: sqlite3.Connection = Conn):
+    """Raise the phase exit gate of Design for a version (default: the latest)."""
+    return _flow(request).approve_design(c, pid, body.version if body else None)
+
+
+# Build --------------------------------------------------------------------------------------
+
+@router.post("/planning/start", status_code=201)
+async def start_planning(pid: str, request: Request):
+    return await _flow(request).start_planning(pid)
+
+
+@router.get("/roadmap")
+def get_roadmap(pid: str, request: Request, c: sqlite3.Connection = Conn):
+    _proj(request, c, pid)
+    return plan.get_roadmap(c, pid)
+
+
+@router.get("/specs/{item_id}")
+def get_spec(pid: str, item_id: str, request: Request, c: sqlite3.Connection = Conn):
+    _proj(request, c, pid)
+    row = c.execute("SELECT * FROM spec WHERE project_id = ? AND item_id = ?", (pid, item_id)).fetchone()
+    if not row:
+        raise GateError(404, "SPEC_NOT_FOUND", f"no spec for item '{item_id}'")
+    return dict(row)
+
+
+@router.post("/build/dispatch")
+async def dispatch(pid: str, request: Request):
+    """Assign every ready task to a free agent of its role."""
+    return await _flow(request).dispatch(pid)
+
+
+@router.post("/tasks/{tid}/assign", status_code=201)
+async def assign(pid: str, tid: str, request: Request, body: Assign | None = None):
+    return await _flow(request).assign(pid, tid, body.agent_id if body else None)
+
+
+@router.get("/tasks/{tid}/checks")
+def task_checks(pid: str, tid: str, request: Request, c: sqlite3.Connection = Conn):
+    """Test and eval results, and the reviews, of a task."""
+    _proj(request, c, pid)
+    tasks.get(c, pid, tid)
+    results = [dict(r) for r in c.execute("SELECT * FROM test_result WHERE project_id = ? AND task_id = ? ORDER BY rowid",
+                                          (pid, tid))]
+    return {"results": results, "reviews": _flow(request).review_of(c, pid, tid)}
+
+
+@router.post("/tasks/{tid}/checks/run")
+async def run_checks(pid: str, tid: str, request: Request):
+    """Run the test command (and the eval of the role) in the task worktree now."""
+    return await _flow(request).run_checks(pid, tid)
+
+
+@router.post("/tasks/{tid}/review/start", status_code=201)
+async def start_review(pid: str, tid: str, request: Request):
+    return await _flow(request).start_review(pid, tid)
+
+
+@router.post("/tasks/{tid}/merge-request", status_code=201)
+def merge_request(pid: str, tid: str, request: Request, c: sqlite3.Connection = Conn):
+    """Raise the merge gate. When it is approved the branch is merged into main by moshpit (local, no push)."""
+    return _flow(request).request_merge(c, pid, tid)
+
+
+@router.post("/tasks/{tid}/merge")
+def merge_now(pid: str, tid: str, request: Request, c: sqlite3.Connection = Conn):
+    """Merge after the merge gate is approved. Normally done by moshpit at approval; use this to retry."""
+    return _flow(request).merge(c, pid, tid)
+
+
+def install(app: FastAPI, **flow_kw) -> FlowService:
+    flow = FlowService(app.state.db_path, app.state.bus, lambda: app.state.runs, app.state.actor, **flow_kw)
+    app.state.flow = flow
+    app.state.runs.flow = flow
+    app.include_router(router)
+    return flow

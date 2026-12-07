@@ -1,0 +1,145 @@
+"""Build: the planner's output. roadmap.yaml, specs, tasks, and one spec gate per new task."""
+
+import re
+import sqlite3
+from pathlib import Path
+
+import yaml
+
+from moshpit import audit, db
+from moshpit.flow.brief import publish
+from moshpit.flow.gitio import commit_paths
+from moshpit.gates import approvals, tasks
+from moshpit.gates.errors import GateError
+from moshpit.worktree import WorktreeManager
+
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$")
+CRITERIA_RE = re.compile(r"^\s*1[.)]\s+\S", re.M)
+DEFAULT_ROLE = "backend-dev"
+NOT_BUILDERS = ("lead", "planner", "analyst", "designer", "reviewer")
+MAX_ITEMS = 100
+
+
+def _check(plan: dict, roles: dict[str, str]) -> None:
+    ms = plan.get("milestones")
+    if not isinstance(ms, list) or not ms:
+        raise GateError(422, "BAD_PLAN", "plan.milestones must be a non-empty list")
+    seen_m, seen_i, n_items = set(), set(), 0
+    for m in ms:
+        if not isinstance(m, dict) or not ID_RE.match(str(m.get("id", ""))) or not str(m.get("name", "")).strip():
+            raise GateError(422, "BAD_PLAN", "each milestone needs an id (like M1) and a name")
+        if m["id"] in seen_m:
+            raise GateError(422, "BAD_PLAN", f"milestone id {m['id']} is used twice")
+        seen_m.add(m["id"])
+        for it in m.get("items") or []:
+            n_items += 1
+            iid = str(it.get("id", ""))
+            if not ID_RE.match(iid) or not str(it.get("title", "")).strip():
+                raise GateError(422, "BAD_PLAN", f"each item needs an id (like R-1) and a title (milestone {m['id']})")
+            if iid in seen_i:
+                raise GateError(422, "BAD_PLAN", f"item id {iid} is used twice")
+            seen_i.add(iid)
+            if not CRITERIA_RE.search(str(it.get("spec", ""))):
+                raise GateError(422, "SPEC_NEEDS_CRITERIA", f"the spec of {iid} needs a numbered list of testable "
+                                "acceptance criteria (1. ..., 2. ...)")
+            if not it.get("tasks"):
+                raise GateError(422, "BAD_PLAN", f"item {iid} needs at least one task")
+            for t in it["tasks"]:
+                role = t.get("role") or DEFAULT_ROLE
+                if not str(t.get("title", "")).strip():
+                    raise GateError(422, "BAD_PLAN", f"a task of {iid} has no title")
+                if role not in roles or role in NOT_BUILDERS:
+                    raise GateError(422, "UNKNOWN_ROLE", f"task '{t.get('title')}': role '{role}' is not a builder role "
+                                    f"of this project (use one of {sorted(r for r in roles if r not in NOT_BUILDERS)})")
+    if not n_items or n_items > MAX_ITEMS:
+        raise GateError(422, "BAD_PLAN", f"the plan needs 1 to {MAX_ITEMS} items")
+
+
+def write_plan(conn: sqlite3.Connection, bus, project: dict, plan: dict, *, agent_id: str | None,
+               actor_type: str = "agent", actor_id: str = "planner") -> dict:
+    """Replace roadmap.yaml, write the specs, create tasks for new (item, title) pairs and raise their spec gates."""
+    pid, repo = project["id"], Path(project["repo_path"])
+    roles = {r["id"]: r["status"] for r in conn.execute("SELECT id, status FROM role WHERE project_id = ?", (pid,))
+             if r["status"] == "active"}
+    _check(plan, roles)
+    (repo / ".moshpit" / "specs").mkdir(parents=True, exist_ok=True)
+    doc = {"milestones": []}
+    conn.execute("DELETE FROM milestone WHERE project_id = ?", (pid,))
+    conn.execute("DELETE FROM roadmap_item WHERE project_id = ?", (pid,))
+    new_tasks, specs_changed = [], []
+    for mi, m in enumerate(plan["milestones"]):
+        conn.execute("INSERT INTO milestone (project_id, id, name, position) VALUES (?,?,?,?)",
+                     (pid, m["id"], m["name"].strip(), mi))
+        items = []
+        for ii, it in enumerate(m.get("items") or []):
+            spec_rel = f"specs/{it['id']}.md"
+            conn.execute("INSERT INTO roadmap_item (project_id, id, milestone_id, title, position, spec_path)"
+                         " VALUES (?,?,?,?,?,?)", (pid, it["id"], m["id"], it["title"].strip(), ii, spec_rel))
+            body = it["spec"].strip() + "\n"
+            (repo / ".moshpit" / spec_rel).write_text(body)
+            old = conn.execute("SELECT body FROM spec WHERE project_id = ? AND item_id = ?", (pid, it["id"])).fetchone()
+            if not old or old["body"] != body:
+                conn.execute("INSERT INTO spec (project_id, item_id, body, status) VALUES (?,?,?, 'draft')"
+                             " ON CONFLICT(project_id, item_id) DO UPDATE SET body = excluded.body, status = 'draft',"
+                             " approved_commit = NULL", (pid, it["id"], body))
+                specs_changed.append(it["id"])
+            items.append({"id": it["id"], "title": it["title"].strip(), "spec": spec_rel})
+            for t in it["tasks"]:
+                role = t.get("role") or DEFAULT_ROLE
+                title = t["title"].strip()
+                if conn.execute("SELECT 1 FROM task WHERE project_id = ? AND item_id = ? AND title = ?",
+                                (pid, it["id"], title)).fetchone():
+                    continue
+                tid = f"T-{db.next_id(conn, pid, 'task')}"
+                desc = (t.get("description") or "").strip() + f"\n\nSpec: .moshpit/{spec_rel}"
+                conn.execute(
+                    "INSERT INTO task (project_id, id, uid, item_id, phase_id, title, description, role_id, branch,"
+                    " created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (pid, tid, db.new_uid(), it["id"], "build", title, desc.strip(), role,
+                     WorktreeManager.branch_for(tid), agent_id or actor_id, db.now()))
+                audit.record(conn, pid, "created task", "task", tid, {"title": title, "item": it["id"], "role": role},
+                             actor_type=actor_type, actor_id=agent_id or actor_id)
+                tasks.apply_transition(conn, pid, tid, "spec", actor_type=actor_type, actor_id=agent_id or actor_id,
+                                       note="spec written", via="plan")
+                new_tasks.append((tid, it["id"], title, role))
+        doc["milestones"].append({"id": m["id"], "name": m["name"].strip(), "items": items})
+    (repo / ".moshpit" / "roadmap.yaml").write_text(yaml.safe_dump(doc, sort_keys=False))
+    commit = commit_paths(repo, [".moshpit/roadmap.yaml", ".moshpit/specs"], "Write roadmap and specs")
+    audit.record(conn, pid, "wrote plan", "roadmap", "roadmap",
+                 {"items": sum(len(m["items"]) for m in doc["milestones"]), "new_tasks": [t[0] for t in new_tasks],
+                  "commit": commit}, actor_type=actor_type, actor_id=agent_id or actor_id)
+    conn.commit()
+    gates = []
+    for tid, item, title, role in new_tasks:
+        res = approvals.raise_gate(conn, bus, pid, "spec", f"Approve spec {item}: {title}", task_id=tid,
+                                   agent_id=agent_id, role=None if agent_id else "planner",
+                                   payload={"item_id": item, "spec_path": f".moshpit/specs/{item}.md", "task_role": role})
+        gates.append({"task_id": tid, "approval_id": res.approval["id"] if res.approval else None,
+                      "outcome": res.outcome})
+    publish(bus, pid, "plan", event="written", tasks=[t[0] for t in new_tasks])
+    return {"tasks": [{"task_id": t[0], "item_id": t[1], "title": t[2], "role": t[3]} for t in new_tasks],
+            "spec_gates": gates, "specs_changed": specs_changed, "commit": commit}
+
+
+def get_roadmap(conn: sqlite3.Connection, pid: str) -> dict:
+    tasks_by_item: dict[str, list[dict]] = {}
+    for t in conn.execute("SELECT * FROM task WHERE project_id = ? AND item_id IS NOT NULL ORDER BY rowid", (pid,)):
+        tasks_by_item.setdefault(t["item_id"], []).append(
+            {k: t[k] for k in ("id", "title", "status", "role_id", "agent_id", "branch")})
+    specs = {s["item_id"]: s for s in conn.execute("SELECT * FROM spec WHERE project_id = ?", (pid,))}
+    out = []
+    for m in conn.execute("SELECT * FROM milestone WHERE project_id = ? ORDER BY position", (pid,)):
+        items = []
+        for it in conn.execute("SELECT * FROM roadmap_item WHERE project_id = ? AND milestone_id = ? ORDER BY position",
+                               (pid, m["id"])):
+            ts = tasks_by_item.get(it["id"], [])
+            states = {t["status"] for t in ts if t["status"] != "cancelled"}
+            status = ("backlog" if not states else "done" if states == {"done"} else
+                      "building" if states & {"building", "review", "stuck"} else "spec")
+            sp = specs.get(it["id"])
+            items.append({"id": it["id"], "title": it["title"], "status": status, "spec_path": it["spec_path"],
+                          "spec_status": sp["status"] if sp else None, "tasks": ts})
+        done = items and all(i["status"] == "done" for i in items)
+        out.append({"id": m["id"], "name": m["name"], "status": "done" if done else
+                    "active" if any(i["status"] != "backlog" for i in items) else "planned", "items": items})
+    return {"milestones": out}

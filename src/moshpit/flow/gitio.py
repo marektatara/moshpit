@@ -1,0 +1,36 @@
+"""Small git helpers for the flow: commit given paths to the project repo, no push."""
+
+import subprocess
+import threading
+from pathlib import Path
+
+from moshpit.gates.errors import GateError
+
+
+# Writes to the project repo (commits, merges) take turns: two git processes on one index would fail.
+REPO_LOCK = threading.RLock()
+
+
+def git(repo: Path | str, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise GateError(409, "GIT_FAILED", f"git {args[0]} failed: {(r.stderr or r.stdout).strip()}")
+    return r
+
+
+def head(repo: Path | str, ref: str = "HEAD") -> str | None:
+    r = git(repo, "rev-parse", "--verify", ref, check=False)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def commit_paths(repo: Path | str, paths: list[str], message: str) -> str | None:
+    """Stage and commit only `paths` (relative to the repo). Returns the commit id, or None if nothing changed."""
+    with REPO_LOCK:
+        git(repo, "add", "--", *paths)
+        if git(repo, "diff", "--cached", "--quiet", "--", *paths, check=False).returncode == 0:
+            return None
+        r = git(repo, "commit", "-q", "-m", message, "--", *paths, check=False)
+        if r.returncode != 0:  # no git identity configured: use a local one for this commit only
+            git(repo, "-c", "user.name=moshpit", "-c", "user.email=moshpit@localhost",
+                "commit", "-q", "-m", message, "--", *paths)
+        return head(repo)

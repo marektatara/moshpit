@@ -1,0 +1,67 @@
+"""Merge a reviewed task branch into main, locally (no push). Conflicts park the task as stuck."""
+
+import sqlite3
+
+from moshpit import audit
+from moshpit.flow.brief import publish
+from moshpit.flow.gitio import REPO_LOCK, git, head
+from moshpit.gates import tasks
+from moshpit.gates.errors import GateError
+from moshpit.worktree import WorktreeError, WorktreeManager
+
+
+class MergeConflict(GateError):
+    def __init__(self, task_id: str, files: list[str]):
+        super().__init__(409, "MERGE_CONFLICT", f"task {task_id} conflicts with main in {len(files)} file(s); it is now stuck")
+        self.files = files
+
+
+def merge_task(conn: sqlite3.Connection, bus, project: dict, task: dict, *, actor_type: str, actor_id: str) -> dict:
+    """`git merge --no-ff task/<id>` in the project repo, mark the task done, remove its worktree."""
+    with REPO_LOCK:
+        return _merge_task(conn, bus, project, task, actor_type=actor_type, actor_id=actor_id)
+
+
+def _merge_task(conn, bus, project: dict, task: dict, *, actor_type: str, actor_id: str) -> dict:
+    pid, repo, tid = project["id"], project["repo_path"], task["id"]
+    if task["status"] != "review":
+        raise GateError(409, "NOT_IN_REVIEW", f"task {tid} is {task['status']}, not in review")
+    if not tasks._has_approved(conn, pid, tid, "merge"):
+        raise GateError(409, "GATE_REQUIRED", f"task {tid} needs an approved merge gate")
+    main = project["main_branch"]
+    cur = git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if cur != main:
+        raise GateError(409, "WRONG_BRANCH", f"the project repo is on '{cur}', not '{main}'; check out {main} first")
+    if git(repo, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+        raise GateError(409, "REPO_DIRTY", "the project repo has uncommitted changes to tracked files; commit or stash them")
+    msg = f"Merge {task['branch']}: {task['title']}"
+    r = git(repo, "-c", "user.name=moshpit", "-c", "user.email=moshpit@localhost", "merge", "--no-ff", "-m", msg,
+            task["branch"], check=False)
+    if r.returncode != 0:
+        files = [f for f in git(repo, "diff", "--name-only", "--diff-filter=U", check=False).stdout.split("\n") if f]
+        git(repo, "merge", "--abort", check=False)
+        out = tasks.apply_transition(conn, pid, tid, "stuck", actor_type="moshpit", actor_id="moshpit",
+                                     note=f"merge conflict in {', '.join(files) or 'unknown files'}", via="merge")
+        audit.record(conn, pid, "merge conflict", "task", tid, {"files": files, "output": (r.stdout + r.stderr)[-500:]},
+                     actor_type="moshpit", actor_id="moshpit")
+        conn.commit()
+        tasks.publish_task(bus, pid, out)
+        publish(bus, pid, "merge", task_id=tid, outcome="conflict", files=files)
+        if not files:
+            raise GateError(409, "MERGE_FAILED", f"git merge failed: {(r.stderr or r.stdout).strip()[:300]}")
+        raise MergeConflict(tid, files)
+    merge_commit = head(repo)
+    out = tasks.apply_transition(conn, pid, tid, "done", actor_type=actor_type, actor_id=actor_id,
+                                 note=f"merged as {merge_commit[:8]}", via="gate")
+    audit.record(conn, pid, "merged task", "task", tid, {"commit": merge_commit, "branch": task["branch"]},
+                 actor_type=actor_type, actor_id=actor_id)
+    removed = True
+    try:
+        WorktreeManager(repo, project["worktree_dir"], main, project["setup_command"]).remove(tid, force=True)
+        conn.execute("UPDATE task SET worktree_path = NULL WHERE project_id = ? AND id = ?", (pid, tid))
+    except WorktreeError:
+        removed = False  # the merge is done; a leftover worktree is reported, not fatal
+    conn.commit()
+    tasks.publish_task(bus, pid, out)
+    publish(bus, pid, "merge", task_id=tid, outcome="merged", commit=merge_commit)
+    return {"task": tasks.get(conn, pid, tid), "merge_commit": merge_commit, "worktree_removed": removed}
