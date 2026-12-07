@@ -12,7 +12,7 @@ Done in M1:
 - SQLite schema (`src/moshpit/schema.sql`), applied at startup, with a schema version table.
 - Loader for a project's `.moshpit/` folder (`project.yaml`, `roles/`, `agents/`, `rules/`,
   `gates.yaml`) with clear per-file errors, synced into the DB cache (`synced_commit`).
-- Default project template (phases intake, design, build; 8 roles, one agent each; rule sets
+- Default project template (phases intake, design, build; 11 roles, one agent each; rule sets
   `process` and `security`; gates with human defaults and deny rules for `rm -rf`).
 - Worktree manager: one git worktree per task on branch `task/<T-id>`, optional setup command.
 - REST API under `/v1`, server-sent events for run events, an audit event for every change.
