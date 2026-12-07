@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
-import { api, type Approval, type Discovery as Disc, type DiscoveryMessage, type DocBlock, type Estimate, type Section } from '../api'
+import { api, type Approval, type Challenge, type Discovery as Disc, type DiscoveryMessage, type DocBlock, type Estimate, type Section } from '../api'
 import { useAsync } from '../hooks'
 import { Avatar, Icon, RoleTag, specFor, stateOf } from '../lib/avatar'
 import { SourcesCard } from './Sources'
@@ -99,6 +99,17 @@ function FragmentRows({ e }: { e: Estimate['epics'][number] }) {
         </tr>
       ))}
     </>
+  )
+}
+
+// A challenge is {verdict, text} from the API (older rows may be plain text).
+function ChallengeNote({ title, c }: { title: string; c?: Challenge | string | null }) {
+  const note = typeof c === 'string' ? { text: c } : c ?? null
+  return (
+    <div className="sec">
+      <h4>{title}{note?.verdict && <span className={`pill ${note.verdict === 'ok' ? 'ok' : 'warn'}`} style={{ marginLeft: 8 }}>{note.verdict}</span>}</h4>
+      <div className="txt">{note?.text || 'Not written yet.'}</div>
+    </div>
   )
 }
 
@@ -201,8 +212,8 @@ export default function Discovery() {
               {disc && tab === 'challenge' && (
                 disc.challenge && (disc.challenge.ba_on_architecture || disc.challenge.architect_on_brief) ? (
                   <div className="doc">
-                    <div className="sec"><h4>Analyst on the architecture</h4><div className="txt">{disc.challenge.ba_on_architecture || 'Not written yet.'}</div></div>
-                    <div className="sec"><h4>Architect on the brief</h4><div className="txt">{disc.challenge.architect_on_brief || 'Not written yet.'}</div></div>
+                    <ChallengeNote title="Analyst on the architecture" c={disc.challenge.ba_on_architecture} />
+                    <ChallengeNote title="Architect on the brief" c={disc.challenge.architect_on_brief} />
                   </div>
                 ) : <Empty icon="swords" title="No challenge yet">When both documents are ready, each agent reviews the other against your goal. Their notes show here.</Empty>
               )}
