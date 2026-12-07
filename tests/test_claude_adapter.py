@@ -66,7 +66,7 @@ def test_options_are_isolated(tmp_path, monkeypatch):
     assert set(o.mcp_servers) == {"moshpit", "docs"}
     assert o.env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false" and o.env["CLAUDE_CONFIG_DIR"] == "/seat/dir"
     assert o.session_id == h.session_id and o.resume is None
-    assert o.permission_mode == "acceptEdits" and o.cwd == str(tmp_path)
+    assert o.permission_mode == "default" and o.cwd == str(tmp_path)
     assert o.system_prompt["append"] == "be good"
     assert "mcp__moshpit__status" in o.allowed_tools and "Read" in o.allowed_tools
     assert o.hooks["PreToolUse"]

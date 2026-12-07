@@ -45,7 +45,7 @@ def test_live_start_gate_done(tmp_path, repo):
     db.init_db(path)
     conn = db.connect(path)
     sync_project(conn, repo)
-    # Plain `echo > file` is auto-allowed by acceptEdits (first live run), so use python3 to hit the gate.
+    # The first live run used acceptEdits, which auto-allowed `echo > file`; the adapter now uses default mode.
     # Tiny and cheap: haiku, nothing pre-allowed (so Bash hits the gate), few turns, small cap.
     conn.execute("UPDATE agent SET setup = ? WHERE id = 'A-05'", (json.dumps({
         "model": "haiku", "tools": {"allow": ["Read"], "deny": []},

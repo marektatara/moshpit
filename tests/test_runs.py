@@ -141,7 +141,7 @@ def test_default_setup_resolves_role_and_isolates(env):
 
     run(go())
     o = env.client().options
-    assert o.model == "sonnet" and o.permission_mode == "acceptEdits"
+    assert o.model == "sonnet" and o.permission_mode == "default"
     assert "Bash(pytest*)" in o.allowed_tools and "Bash(git push*)" in o.disallowed_tools
     assert o.strict_mcp_config and o.setting_sources == [] and o.max_turns == 60
     assert set(o.mcp_servers) == {"moshpit"}  # role mcp_servers is empty: nothing else

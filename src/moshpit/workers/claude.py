@@ -187,7 +187,7 @@ class ClaudeAdapter:
             mcp_servers=servers,
             strict_mcp_config=True,
             setting_sources=[],
-            permission_mode="plan" if spec.mode == "plan" else "acceptEdits",
+            permission_mode="plan" if spec.mode == "plan" else "default",  # not acceptEdits: it auto-allows some Bash and skips the gate
             allowed_tools=[*spec.allowed_tools, *moshpit_tools],
             disallowed_tools=list(spec.disallowed_tools),
             can_use_tool=lambda tool, tool_input, ctx: self._can_use_tool(sess, tool, tool_input),
