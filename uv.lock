@@ -435,6 +435,7 @@ source = { editable = "." }
 dependencies = [
     { name = "claude-agent-sdk" },
     { name = "fastapi" },
+    { name = "mcp" },
     { name = "pyyaml" },
     { name = "uvicorn" },
 ]
@@ -449,6 +450,7 @@ dev = [
 requires-dist = [
     { name = "claude-agent-sdk", specifier = ">=0.2.190" },
     { name = "fastapi", specifier = ">=0.165.2" },
+    { name = "mcp", specifier = ">=2.3.0" },
     { name = "pyyaml", specifier = ">=6.0.4" },
     { name = "uvicorn", specifier = ">=0.56.0" },
 ]

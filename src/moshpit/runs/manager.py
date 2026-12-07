@@ -1012,6 +1012,23 @@ class RunManager:
         for t in self._timers.values():
             t.cancel()
 
+    async def kill_all(self) -> dict:
+        """The global stop ("kill the amps"): drop every queued run (its agent is paused) and stop every live run
+        in every project. The UI button stops the same runs one by one."""
+        queued = list(self.queue)
+        self.queue.clear()
+        for e in queued:
+            self._set_agent(e.project_id, e.agent_id, status="paused", step=None)
+        stopped = []
+        for (pid, rid), lv in list(self.live.items()):
+            if lv.handle:
+                lv.exit_reason = "stopped"
+                with contextlib.suppress(Exception):
+                    await self.adapter.stop(lv.handle, "stopped")
+                    stopped.append({"project_id": pid, "run_id": rid})
+        return {"stopped": stopped, "dropped_from_queue": [{"project_id": e.project_id, "run_id": e.run_id}
+                                                           for e in queued]}
+
     def recover(self) -> None:
         """After a restart no process is alive: mark leftover running runs interrupted."""
         with self._db() as c:

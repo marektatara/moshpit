@@ -86,3 +86,15 @@ def set_autonomy(conn, bus, project_id: str, autonomy: str, *, actor_id: str) ->
             approvals._publish(bus, "moved", approvals.get(conn, project_id, aid))
     return {"autonomy": autonomy, "changed": True, "committed": commit is not None,
             "returned_to_human": returned, "moved_to_lead": moved}
+
+
+def set_mcp_can_decide(conn, project_id: str, allowed: bool, *, actor_id: str) -> dict:
+    """Let outside agents (the control MCP) decide approvals of this project. Off by default.
+    Only the REST API and the UI call this; there is no MCP tool for it."""
+    if not conn.execute("SELECT 1 FROM project WHERE id = ?", (project_id,)).fetchone():
+        raise GateError(404, "PROJECT_NOT_FOUND", f"project '{project_id}' not found")
+    conn.execute("UPDATE project SET mcp_can_decide = ? WHERE id = ?", (int(allowed), project_id))
+    audit.record(conn, project_id, "changed mcp_can_decide", "project", project_id,
+                 {"mcp_can_decide": allowed}, actor_id=actor_id)
+    conn.commit()
+    return {"mcp_can_decide": allowed}
