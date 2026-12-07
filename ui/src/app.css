@@ -268,3 +268,8 @@ table.t tfoot td { font-weight: 700; border-top: 2px solid var(--seam-soft); }
 code, .mono { font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: .92em; }
 .toast { position: fixed; right: 20px; bottom: 20px; z-index: 120; max-width: 420px; }
 .hdrlink { color: var(--gold); }
+
+a.btn { text-decoration: none; }
+a.chip { text-decoration: none; }
+.top { gap: 10px; }
+.top .ttl { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }

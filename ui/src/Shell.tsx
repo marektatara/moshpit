@@ -143,14 +143,13 @@ export default function Shell() {
             {d && (
               <Link to={`/p/${pid}/gates`} className={`chip ${d.autonomy === 'autonomous' ? 'gold' : ''}`} title={d.autonomy === 'autonomous' ? 'Let it rip: autonomous. The lead agent decides most gates.' : 'Crowd control: supervised. You decide the gates.'}>
                 <Icon name={d.autonomy === 'autonomous' ? 'flame' : 'lock'} />{d.autonomy === 'autonomous' ? 'Let it rip' : 'Crowd control'}
-                <span className="plain" style={{ color: 'inherit', opacity: .7 }}>{d.autonomy}</span>
               </Link>
             )}
             <span className={`chip ${running ? 'live' : ''}`} title="Agents running now"><Icon name="zap" />{running} agent{running === 1 ? '' : 's'} running</span>
             <span className="grow" />
             <Meter seats={meter} />
             <button className="btn btn-kill btn-sm" onClick={() => setKillAsk(true)} title="Pause all: stop every live run in every project" disabled={!overview}>
-              <Icon name="power" />Kill the amps<span className="plain" style={{ color: 'inherit', opacity: .7 }}>pause all</span>
+              <Icon name="power" />Kill the amps
             </button>
             <div className="seg2" role="group" aria-label="Theme">
               <button aria-pressed={theme === 'neon'} onClick={() => theme !== 'neon' && toggleTheme()}><Icon name="zap" />Stage</button>
