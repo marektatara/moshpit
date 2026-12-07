@@ -60,7 +60,8 @@ def _project(conn: sqlite3.Connection, pid: str) -> sqlite3.Row:
     return row
 
 
-def create_app(db_path: Path | str | None = None, lead_auto: bool = False) -> FastAPI:
+def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
+               meter_poll_s: float | None = None) -> FastAPI:
     path = Path(db_path) if db_path else db.default_db_path()
     db.init_db(path)
     app = FastAPI(title="moshpit", version="0.1.0")
@@ -69,7 +70,7 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False) -> Fa
     app.state.db_path = path
     install_gate_routes(app)
     app.state.gate_client = EngineGate(path, app.state.bus)  # workers ask the real gate engine
-    install_run_routes(app, lead_auto=lead_auto)
+    install_run_routes(app, lead_auto=lead_auto, meter_poll_s=meter_poll_s)
     install_flow_routes(app)
 
     def get_conn() -> Iterator[sqlite3.Connection]:

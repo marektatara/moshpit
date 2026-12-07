@@ -182,6 +182,60 @@ def test_lead_escalates_and_the_human_decides(env):
     assert isinstance(crew.worker_results[0], PermissionResultDeny) and crew.worker_results[0].message == "agreed"
 
 
+def test_switching_to_autonomous_moves_open_human_approvals_to_the_lead(env):
+    crew = Crew(env)
+    tid = env.task()
+
+    async def go():
+        lead = lead_agent(env)
+        await lead.start()
+        await lead.ensure("demo")
+        await env.until(lambda: crew.lead_prompts)
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: approvals_of(env))
+        assert approvals_of(env)[0]["mode"] == "human"
+        # the lead's own request stays with the human: it cannot approve itself
+        own = approvals.raise_gate(env.conn, env.bus, "demo", "risky", "Allow Bash(git push)", agent_id="A-01",
+                                   role="lead", action="Bash(git push)", payload={})
+        out = set_autonomy(env.conn, env.bus, "demo", "autonomous", actor_id="marek")
+        assert out["moved_to_lead"] == ["AP-1"] and own.approval["id"] not in out["moved_to_lead"]
+        await env.until(lambda: crew.worker_results)  # the lead decided AP-1
+        await lead.stop()
+        await env.mgr.stop_all()
+
+    asyncio.run(go())
+    ap1, ap2 = approvals_of(env)
+    assert ap1["mode"] == "lead" and ap1["decider_kind"] == "lead" and ap1["status"] == "approved"
+    assert ap2["mode"] == "human" and ap2["status"] == "open"
+    assert isinstance(crew.worker_results[0], PermissionResultAllow)
+    assert env.q("SELECT 1 FROM audit_event WHERE action = 'moved approval to lead'")
+
+
+def test_crashed_lead_is_restarted_with_a_limit(env):
+    state = {"n": 0}
+
+    async def behavior(client, text):
+        yield init_msg()
+        state["n"] += 1
+        raise RuntimeError("boom")
+
+    env.sdk.behavior = behavior
+
+    async def go():
+        lead = lead_agent(env, auto_start=True)
+        lead.restart_base_s, lead.max_restarts = 0.0, 2
+        env.mgr.lead_exit_hook = lead.on_lead_exit
+        await lead.ensure("demo")
+        await env.until(lambda: state["n"] >= 3 and not env.mgr.lead_runs("demo"))
+        await env.settle(50)
+        await env.mgr.stop_all()
+
+    asyncio.run(go())
+    assert state["n"] == 3  # the first run plus two restarts, then it gives up
+    assert len(env.q("SELECT 1 FROM audit_event WHERE action = 'restarted lead'")) == 2
+    assert env.q("SELECT 1 FROM audit_event WHERE action = 'gave up restarting lead'")
+
+
 # on demand start, messages while busy ----------------------------------------------------------------
 
 def test_auto_start_lead_on_demand_with_the_approval_in_its_digest(env):

@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 from moshpit import audit
+from moshpit.gates import approvals
 from moshpit.gates.errors import GateError
 
 MODES = ("supervised", "autonomous")
@@ -40,7 +41,8 @@ def set_autonomy(conn, bus, project_id: str, autonomy: str, *, actor_id: str) ->
         raise GateError(404, "PROJECT_NOT_FOUND", f"project '{project_id}' not found")
     previous = p["autonomy"]
     if previous == autonomy:
-        return {"autonomy": autonomy, "changed": False, "committed": False, "returned_to_human": []}
+        return {"autonomy": autonomy, "changed": False, "committed": False, "returned_to_human": [],
+                "moved_to_lead": []}
     commit = _commit_gates_file(Path(p["repo_path"]), autonomy)
     conn.execute("UPDATE project SET autonomy = ?, synced_commit = COALESCE(?, synced_commit) WHERE id = ?",
                  (autonomy, commit, project_id))
@@ -54,11 +56,27 @@ def set_autonomy(conn, bus, project_id: str, autonomy: str, *, actor_id: str) ->
             conn.execute("UPDATE approval SET mode = 'human' WHERE project_id = ? AND id = ?", (project_id, aid))
             audit.record(conn, project_id, "returned approval to human", "approval", aid,
                          {"reason": "autonomy set to supervised"}, actor_type="moshpit", actor_id="moshpit")
+    moved: list[str] = []
+    if autonomy == "autonomous":
+        # Nothing waits for a human now: open human decisions go to the lead, except the lead's own
+        # requests (it cannot approve itself). Those stay with the human.
+        lead_role = p["lead_role"]
+        rows = conn.execute(
+            "SELECT a.id FROM approval a LEFT JOIN agent g ON g.project_id = a.project_id AND g.id = a.agent_id"
+            " WHERE a.project_id = ? AND a.status = 'open' AND a.mode = 'human'"
+            " AND (g.role_id IS NULL OR g.role_id != ?)", (project_id, lead_role)).fetchall()
+        moved = [r["id"] for r in rows]
+        for aid in moved:
+            conn.execute("UPDATE approval SET mode = 'lead' WHERE project_id = ? AND id = ?", (project_id, aid))
+            audit.record(conn, project_id, "moved approval to lead", "approval", aid,
+                         {"reason": "autonomy set to autonomous"}, actor_type="moshpit", actor_id="moshpit")
     audit.record(conn, project_id, "changed autonomy", "project", project_id,
-                 {"from": previous, "to": autonomy, "commit": commit, "returned_to_human": returned},
-                 actor_id=actor_id)
+                 {"from": previous, "to": autonomy, "commit": commit, "returned_to_human": returned,
+                  "moved_to_lead": moved}, actor_id=actor_id)
     conn.commit()
     if bus:
         bus.publish({"project_id": project_id, "run_id": None, "kind": "project", "autonomy": autonomy})
+        for aid in moved:  # the lead agent listens for these
+            approvals._publish(bus, "moved", approvals.get(conn, project_id, aid))
     return {"autonomy": autonomy, "changed": True, "committed": commit is not None,
-            "returned_to_human": returned}
+            "returned_to_human": returned, "moved_to_lead": moved}

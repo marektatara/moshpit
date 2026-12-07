@@ -716,3 +716,72 @@ def test_only_the_lead_run_can_decide_or_escalate(env):
 
     run(go())
     assert env.gate.decided == [] and env.gate.escalated == []
+
+
+# seat meter polling ---------------------------------------------------------------------------
+
+USAGE_RESP = {"rate_limits": {
+    "five_hour": {"utilization": 35, "utilization_precise": 34.3, "resets_at": "2026-12-07T22:29:59+00:00",
+                  "locked_reason": None},
+    "seven_day": {"utilization": 26, "utilization_precise": 25.3, "resets_at": "2026-12-12T00:59:59+00:00",
+                  "locked_reason": None}}}
+
+
+def test_usage_windows_parses_get_usage():
+    from moshpit.workers.claude import usage_windows
+    w = usage_windows(USAGE_RESP)
+    assert w["five_hour"]["utilization"] == pytest.approx(0.343) and w["five_hour"]["status"] == "allowed"
+    assert w["seven_day"]["resets_at"] > w["five_hour"]["resets_at"]
+    assert usage_windows({}) is None and usage_windows(None) is None
+
+
+def test_poll_usage_fills_the_meter_and_is_throttled(env):
+    calls = []
+
+    async def usage(seat):
+        calls.append(seat.user_id)
+        return {"five_hour": {"utilization": 0.9, "resets_at": env.now + 100, "status": "allowed"}}
+
+    env.mgr.adapter.usage = usage
+
+    async def go():
+        await env.mgr.poll_usage("default")
+        await env.mgr.poll_usage("default")  # within poll_min_s: skipped
+        env.now += 120
+        await env.mgr.poll_usage("default")
+
+    run(go())
+    assert calls == ["default", "default"]
+    m = env.mgr.meter()[0]
+    assert m["five_hour"]["utilization"] == 0.9 and m["source"] == "poll"
+    assert env.mgr.utilization("default") == 0.9  # new runs queue on it
+
+
+def test_poll_failure_keeps_the_old_reading(env):
+    async def usage(seat):
+        return None
+
+    env.mgr.adapter.usage = usage
+    env.mgr.seats["default"] = {"windows": {"five_hour": {"utilization": 0.4, "resets_at": env.now + 100}}}
+    run(env.mgr.poll_usage("default", force=True))
+    assert env.mgr.utilization("default") == 0.4
+
+
+def test_run_start_polls_when_enabled(env):
+    env.sdk.behavior = finish_behavior()
+    env.mgr.poll_on_start = True
+    calls = []
+
+    async def usage(seat):
+        calls.append(seat.user_id)
+        return None
+
+    env.mgr.adapter.usage = usage
+    tid = env.task()
+
+    async def go():
+        r = await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: env.run(r["id"])["status"] != "running")
+
+    run(go())
+    assert calls == ["default"]

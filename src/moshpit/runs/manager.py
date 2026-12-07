@@ -157,12 +157,15 @@ class RunManager:
                  sleep: Callable = asyncio.sleep, clock: Callable[[], float] = time.time,
                  jitter: Callable[[float, float], float] = random.uniform,
                  ask_wait_s: float = 240.0, auth_check: bool = True, jitter_max_s: float = 30.0,
-                 backoff_base_s: float = 30.0, backoff_cap_s: float = 900.0):
+                 backoff_base_s: float = 30.0, backoff_cap_s: float = 900.0, poll_min_s: float = 60.0,
+                 poll_on_start: bool = False):
         self.db_path, self.bus, self.adapter, self.gate = Path(db_path), bus, adapter, gate
         self.data_dir = Path(data_dir)
         self._sleep, self._clock, self._jitter = sleep, clock, jitter
         self.ask_wait_s, self.auth_check = ask_wait_s, auth_check
         self.jitter_max_s, self.backoff_base_s, self.backoff_cap_s = jitter_max_s, backoff_base_s, backoff_cap_s
+        self.poll_min_s, self.poll_on_start = poll_min_s, poll_on_start
+        self.known_seats: dict[str, Seat] = {"default": Seat("default", None)}
         self.live: dict[tuple[str, str], _Live] = {}
         self.queue: list[_Entry] = []
         self.seats: dict[str, dict] = {}
@@ -170,6 +173,7 @@ class RunManager:
         self._timers: dict[str, asyncio.Task] = {}
         self._launching = 0
         self.flow: Any = None  # FlowService, set by the app (flow/service.py); tools and hooks call it
+        self.lead_exit_hook: Callable | None = None  # async (project, run, reason); the LeadAgent restarts the lead
 
     # database --------------------------------------------------------------------------------
 
@@ -419,6 +423,7 @@ class RunManager:
             project, agent, task, role = self._load(c, e.project_id, e.agent_id, None)
             setup = resolve_setup(role, agent)
             seat = self._seat(c, agent)
+            self.known_seats[e.seat_key] = seat
             repo = Path(project["repo_path"])
             baseline = self._cost_baseline(c, e.resume_session_id) if e.resume_session_id else 0.0
             rules = [r["body"] for r in c.execute(
@@ -459,6 +464,8 @@ class RunManager:
                          actor_type="moshpit", actor_id="moshpit")
             c.commit()
         self._set_agent(e.project_id, e.agent_id, status="starting", step=None, started_at=db.now(), ended_at=None)
+        if self.poll_on_start:
+            self._poll_soon(e.seat_key)
         self.live[(e.project_id, e.run_id)] = live
         live.driver = asyncio.create_task(self._drive(live))
         await live.ready.wait()
@@ -592,12 +599,48 @@ class RunManager:
         if d.get("windows"):
             seat["windows"] = d["windows"]
         seat["updated_at"] = db.now()
+        seat["source"] = "run"
         if d.get("status") == "rejected":
             seat["rejected_until"] = d.get("resets_at")
             await self._pause_seat(live.seat_key, d.get("resets_at") or self._clock() + self.backoff_base_s)
         else:
             seat["fails"] = 0
             await self._drain()
+
+    async def poll_usage(self, seat_key: str, force: bool = False) -> None:
+        """Read the seat's windows straight from Claude Code (no tokens). Runs only report them while
+        they talk to the API, so this keeps the meter fresh when the seat is idle or busy elsewhere."""
+        fn = getattr(self.adapter, "usage", None)
+        seat = self.seats.setdefault(seat_key, {"windows": {}})
+        if not fn or (not force and self._clock() - seat.get("polled_at", -1e12) < self.poll_min_s):
+            return
+        seat["polled_at"] = self._clock()
+        windows = await fn(self.known_seats.get(seat_key) or Seat(seat_key, None))
+        if not windows:
+            return
+        merged = dict(seat.get("windows") or {})
+        for name, w in windows.items():
+            old = merged.get(name) or {}
+            merged[name] = {**w, "status": "rejected" if old.get("status") == "rejected" and
+                            self.seat_paused(seat_key) else w["status"]}
+        seat["windows"] = merged
+        seat["updated_at"] = db.now()
+        seat["source"] = "poll"
+        await self._drain()
+
+    def _poll_soon(self, seat_key: str) -> None:
+        key = "poll:" + seat_key
+        if key in self._timers and not self._timers[key].done():
+            return
+        self._timers[key] = asyncio.create_task(self.poll_usage(seat_key))
+
+    async def meter_loop(self, interval_s: float = 300.0) -> None:
+        """Poll every known seat every few minutes. The app starts this at startup."""
+        while True:
+            for key in list(self.known_seats):
+                with contextlib.suppress(Exception):
+                    await self.poll_usage(key, force=True)
+            await self._sleep(interval_s)
 
     async def _pause_seat(self, seat_key: str, resets_at: float) -> None:
         """Rejected: pause every run on the seat, resume after resets_at (backoff and jitter)."""
@@ -687,6 +730,9 @@ class RunManager:
         self.live.pop((live.project_id, live.run_id), None)
         if reason == "handoff":
             await self._handoff_run(live)
+        elif live.lead and status == "failed" and self.lead_exit_hook:
+            self._timers["lead-exit:" + live.run_id] = asyncio.create_task(
+                self.lead_exit_hook(live.project_id, live.run_id, reason))
         await self._drain()
 
     async def _handoff_run(self, live: _Live) -> None:
@@ -813,7 +859,8 @@ class RunManager:
         for key, s in sorted(self.seats.items()):
             w = s.get("windows", {})
             out.append({"seat": key, "five_hour": w.get("five_hour"), "seven_day": w.get("seven_day"),
-                        "paused_until": s.get("paused_until"), "updated_at": s.get("updated_at")})
+                        "paused_until": s.get("paused_until"), "updated_at": s.get("updated_at"),
+                        "source": s.get("source")})
         return out
 
 

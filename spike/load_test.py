@@ -123,4 +123,5 @@ async def main() -> None:
     print(json.dumps(summary, indent=2, default=str))
 
 
-asyncio.run(main())
+if __name__ == "__main__":  # never on import (pytest collects spike/ otherwise)
+    asyncio.run(main())

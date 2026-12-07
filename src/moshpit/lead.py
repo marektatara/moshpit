@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from moshpit import db
+from moshpit import audit, db
 from moshpit.digest import approval_message, build_digest
 from moshpit.events import EventBus
 from moshpit.runs.manager import RunError, RunManager
@@ -33,6 +33,39 @@ class LeadAgent:
         self._senders: dict[str, asyncio.Task] = {}
         self._tasks: list[asyncio.Task] = []
         self._queue: asyncio.Queue | None = None
+        self._restarts: dict[str, list[float]] = defaultdict(list)
+        self.restart_base_s, self.restart_window_s, self.max_restarts = 10.0, 1800.0, 3
+
+    # crash restart ---------------------------------------------------------------------------
+
+    async def on_lead_exit(self, project_id: str, run_id: str, reason: str) -> bool:
+        """The lead run failed (crash, error). Start a fresh lead with a new digest, after a backoff.
+        At most `max_restarts` in `restart_window_s`; after that the human must start it."""
+        if not self.auto_start:
+            return False
+        now = self.clock()
+        recent = [t for t in self._restarts[project_id] if now - t < self.restart_window_s]
+        conn = db.connect(self.db_path)
+        try:
+            if len(recent) >= self.max_restarts:
+                audit.record(conn, project_id, "gave up restarting lead", "run", run_id,
+                             {"reason": reason, "restarts": len(recent)}, actor_type="moshpit", actor_id="moshpit")
+                conn.commit()
+                return False
+        finally:
+            conn.close()
+        self._restarts[project_id] = [*recent, now]
+        await asyncio.sleep(self.restart_base_s * 2 ** len(recent))
+        new_id, started = await self.ensure(project_id)
+        conn = db.connect(self.db_path)
+        try:
+            audit.record(conn, project_id, "restarted lead", "run", new_id,
+                         {"after": run_id, "reason": reason, "started": started},
+                         actor_type="moshpit", actor_id="moshpit")
+            conn.commit()
+        finally:
+            conn.close()
+        return started
 
     # digest and start ------------------------------------------------------------------------
 
@@ -73,7 +106,7 @@ class LeadAgent:
     async def _listen(self, q: asyncio.Queue) -> None:
         while True:
             ev = await q.get()
-            if ev.get("kind") == "approval" and ev.get("event") == "created" and ev.get("mode") == "lead" \
+            if ev.get("kind") == "approval" and ev.get("event") in ("created", "moved") and ev.get("mode") == "lead" \
                     and ev.get("status") == "open":
                 with contextlib.suppress(Exception):  # one bad event must not stop the listener
                     await self.on_lead_approval(ev["project_id"], ev["approval_id"])

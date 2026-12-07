@@ -27,4 +27,5 @@ async def main() -> None:
     await probe("ENABLE_CLAUDEAI_MCP_SERVERS=false", env={"ENABLE_CLAUDEAI_MCP_SERVERS": "false"})
 
 
-asyncio.run(main())
+if __name__ == "__main__":  # never on import (pytest collects spike/ otherwise)
+    asyncio.run(main())

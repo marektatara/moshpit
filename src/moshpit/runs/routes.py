@@ -1,5 +1,6 @@
 """Run API under /v1. Handlers are async so they run in the same loop as the run manager."""
 
+import asyncio
 from pathlib import Path
 
 from fastapi import APIRouter, FastAPI, Request
@@ -90,15 +91,17 @@ async def meter(request: Request):
 
 
 def install(app: FastAPI, adapter=None, gate=None, data_dir: Path | None = None, lead_auto: bool = False,
-            **manager_kw) -> RunManager:
+            meter_poll_s: float | None = None, **manager_kw) -> RunManager:
     """Add the run routes. `gate` is a GateClient (default: app.state.gate_client, the real gate engine).
-    `lead_auto`: start the lead agent on demand when an approval goes to the lead."""
+    `lead_auto`: start the lead agent on demand when an approval goes to the lead.
+    `meter_poll_s`: poll the seat windows at each run start and every this many seconds."""
     mgr = RunManager(app.state.db_path, app.state.bus, adapter or ClaudeAdapter(),
                      gate or getattr(app.state, "gate_client", None) or UnwiredGate(),
-                     data_dir or Path.home() / ".moshpit", **manager_kw)
+                     data_dir or Path.home() / ".moshpit", poll_on_start=bool(meter_poll_s), **manager_kw)
     app.state.runs = mgr
     app.state.lead = lead = LeadAgent(lambda: app.state.runs, app.state.db_path, app.state.bus,
                                       auto_start=lead_auto)
+    mgr.lead_exit_hook = lead.on_lead_exit
     mgr.recover()
 
     @app.exception_handler(RunError)
@@ -107,6 +110,17 @@ def install(app: FastAPI, adapter=None, gate=None, data_dir: Path | None = None,
                             status_code=e.status)
 
     app.router.on_startup.append(lead.start)
+    if meter_poll_s:
+        async def start_meter() -> None:
+            app.state.meter_task = asyncio.create_task(app.state.runs.meter_loop(meter_poll_s))
+
+        async def stop_meter() -> None:
+            task = getattr(app.state, "meter_task", None)
+            if task:
+                task.cancel()
+
+        app.router.on_startup.append(start_meter)
+        app.router.on_shutdown.append(stop_meter)
     app.router.on_shutdown.append(lead.stop)
     async def stop_runs() -> None:
         await app.state.runs.stop_all()

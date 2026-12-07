@@ -183,6 +183,28 @@ def test_edit_outside_worktree_denied_and_remember(tmp_path):
     assert isinstance(first, PermissionResultAllow) and isinstance(second, PermissionResultAllow)
 
 
+def test_allowed_edit_tools_still_get_the_path_check(tmp_path):
+    """The SDK auto-approves tools in allowed_tools before can_use_tool runs. Edit tools must not be
+    passed there, so the worktree path check always runs; the allow list is applied in the callback."""
+    sdk = FakeSDK()
+    a = ClaudeAdapter(sdk)
+
+    async def go():
+        h = await a.start(spec(tmp_path, allowed_tools=["Read", "Write", "Edit(*.py)"]))
+        await collect(a, h)
+        c = sdk.clients[0]
+        outside = await c.call_tool_gate("Write", {"file_path": "/etc/passwd"})
+        inside_ = await c.call_tool_gate("Write", {"file_path": str(tmp_path / "x.py")})
+        await a.stop(h)
+        return c.options, outside, inside_
+
+    o, outside, inside_ = asyncio.run(go())
+    assert "Read" in o.allowed_tools
+    assert not any(t.split("(")[0] in ("Write", "Edit") for t in o.allowed_tools)
+    assert isinstance(outside, PermissionResultDeny)
+    assert isinstance(inside_, PermissionResultAllow)
+
+
 def test_ask_user_question_and_exit_plan_mode(tmp_path):
     sdk = FakeSDK()
     a = ClaudeAdapter(sdk)

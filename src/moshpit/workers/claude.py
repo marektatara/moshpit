@@ -10,7 +10,9 @@ import fnmatch
 import json
 import os
 import shutil
+import tempfile
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping
 
@@ -121,6 +123,29 @@ def rate_limit_data(info: Any) -> dict:
     return {"status": status, "resets_at": resets_at, "utilization": util, "windows": windows}
 
 
+def usage_windows(resp: Any) -> dict | None:
+    """The 5-hour and weekly windows from a `get_usage` control response, in the same shape as
+    rate_limit_data()["windows"]: utilization 0..1, resets_at in epoch seconds."""
+    limits = (resp or {}).get("rate_limits") if isinstance(resp, dict) else None
+    if not limits:
+        return None
+    out = {}
+    for name in ("five_hour", "seven_day"):
+        w = limits.get(name)
+        if not w:
+            continue
+        pct = w.get("utilization_precise", w.get("utilization"))
+        util = pct / 100 if pct is not None else None
+        resets = w.get("resets_at")
+        try:
+            resets = datetime.fromisoformat(resets).timestamp() if isinstance(resets, str) else resets
+        except ValueError:
+            resets = None
+        out[name] = {"utilization": util, "resets_at": resets,
+                     "status": "rejected" if (w.get("locked_reason") or (util or 0) >= 1) else "allowed"}
+    return out or None
+
+
 # Adapter -------------------------------------------------------------------------------------
 
 class _Session:
@@ -168,6 +193,26 @@ class ClaudeAdapter:
             return AuthStatus(False, None, (err or out).decode()[:200])
         return AuthStatus(bool(data.get("loggedIn")), data.get("authMethod"), data.get("subscriptionType") or "")
 
+    async def usage(self, seat: Seat | None, timeout_s: float = 30.0) -> dict | None:
+        """Seat windows without spending tokens: start a bare session and send the CLI's
+        `get_usage` control request (not in the SDK's public API). None when it fails."""
+        opts = ClaudeAgentOptions(cwd=tempfile.gettempdir(), model="haiku", strict_mcp_config=True,
+                                  setting_sources=[], env=clean_env({}, seat), max_turns=1)
+        client = self._factory(opts)
+        try:
+            async with scrubbed_process_env(seat):
+                await asyncio.wait_for(client.connect(), timeout_s)
+            if hasattr(client, "get_usage"):
+                resp = await asyncio.wait_for(client.get_usage(), timeout_s)
+            else:
+                resp = await asyncio.wait_for(client._query._send_control_request({"subtype": "get_usage"}), timeout_s)
+            return usage_windows(resp)
+        except Exception:
+            return None
+        finally:
+            with contextlib.suppress(Exception):
+                await client.disconnect()
+
     # options ---------------------------------------------------------------------------------
 
     def build_options(self, sess: _Session, resume: str | None = None) -> ClaudeAgentOptions:
@@ -188,7 +233,9 @@ class ClaudeAdapter:
             strict_mcp_config=True,
             setting_sources=[],
             permission_mode="plan" if spec.mode == "plan" else "default",  # not acceptEdits: it auto-allows some Bash and skips the gate
-            allowed_tools=[*spec.allowed_tools, *moshpit_tools],
+            # Edit tools stay out: the SDK would approve them before can_use_tool checks the path.
+            # The callback applies the role's allow list for them instead.
+            allowed_tools=[*(t for t in spec.allowed_tools if t.split("(")[0] not in EDIT_TOOLS), *moshpit_tools],
             disallowed_tools=list(spec.disallowed_tools),
             can_use_tool=lambda tool, tool_input, ctx: self._can_use_tool(sess, tool, tool_input),
             hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[keepalive])]},
