@@ -1,0 +1,19 @@
+[project]
+name = "moshpit"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Marek S. Tatara", email = "marek.tatara@dac.digital" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "claude-agent-sdk>=0.2.190",
+]
+
+[project.scripts]
+moshpit = "moshpit:main"
+
+[build-system]
+requires = ["uv_build>=0.11.17,<0.12.0"]
+build-backend = "uv_build"
