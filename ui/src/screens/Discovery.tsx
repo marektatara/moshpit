@@ -156,7 +156,7 @@ export default function Discovery() {
                 const me = msg.from === 'human'
                 return (
                   <div key={msg.id} className={`msg ${me ? 'me' : ''}`}>
-                    {!me && <Avatar spec={specFor(role, ag)} size={40} state={ag ? stateOf(ag.status, ag.started_at) : undefined} />}
+                    {!me && <Avatar spec={specFor(role, ag)} size={40} state={ag ? stateOf(ag.status, ag.started_at, ag.step) : undefined} />}
                     <div>
                       <div className="who">{me ? 'You' : <>{ag?.stage_name ?? msg.role ?? 'Agent'}{role && <RoleTag role={role} />}</>}<span style={{ fontWeight: 400 }}>{ago(msg.ts)}</span></div>
                       <div className="bub">{msg.type === 'question' && msg.questions?.length ? msg.questions.map((q, i) => <div key={i}>{q.text}</div>) : msg.text}{msg.attachment && <div className="plain" style={{ marginTop: 4 }}>Attached: {msg.attachment.name}</div>}</div>

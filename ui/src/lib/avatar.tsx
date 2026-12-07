@@ -89,9 +89,11 @@ export function RoleTag({ role, label, bare }: { role?: Pick<Role, 'id' | 'label
 }
 
 /** Agent run status (db) to the avatar state. An agent that never ran has status 'done' in the
- *  database; pass its started_at so it shows as idle (no pin), not as finished. */
-export function stateOf(status?: string, startedAt?: string | null): AvatarState | undefined {
+ *  database; pass its started_at so it shows as idle (no pin), not as finished. A live run between
+ *  turns has status 'waiting' with step 'idle': it waits for a message, not for an approval, so it is idle too. */
+export function stateOf(status?: string, startedAt?: string | null, step?: string | null): AvatarState | undefined {
   if (status === 'done' && !startedAt) return undefined
+  if (status === 'waiting' && step === 'idle') return undefined
   switch (status) {
     case 'running': case 'starting': return 'working'
     case 'waiting': return 'waiting'

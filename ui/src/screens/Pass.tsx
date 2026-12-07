@@ -49,7 +49,7 @@ export function PassCard({ a, d, pid, onDone, readOnly }: { a: Approval; d: Proj
       <div className="strip"><span className="hole" /><Icon name={info.icon} /><span className="vt" title={info.fun}>{info.plain}</span><span className="hole" /></div>
       <div className="body">
         <div className="top2">
-          {agent && <Avatar spec={specFor(role, agent)} size={28} state={stateOf(agent.status, agent.started_at)} />}
+          {agent && <Avatar spec={specFor(role, agent)} size={28} state={stateOf(agent.status, agent.started_at, agent.step)} />}
           {agent && <span>{agent.stage_name}</span>}
           {role && <RoleTag role={role} />}
           <span title={info.plain}>{info.fun}</span>
