@@ -106,6 +106,16 @@ export interface Approval {
   payload: Record<string, any>; configured_mode: string; mode: string; status: string; decided_by?: string | null
   decider_kind?: string | null; decision_note?: string | null; escalated: number; answer?: unknown; created_at: string; decided_at?: string | null
 }
+export interface Decision {
+  id: string; question: string; answer: string; kind?: string; asked_by?: string; by?: string; approval_id?: string | null
+  context?: string; replaced_by?: string | null; replaces?: string | null; note?: string; lead?: boolean
+}
+export interface Inbox { questions: Approval[]; proposals: Approval[]; decisions: Decision[]; open: number; blocking: number }
+export interface AdvisorTrigger { key: string; kind: string; reason: string; run_id?: string | null; fired_at: string }
+export interface AdvisorState {
+  run_id: string | null; triggers: AdvisorTrigger[]; proposals: (Approval & { applied?: boolean })[]
+  spend: { used_usd: number; budget_usd: number; ratio: number }
+}
 export interface AuditEvent { id: number; ts: string; actor_type: string; actor_id: string; action: string; object_type: string; object_id: string; detail: Record<string, any> }
 
 export interface RunSummary { id: string; agent_id: string; status: string; state?: string; mode?: string; context_used?: number | null; started_at?: string; ended_at?: string | null; position?: number; exit_reason?: string | null }
@@ -162,7 +172,14 @@ export const api = {
   meter: () => get<{ seats: MeterSeat[] }>('/v1/usage/meter'),
   queue: () => get<{ cap: number; running: number }>('/v1/queue'),
 
-  approvals: (pid: string, status?: string) => get<{ items: Approval[] }>(`${P(pid)}/approvals${q({ status })}`),
+  approvals: (pid: string, status?: string, inbox?: boolean) =>
+    get<{ items: Approval[] }>(`${P(pid)}/approvals${q({ status, inbox: inbox === undefined ? undefined : String(inbox) })}`),
+  inbox: (pid: string) => get<Inbox>(`${P(pid)}/inbox`),
+  decisions: (pid: string) => get<{ items: Decision[] }>(`${P(pid)}/decisions`),
+  overrideDecision: (pid: string, did: string, answer: string, note?: string) =>
+    post<unknown>(`${P(pid)}/decisions/${encodeURIComponent(did)}/override`, { answer, note: note || '' }),
+  advisor: (pid: string) => get<AdvisorState>(`${P(pid)}/advisor`),
+  askAdvisor: (pid: string, note?: string) => post<unknown>(`${P(pid)}/advisor`, { note: note || '' }),
   decide: (pid: string, aid: string, outcome: 'approve' | 'reject' | 'answer', note?: string, answer?: unknown) =>
     post<Approval>(`${P(pid)}/approvals/${aid}/decide`, { outcome, note, answer }),
   reverse: (pid: string, aid: string, note?: string) => post<Approval>(`${P(pid)}/approvals/${aid}/reverse`, { note }),

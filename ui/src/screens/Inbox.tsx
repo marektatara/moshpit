@@ -1,0 +1,215 @@
+import { useState } from 'react'
+import { Navigate } from 'react-router-dom'
+import { api, type Approval, type Decision, type ProjectDetail } from '../api'
+import { Avatar, Icon, RoleTag, specFor, stateOf } from '../lib/avatar'
+import { useAsync } from '../hooks'
+import { useProject } from '../Shell'
+import { Empty, ErrorBox, Guard, NoteDialog, PageHead, ago, useAction } from '../ui'
+
+const KIND: Record<string, string> = { change: 'Change', add: 'Add', cut: 'Cut', pivot: 'Pivot' }
+
+function Who({ a, d }: { a: Approval; d: ProjectDetail | null }) {
+  const agent = d?.agents.find((x) => x.id === a.agent_id)
+  const role = d?.roles.find((r) => r.id === (agent?.role_id || a.payload?.role))
+  if (!agent) return null
+  return (
+    <>
+      <Avatar spec={specFor(role, agent)} size={28} state={stateOf(agent.status, agent.started_at, agent.step)} />
+      <span>{agent.stage_name}</span>
+      {role && <RoleTag role={role} />}
+    </>
+  )
+}
+
+function QuestionCard({ a, d, pid, onDone }: { a: Approval; d: ProjectDetail | null; pid: string; onDone: () => void }) {
+  const p = a.payload || {}
+  const opts: string[] = Array.isArray(p.options) ? p.options.map(String) : []
+  const rec = p.recommendation ? String(p.recommendation) : ''
+  const open = a.status === 'open'
+  const blocking = !!p.blocking
+  const act = useAction()
+  const [answer, setAnswer] = useState('')
+  const [dlg, setDlg] = useState(false)
+  const go = async (fn: () => Promise<unknown>) => { await act.run(fn); onDone() }
+  return (
+    <article className={`pass ${open ? '' : 'done'} ${blocking && open ? 'g-pyro' : 'g-mic'}`} aria-label={`Question: ${p.question || a.title}`}>
+      <div className="strip"><span className="hole" /><Icon name={blocking && open ? 'hourglass' : 'mic'} /><span className="vt">{blocking && open ? 'Blocking' : 'Question'}</span><span className="hole" /></div>
+      <div className="body">
+        <div className="top2"><Who a={a} d={d} /><span className="age">{open ? ago(a.created_at) : ago(a.decided_at)}</span></div>
+        {blocking && open && <p className="detail" style={{ color: 'var(--danger)', fontWeight: 700, margin: '6px 0 0' }}>The agent's task is paused until you answer.</p>}
+        <div className="t">{String(p.question || a.title)}</div>
+        {p.context && <p className="detail">{String(p.context)}</p>}
+        {rec && (
+          <p className="detail">Agent suggests: <b>{rec}</b>{open && <> <button className="btn btn-no btn-sm" onClick={() => setAnswer(rec)}>Use this</button></>}</p>
+        )}
+        {!open && (
+          <div className="row wrap">
+            <span className={`verdict ${a.status}`}><Icon name={a.status === 'rejected' || a.status === 'expired' ? 'x' : 'check'} />{a.status}</span>
+            <span className="detail" style={{ margin: 0 }}>
+              by {a.decider_kind === 'human' ? 'you' : a.decider_kind || 'moshpit'}
+              {a.decision_note ? `. Why: ${a.decision_note}` : a.answer ? `. Answer: ${typeof a.answer === 'string' ? a.answer : JSON.stringify(a.answer)}` : ''}
+            </span>
+          </div>
+        )}
+        {open && (
+          <>
+            <div className="stack" style={{ marginBottom: 8 }}>
+              {opts.length > 0 && <div className="row wrap">{opts.map((o) => <button key={o} className={`btn btn-sm ${answer === o ? 'btn-go' : 'btn-no'}`} aria-pressed={answer === o} onClick={() => setAnswer(o)}>{o}{o === rec ? ' (suggested)' : ''}</button>)}</div>}
+              <textarea value={answer} onChange={(e) => setAnswer(e.target.value)} placeholder="Your answer" rows={2} aria-label="Your answer" style={{ background: 'var(--card-2)', color: 'var(--card-text)' }} />
+            </div>
+            <div className="acts">
+              <button className="btn btn-go" disabled={act.busy || !answer.trim()} onClick={() => go(() => api.decide(pid, a.id, 'answer', undefined, answer.trim()))}><Icon name="send" />Answer</button>
+              <button className="btn btn-no" disabled={act.busy} onClick={() => setDlg(true)}><Icon name="x" />Reject</button>
+            </div>
+          </>
+        )}
+        {act.error && <ErrorBox error={act.error} />}
+      </div>
+      {dlg && <NoteDialog title="Reject this question" text="The agent gets your note. Say why it does not need an answer." ok="Reject" required onCancel={() => setDlg(false)} onOk={(n) => { setDlg(false); go(() => api.decide(pid, a.id, 'reject', n)) }} />}
+    </article>
+  )
+}
+
+function Changes({ v }: { v: unknown }) {
+  if (!v || (Array.isArray(v) && !v.length)) return null
+  const items = Array.isArray(v) ? v : [v]
+  const txt = (x: unknown) => (typeof x === 'string' ? x : JSON.stringify(x))
+  return <ul className="detail" style={{ margin: '0 0 8px', paddingLeft: 18 }}>{items.map((x, i) => <li key={i}>{txt(x)}</li>)}</ul>
+}
+
+function ProposalCard({ a, d, pid, onDone, applied }: { a: Approval; d: ProjectDetail | null; pid: string; onDone: () => void; applied?: boolean }) {
+  const p = a.payload || {}
+  const open = a.status === 'open'
+  const act = useAction()
+  const [dlg, setDlg] = useState<null | 'approve' | 'reject'>(null)
+  const go = async (fn: () => Promise<unknown>) => { await act.run(fn); onDone() }
+  const eff: [string, string, unknown][] = [['Goal', 'target', p.effect_goal], ['Cost', 'coins', p.effect_cost], ['Risk', 'flame', p.effect_risk]]
+  return (
+    <article className={`pass ${open ? '' : 'done'} g-pass`} aria-label={`Proposal: ${p.title || a.title}`}>
+      <div className="strip"><span className="hole" /><Icon name="scroll" /><span className="vt">Proposal</span><span className="hole" /></div>
+      <div className="body">
+        <div className="top2">
+          <Who a={a} d={d} />
+          <span className="rl" style={{ ['--c' as string]: 'var(--cyan)' }}>{KIND[p.kind] || p.kind || 'Change'}</span>
+          <span className="age">{open ? ago(a.created_at) : ago(a.decided_at)}</span>
+        </div>
+        <div className="t">{String(p.title || a.title)}</div>
+        {p.why && <p className="detail">{String(p.why)}</p>}
+        <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 12px', margin: '0 0 8px', fontSize: 13 }}>
+          {eff.map(([k, ic, v]) => (
+            <div key={k} style={{ display: 'contents' }}>
+              <span className="plain" style={{ color: 'var(--card-text-2)', display: 'flex', alignItems: 'center', gap: 6 }}><Icon name={ic} />{k}</span>
+              <span>{v ? String(v) : 'Not given'}</span>
+            </div>
+          ))}
+        </div>
+        <Changes v={p.changes} />
+        {!open && (
+          <div className="row wrap">
+            <span className={`verdict ${a.status}`}><Icon name={a.status === 'rejected' || a.status === 'expired' ? 'x' : 'check'} />{a.status}</span>
+            {a.status === 'approved' && applied !== undefined && <span className="rl" style={{ ['--c' as string]: applied ? 'var(--acid)' : 'var(--amber)' }}>{applied ? 'Applied' : 'Not applied yet'}</span>}
+            <span className="detail" style={{ margin: 0 }}>by {a.decider_kind === 'human' ? 'you' : a.decider_kind || 'moshpit'}{a.decision_note ? `. Why: ${a.decision_note}` : ''}</span>
+          </div>
+        )}
+        {open && (
+          <div className="acts">
+            <button className="btn btn-go" disabled={act.busy} onClick={() => setDlg('approve')}><Icon name="check" />Approve</button>
+            <button className="btn btn-no" disabled={act.busy} onClick={() => setDlg('reject')}><Icon name="x" />Reject</button>
+          </div>
+        )}
+        {act.error && <ErrorBox error={act.error} />}
+      </div>
+      {dlg === 'approve' && <NoteDialog title="Approve this proposal" text="Add a note if you want. It goes in the record." ok="Approve" onCancel={() => setDlg(null)} onOk={(n) => { setDlg(null); go(() => api.decide(pid, a.id, 'approve', n || undefined)) }} />}
+      {dlg === 'reject' && <NoteDialog title="Reject this proposal" text="Say why. The advisor reads your note." ok="Reject" required onCancel={() => setDlg(null)} onOk={(n) => { setDlg(null); go(() => api.decide(pid, a.id, 'reject', n)) }} />}
+    </article>
+  )
+}
+
+function DecisionRow({ x, pid, onDone }: { x: Decision; pid: string; onDone: () => void }) {
+  const act = useAction()
+  const [edit, setEdit] = useState(false)
+  const [answer, setAnswer] = useState('')
+  const [note, setNote] = useState('')
+  const replaced = !!x.replaced_by
+  const save = async () => { const r = await act.run(() => api.overrideDecision(pid, x.id, answer.trim(), note.trim())); if (r !== undefined) { setEdit(false); setAnswer(''); setNote(''); onDone() } }
+  return (
+    <div className="card" style={replaced ? { opacity: .7 } : undefined}>
+      <div className="row wrap">
+        <span className="rl" style={{ ['--c' as string]: 'var(--gold)' }}>{x.id}</span>
+        <span className="rl" style={{ ['--c' as string]: x.lead ? 'var(--violet)' : 'var(--acid)' }}>{x.lead ? 'Decided by the lead' : 'Decided by you'}</span>
+        {replaced && <span className="plain">Replaced by {x.replaced_by}</span>}
+        {x.replaces && <span className="plain">Replaces {x.replaces}</span>}
+        <span className="grow" />
+        {!replaced && !edit && <button className="btn btn-line btn-sm" onClick={() => setEdit(true)}><Icon name="shuffle" />Override</button>}
+      </div>
+      <div style={{ fontWeight: 700, margin: '8px 0 4px' }}>{x.question}</div>
+      <div><span className="plain">Answer</span> {x.answer}</div>
+      {x.context && <p style={{ color: 'var(--text-2)', fontSize: 13, margin: '4px 0 0' }}>{x.context}</p>}
+      {x.note && <p style={{ color: 'var(--text-2)', fontSize: 13, margin: '4px 0 0' }}>Note: {x.note}</p>}
+      {edit && (
+        <div className="stack" style={{ marginTop: 10 }}>
+          <div className="field" style={{ marginBottom: 0 }}><label htmlFor={`ov-${x.id}`}>New answer</label><textarea id={`ov-${x.id}`} rows={2} value={answer} onChange={(e) => setAnswer(e.target.value)} /></div>
+          <div className="field" style={{ marginBottom: 0 }}><label htmlFor={`ovn-${x.id}`}>Why (optional)</label><input id={`ovn-${x.id}`} value={note} onChange={(e) => setNote(e.target.value)} /></div>
+          <div className="row">
+            <button className="btn btn-go btn-sm" disabled={act.busy || !answer.trim()} onClick={save}><Icon name="check" />Replace answer</button>
+            <button className="btn btn-line btn-sm" onClick={() => setEdit(false)}>Cancel</button>
+          </div>
+          <span className="plain">The old answer stays in the file, marked as replaced.</span>
+        </div>
+      )}
+      {act.error && <ErrorBox error={act.error} />}
+    </div>
+  )
+}
+
+export default function Inbox() {
+  const { pid, detail, tick } = useProject()
+  const q = useAsync(() => api.inbox(pid!), [pid], tick)
+  const adv = useAsync(() => api.advisor(pid!), [pid], tick)
+  if (!pid) return <Navigate to="/" replace />
+  const data = q.data
+  const isOpen = (a: Approval) => a.status === 'open'
+  const qs = data?.questions ?? []
+  const blocking = qs.filter((a) => isOpen(a) && a.payload?.blocking)
+  const otherQ = qs.filter((a) => isOpen(a) && !a.payload?.blocking)
+  const props = (data?.proposals ?? []).filter(isOpen)
+  const doneAll = [...qs, ...(data?.proposals ?? [])].filter((a) => !isOpen(a))
+  const applied = (id: string) => adv.data?.proposals.find((x) => x.id === id)?.applied
+  const decisions = data?.decisions ?? []
+  const stack = (items: Approval[], isQ: boolean) => (
+    <div className="stack">{items.map((a) => isQ
+      ? <QuestionCard key={a.id} a={a} d={detail} pid={pid} onDone={q.reload} />
+      : <ProposalCard key={a.id} a={a} d={detail} pid={pid} onDone={q.reload} applied={applied(a.id)} />)}</div>
+  )
+  return (
+    <>
+      <PageHead title="PO inbox" sub="Setlist questions"><span className="plain">Product owner questions and proposals</span></PageHead>
+      <Guard loading={q.loading} error={q.error} what="the inbox">
+        <h2 className="sec">Blocking <small>{blocking.length}</small></h2>
+        {blocking.length === 0
+          ? <div className="note">No agent is waiting on you. A blocking question pauses the agent's task until you answer.</div>
+          : stack(blocking, true)}
+        <h2 className="sec">Questions <small>{otherQ.length}</small></h2>
+        {otherQ.length === 0
+          ? <Empty icon="mic" title="No open questions">When an agent has a business question that does not stop its work, it lands here.</Empty>
+          : stack(otherQ, true)}
+        <h2 className="sec">Proposals <small>{props.length}</small></h2>
+        {props.length === 0
+          ? <div className="note">No open proposals. The advisor sends one when the plan should change.</div>
+          : stack(props, false)}
+        <h2 className="sec">Decisions <small>{decisions.length}</small></h2>
+        {decisions.length === 0
+          ? <div className="note">Answers you give are written down here as D-1, D-2 and so on. You can replace an answer later.</div>
+          : <div className="stack">{decisions.map((x) => <DecisionRow key={x.id} x={x} pid={pid} onDone={q.reload} />)}</div>}
+        <details style={{ marginTop: 8 }}>
+          <summary className="sec" style={{ cursor: 'pointer', margin: '24px 0 10px', fontSize: 26 }}>Decided <small>{doneAll.length}</small></summary>
+          {doneAll.length === 0
+            ? <div className="note">Decided questions and proposals show here.</div>
+            : <div className="stack">{doneAll.map((a) => a.gate === 'proposal'
+                ? <ProposalCard key={a.id} a={a} d={detail} pid={pid} onDone={q.reload} applied={applied(a.id)} />
+                : <QuestionCard key={a.id} a={a} d={detail} pid={pid} onDone={q.reload} />)}</div>}
+        </details>
+      </Guard>
+    </>
+  )
+}

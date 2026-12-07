@@ -7,6 +7,7 @@ import Home from './screens/Home'
 import Wizard from './screens/Wizard'
 import ProjectHome from './screens/ProjectHome'
 import Approvals from './screens/Approvals'
+import Inbox from './screens/Inbox'
 import Discovery from './screens/Discovery'
 import DesignReview from './screens/DesignReview'
 import Runs, { RunView } from './screens/Runs'
@@ -27,6 +28,7 @@ createRoot(document.getElementById('root')!).render(
             <Route path="/new" element={<Wizard />} />
             <Route path="/p/:pid" element={<ProjectHome />} />
             <Route path="/p/:pid/approvals" element={<Approvals />} />
+            <Route path="/p/:pid/inbox" element={<Inbox />} />
             <Route path="/p/:pid/discovery" element={<Discovery />} />
             <Route path="/p/:pid/design" element={<DesignReview />} />
             <Route path="/p/:pid/crew" element={<Crew />} />

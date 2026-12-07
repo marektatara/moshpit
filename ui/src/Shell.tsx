@@ -86,6 +86,9 @@ export default function Shell() {
 
   const ctx = useMemo<ProjectCtx>(() => ({ pid, detail: detail.data, detailError: detail.error, reload: detail.reload, tick }), [pid, detail.data, detail.error, detail.reload, tick])
   const d = detail.data
+  const inboxQ = useAsync(() => (pid ? api.inbox(pid) : Promise.resolve(null)), [pid], tick)
+  const inboxCount = pid ? inboxQ.data?.open ?? 0 : 0
+  const inboxBlocking = pid ? inboxQ.data?.blocking ?? 0 : 0
   const approvalsCount = ov?.pending_approvals ?? 0
   const base = navPid ? `/p/${navPid}` : '/'
   const phaseName = d ? d.phases.find((p) => p.id === d.current_phase)?.name ?? d.current_phase : ov?.phase
@@ -93,6 +96,7 @@ export default function Shell() {
   const links: [string, string, string, string, string?][] = [
     ['', 'home', 'Home', 'Project home'],
     ['approvals', 'ticket', 'Approvals', 'Backstage passes'],
+    ['inbox', 'mic', 'PO inbox', 'Setlist questions'],
     ['discovery', 'msg', 'Discovery', 'Soundcheck'],
     ['design', 'image', 'Design', 'Album art'],
     ['crew', 'users', 'Crew', 'The band'],
@@ -129,6 +133,7 @@ export default function Shell() {
                 onClick={(e) => { if (!navPid) { e.preventDefault(); nav('/new') } }}>
                 <Icon name={icon} />{label}
                 {to === 'approvals' && approvalsCount > 0 && <span className="badge">{approvalsCount}</span>}
+                {to === 'inbox' && inboxCount > 0 && <span className="badge" aria-label={`${inboxCount} open${inboxBlocking ? `, ${inboxBlocking} blocking` : ''}`} title={inboxBlocking ? `${inboxBlocking} blocking an agent` : undefined}>{inboxCount}</span>}
               </NavLink>
             ))}
           </nav>
