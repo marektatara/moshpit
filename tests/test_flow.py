@@ -1,10 +1,10 @@
-"""Project flow: Intake, Design, Build. Real app, fake SDK client, scripted agents. No live sessions."""
+"""Project flow: Discovery, Design, Build. Real app, fake SDK client, scripted agents. No live sessions."""
 
 import struct
 
 import pytest
 
-from moshpit.flow import brief, render
+from moshpit.flow import discovery, render
 from moshpit.gates.errors import GateError
 from tests.flow_env import BAD_ADD, GOOD_ADD, MOCKUP, PLAN, Flow, builder, make_api, noop
 
@@ -23,7 +23,7 @@ def manual(tmp_path, repo, monkeypatch):
     client, f = make_api(tmp_path, repo, monkeypatch, auto_review=False)
     with client:
         f.ok(client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)}), 201)
-        f.sign_intake()
+        f.sign_discovery()
         f.approve_design()
         yield f
 
@@ -34,13 +34,13 @@ def png_size(path):
     return struct.unpack(">II", data[16:24])
 
 
-# Intake -------------------------------------------------------------------------------------
+# Discovery ----------------------------------------------------------------------------------
 
 def test_attachments_are_safe(flow, monkeypatch):
     def up(name, data=b"hello"):
-        return flow.post("/brief/material", params={"filename": name}, content=data)
+        return flow.post("/discovery/material", params={"filename": name}, content=data)
 
-    material = flow.repo / ".moshpit" / "brief" / "material"
+    material = flow.repo / ".moshpit" / "discovery" / "material"
     assert up("notes.md").json()["name"] == "notes.md"
     assert up("../../etc/passwd").json()["name"] == "passwd"          # base name only
     assert up("/abs/path/evil.sh").json()["name"] == "evil.sh"
@@ -54,87 +54,145 @@ def test_attachments_are_safe(flow, monkeypatch):
     r = up("..")
     assert r.status_code == 422 and r.json()["error"]["code"] == "BAD_FILE_NAME"
     assert up("a.txt", b"").json()["error"]["code"] == "EMPTY_FILE"
-    monkeypatch.setattr(brief, "MAX_ATTACHMENT", 100)
+    monkeypatch.setattr(discovery, "MAX_ATTACHMENT", 100)
     r = up("big.bin", b"x" * 101)
     assert r.status_code == 413 and r.json()["error"]["code"] == "FILE_TOO_LARGE"
     assert not (material / "big.bin").exists()
-    assert "Add brief material: notes.md" in flow.git("log", "--format=%s")
-    assert {m["name"] for m in flow.get("/brief").json()["material"]} >= {"notes.md", "passwd"}
+    assert "Add discovery material: notes.md" in flow.git("log", "--format=%s")
+    assert {m["name"] for m in flow.get("/discovery").json()["material"]} >= {"notes.md", "passwd"}
 
 
-def test_brief_sections_and_completeness(flow):
-    b = flow.get("/brief").json()
-    assert [s["section"] for s in b["sections"]] == [
-        "vision", "users", "scope", "non_goals", "constraints", "acceptance", "open_questions"]
-    assert b["required_complete"] == 0 and b["required_total"] == 5 and not b["signable"]
+def test_sections_of_both_documents_and_completeness(flow):
+    d = flow.get("/discovery").json()
+    assert d["stage"] == "not_started" and d["project_type"] == "generic" and d["estimate"] is None and d["verdict"] is None
+    assert [s["section"] for s in d["brief"]["sections"]] == [
+        "goal", "metric", "owner", "users", "scope", "out_of_scope", "acceptance", "requirements",
+        "prework", "assumptions", "open_decisions", "extras", "questions"]
+    assert [s["section"] for s in d["architecture"]["sections"]] == [
+        "current_state", "decisions", "risks", "roadmap", "costs"]
+    assert (d["brief"]["required_total"], d["brief"]["required_complete"]) == (8, 0)
+    assert (d["architecture"]["required_total"], d["architecture"]["required_complete"]) == (4, 0)
 
     async def analyst(client, text, tools):
-        await tools.brief_update("vision", "One search for every doc.", False)
+        await tools.brief_update("goal", "One search for every doc.", False)
         await tools.brief_update("users", "Developers first.", True)
-        await tools.brief_update("vision", None, True)                 # flag only
-        with pytest.raises(GateError, match="unknown brief section"):
+        await tools.brief_update("goal", None, True)                   # flag only
+        with pytest.raises(GateError, match="unknown section"):
             await tools.brief_update("nonsense", "x", True)
+        with pytest.raises(GateError, match="unknown section"):
+            await tools.brief_update("risks", "an architecture key", True)  # the other document
 
-    flow.script.on["analyst"] = analyst
-    flow.ok(flow.post("/intake/messages", {"text": "hi"}), 202)
-    b = flow.until(lambda: (x := flow.get("/brief").json())["required_complete"] == 2 and x, "two sections")
-    by = {s["section"]: s for s in b["sections"]}
-    assert by["vision"]["text"] == "One search for every doc." and by["vision"]["complete"]
-    assert by["users"]["complete"] and not by["scope"]["complete"] and b["signable"]
-    md = (flow.repo / ".moshpit/brief/brief.md").read_text()
-    assert "## Vision\n\nOne search for every doc." in md and "## Users" in md and "## Scope" not in md
-    assert {r["section"]: r["complete"] for r in flow.sql("SELECT * FROM brief_section")} == {"vision": 1, "users": 1}
-    # the human edits text and overrides the flag
-    r = flow.c.put(flow.p + "/brief/sections/scope", json={"text": "Wiki only.", "complete": True})
+    async def architect(client, text, tools):
+        await tools.architecture_update("decisions", "ADR-01: SQLite. Alternative: files.\n\n## Not a section heading\nstays inside", True)
+        with pytest.raises(GateError, match="unknown section"):
+            await tools.architecture_update("goal", "a brief key", True)
+
+    flow.script.on["analyst"], flow.script.on["architect"] = analyst, architect
+    r = flow.ok(flow.post("/discovery/messages", {"text": "hi"}), 202)
+    assert sorted(r["started"]) == ["analyst", "architect"]
+    d = flow.until(lambda: (x := flow.get("/discovery").json())["brief"]["required_complete"] == 2
+                   and x["architecture"]["required_complete"] == 1 and x, "sections written")
+    by = {s["section"]: s for s in d["brief"]["sections"]}
+    assert by["goal"]["text"] == "One search for every doc." and by["goal"]["complete"] and by["users"]["complete"]
+    assert d["stage"] == "working"
+    md = (flow.repo / ".moshpit/discovery/brief.md").read_text()
+    assert "## Goal\n\nOne search for every doc." in md and "## Users" in md and "## Scope" not in md
+    arch = (flow.repo / ".moshpit/discovery/architecture.md").read_text()
+    assert "## Decisions" in arch and "## Not a section heading" in arch
+    assert [s["text"] for s in d["architecture"]["sections"] if s["section"] == "decisions"][0].endswith("stays inside")
+    assert {r["section"]: (r["doc"], r["complete"]) for r in flow.sql("SELECT * FROM brief_section")} == {
+        "goal": ("brief", 1), "users": ("brief", 1), "decisions": ("architecture", 1)}
+    # the human edits text and overrides the flag, in either document
+    r = flow.c.put(flow.p + "/discovery/sections/scope", json={"text": "Wiki only.", "complete": True})
     assert r.status_code == 200 and {s["section"]: s["complete"] for s in r.json()["sections"]}["scope"]
-    assert flow.c.put(flow.p + "/brief/sections/zzz", json={"text": "x"}).status_code == 422
-    assert flow.c.put(flow.p + "/brief/sections/acceptance", json={"complete": True}).json()["error"]["code"] == "SECTION_EMPTY"
+    r = flow.c.put(flow.p + "/discovery/sections/roadmap", json={"text": "Phase 1: wiki.", "complete": True})
+    assert r.json()["doc"] == "architecture"
+    assert flow.c.put(flow.p + "/discovery/sections/zzz", json={"text": "x"}).status_code == 422
+    assert flow.c.put(flow.p + "/discovery/sections/metric", json={"complete": True}).json()["error"]["code"] == "SECTION_EMPTY"
+    assert "Update brief: Scope" in flow.git("log", "--format=%s") and "Update architecture: First roadmap" in flow.git("log", "--format=%s")
     events = [a["action"] for a in flow.get("/audit").json()["items"]]
-    assert events.count("updated brief section") >= 4
+    assert events.count("updated discovery section") >= 6
 
 
-def test_intake_chat_streams_and_keeps_history(flow):
-    async def analyst(client, text, tools):
+def test_discovery_chat_runs_both_agents_and_keeps_history(flow):
+    async def quiet(client, text, tools):
         pass
 
+    flow.script.on["analyst"] = flow.script.on["architect"] = quiet
+    r = flow.ok(flow.post("/discovery/messages", {"text": "Build a doc search."}), 202)
+    assert sorted(r["started"]) == ["analyst", "architect"]
+    assert r["run_ids"]["analyst"].startswith("A-02.") and r["run_ids"]["architect"].startswith("A-12.")
+    flow.until(lambda: all(flow.run_idle(i) for i in r["run_ids"].values()), "first turns")
+    firsts = {role: t for role, t in flow.script.calls}
+    assert "Build a doc search." in firsts["analyst"] and "Build a doc search." in firsts["architect"]
+    assert "Question bank for project type 'generic'" in firsts["analyst"] and "goal and request" in firsts["analyst"]
+    assert "existing systems" in firsts["architect"] and "goal and request" not in firsts["architect"]
+    # a message to one agent only goes to that agent's live run
+    r2 = flow.ok(flow.post("/discovery/messages", {"text": "Developers.", "to": "analyst"}), 202)
+    assert r2["started"] == [] and r2["run_ids"] == {"analyst": r["run_ids"]["analyst"]}
+    flow.until(lambda: len([c for c in flow.script.calls if c[0] == "analyst"]) == 2, "second analyst turn")
+    assert flow.script.calls[-1] == ("analyst", "Developers.")
+    assert len([c for c in flow.script.calls if c[0] == "architect"]) == 1
+    # to both: each live run gets it
+    flow.ok(flow.post("/discovery/messages", {"text": "Budget is small."}), 202)
+    flow.until(lambda: [c[1] for c in flow.script.calls].count("Budget is small.") == 2, "both got the message")
+    chat = flow.until(lambda: len((x := flow.get("/discovery/messages").json())["items"]) >= 7 and x, "history")
+    humans = [i for i in chat["items"] if i["from"] == "human"]
+    assert [i["text"] for i in humans] == ["Build a doc search.", "Developers.", "Budget is small."]
+    assert [i["to"] for i in humans] == ["both", "analyst", "both"]
+    agents = [i for i in chat["items"] if i["from"] == "agent"]
+    assert {(i["role"], i["agent_id"]) for i in agents} == {("analyst", "A-02"), ("architect", "A-12")}
+    assert flow.post("/discovery/messages", {"text": ""}).status_code == 422
+    assert flow.post("/discovery/messages", {"text": "x", "to": "lead"}).status_code == 422
+    assert flow.get("/discovery").json()["stage"] == "working"
+
+
+def test_discovery_ready_names_missing_sections(flow):
+    out = {}
+
+    async def analyst(client, text, tools):
+        await tools.brief_update("goal", "g", True)
+        try:
+            await tools.discovery_ready("done?")
+        except GateError as e:
+            out["error"] = e.message
+
     flow.script.on["analyst"] = analyst
-    r = flow.ok(flow.post("/intake/messages", {"text": "Build a doc search."}), 202)
-    assert r["started"] and r["run_id"].startswith("A-02.")
-    flow.until(lambda: flow.run_idle(r["run_id"]), "analyst turn")
-    assert "Build a doc search." in flow.script.calls[0][1]            # the first prompt carries the message
-    r2 = flow.ok(flow.post("/intake/messages", {"text": "Developers."}), 202)
-    assert not r2["started"] and r2["run_id"] == r["run_id"]
-    flow.until(lambda: len([c for c in flow.script.calls if c[0] == "analyst"]) == 2, "second turn")
-    assert flow.script.calls[1][1] == "Developers."
-    chat = flow.until(lambda: len((x := flow.get("/intake/messages").json())["items"]) >= 4 and x, "history")
-    froms = [i["from"] for i in chat["items"]]
-    assert froms.count("human") == 2 and froms.count("agent") >= 2
-    assert [i["text"] for i in chat["items"] if i["from"] == "human"] == ["Build a doc search.", "Developers."]
-    assert flow.post("/intake/messages", {"text": ""}).status_code == 422
+    flow.ok(flow.post("/discovery/messages", {"text": "hi", "to": "analyst"}), 202)
+    flow.until(lambda: "error" in out, "refused")
+    assert "metric" in out["error"] and "owner" in out["error"] and "goal" not in out["error"]
+    assert flow.get("/discovery").json()["ready"] == {"analyst": False, "architect": False}
 
 
-def test_sign_brief_opens_design(flow):
-    r = flow.post("/brief/sign")
-    assert r.status_code == 409 and r.json()["error"]["code"] == "BRIEF_EMPTY"
-    flow.c.put(flow.p + "/brief/sections/vision", json={"text": "Add numbers.", "complete": True})
-    res = flow.ok(flow.post("/brief/sign"), 201)
+def test_sign_discovery_opens_design(flow):
+    r = flow.post("/discovery/sign")
+    assert r.status_code == 409 and r.json()["error"]["code"] == "DISCOVERY_INCOMPLETE"
+    for key in ("goal", "metric", "owner", "users", "scope", "out_of_scope", "acceptance", "requirements"):
+        flow.c.put(flow.p + f"/discovery/sections/{key}", json={"text": f"{key} text", "complete": True})
+    for key in ("current_state", "decisions", "risks", "roadmap"):
+        flow.c.put(flow.p + f"/discovery/sections/{key}", json={"text": f"{key} text", "complete": True})
+    res = flow.ok(flow.post("/discovery/sign"), 201)         # signing early is allowed; the gate shows what was skipped
     a = res["approval"]
-    assert res["outcome"] == "pending" and a["gate"] == "phase" and a["payload"]["phase_id"] == "intake"
-    assert a["payload"]["incomplete"] == ["users", "scope", "constraints", "acceptance"]  # signing early is allowed
-    assert flow.phase() == {"intake": "at_gate", "design": "pending", "build": "pending"}
+    assert res["outcome"] == "pending" and a["gate"] == "phase" and a["title"] == "Sign the brief and architecture"
+    assert a["payload"]["phase_id"] == "discovery" and a["payload"]["skipped"] == ["challenge", "verdict"]
+    assert a["payload"]["verdict"] is None and {c["id"] for c in a["payload"]["checks"]} == CHECK_IDS
+    assert flow.post("/discovery/sign").json()["error"]["code"] == "GATE_OPEN"
+    assert flow.phase() == {"discovery": "at_gate", "design": "pending", "build": "pending"}
     flow.ok(flow.decide(a["id"]))
-    assert flow.phase() == {"intake": "done", "design": "active", "build": "pending"}
+    assert flow.phase() == {"discovery": "done", "design": "active", "build": "pending"}
     assert flow.get("").json()["current_phase"] == "design"
-    assert "Add numbers." in (flow.repo / ".moshpit/vision.md").read_text()
-    assert flow.post("/intake/messages", {"text": "late"}).json()["error"]["code"] == "WRONG_PHASE"
+    assert flow.post("/discovery/messages", {"text": "late"}).json()["error"]["code"] == "WRONG_PHASE"
+
+
+CHECK_IDS = {"goal_metric_owner", "must_tasks_complete", "task_size", "unknowns_handled", "out_of_scope", "extras_listed",
+             "owners_dates", "existing_system", "challenge_done", "verdict"}
 
 
 # Design -------------------------------------------------------------------------------------
 
 @pytest.fixture
 def design_flow(flow):
-    flow.c.put(flow.p + "/brief/sections/vision", json={"text": "Add numbers.", "complete": True})
-    flow.ok(flow.decide(flow.ok(flow.post("/brief/sign"), 201)["approval"]["id"]))
+    flow.sign_discovery()
     return flow
 
 
@@ -240,7 +298,7 @@ def test_approve_design_opens_build_and_marks_accepted(design_flow):
     assert f.phase()["design"] == "at_gate"
     assert f.get("/design").json()["accepted"] is None
     f.ok(f.decide(a["id"]))
-    assert f.phase() == {"intake": "done", "design": "done", "build": "active"}
+    assert f.phase() == {"discovery": "done", "design": "done", "build": "active"}
     d = f.get("/design").json()
     assert d["accepted"] == 2 and [v["accepted"] for v in d["versions"]] == [False, True]
     assert (f.repo / ".moshpit/design/accepted").read_text().strip() == "2"
@@ -251,7 +309,7 @@ def test_approve_design_opens_build_and_marks_accepted(design_flow):
 
 @pytest.fixture
 def build_flow(flow):
-    flow.sign_intake()
+    flow.sign_discovery()
     flow.approve_design()
     return flow
 
@@ -373,7 +431,7 @@ def test_failed_tests_send_the_task_back_then_stuck(tmp_path, repo, monkeypatch)
     client, f = make_api(tmp_path, repo, monkeypatch, max_test_failures=2)
     with client:
         f.ok(client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)}), 201)
-        f.sign_intake()
+        f.sign_discovery()
         f.approve_design()
         attempts = []
 
@@ -502,7 +560,7 @@ def test_merge_request_needs_passing_checks_and_eval(tmp_path, repo, monkeypatch
     client, f = make_api(tmp_path, repo, monkeypatch, eval_command="python3 evalcheck.py", auto_review=False)
     with client:
         f.ok(client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)}), 201)
-        f.sign_intake()
+        f.sign_discovery()
         f.approve_design()
         plan = {"milestones": [{"id": "M1", "name": "Core", "items": [
             {"id": "R-1", "title": "Hint", "spec": "1. hints work.", "tasks": [
@@ -578,6 +636,6 @@ def test_flow_events_reach_the_event_stream(flow):
             got.append(e)
 
     from moshpit.events import sse_format
-    brief.publish(Sink(), "demo", "brief", section="vision", complete=True)
-    assert sse_format(got[0]).startswith("event: brief\n")
+    discovery.publish(Sink(), "demo", "discovery", stage="working", section="goal", doc="brief")
+    assert sse_format(got[0]).startswith("event: discovery\n")
     assert sse_format({"project_id": "demo", "run_id": None, "kind": "agent", "agent_id": "A-02"}).startswith("event: agent")

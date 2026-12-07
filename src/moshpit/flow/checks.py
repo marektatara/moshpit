@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 
 from moshpit import audit, db
-from moshpit.flow.brief import publish
+from moshpit.flow.discovery import publish
 from moshpit.flow.gitio import head
 from moshpit.gates.errors import GateError
 

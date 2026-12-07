@@ -1,0 +1,276 @@
+# Question bank for Discovery, per project type. Generic wording; edit it for your team.
+# The analyst and the architect get the groups of their role for the project type in their first prompt.
+types:
+- id: generic
+  name: Generic software project
+  description: A normal build with a clear request and no special risk profile.
+  analyst:
+  - group: goal and request
+    questions: &id001
+    - What exactly was asked for, in the requester's own words?
+    - What business goal sits behind the request, and does the request really serve it?
+  - group: metric
+    questions: &id010
+    - Which number tells us in six months that this worked, and what is it today?
+    - What value of that number counts as success, and who measures it?
+  - group: owner
+    questions: &id002
+    - Who decides on the human side, and who can stand in for them?
+    - How fast can that person answer questions, in days?
+  - group: users
+    questions: &id003
+    - Who uses the result, and how many of them are there?
+    - What are the three main jobs each user group wants done?
+  - group: scope and phases
+    questions: &id004
+    - What is the smallest first phase that can be measured on its own?
+    - What must wait for a later phase, and what is clearly out of scope?
+  - group: acceptance
+    questions: &id013
+    - Which checks must pass before the human accepts the work? Give numbers.
+    - Who runs those checks, and on which data or situations?
+  - group: pre-work
+    questions: &id011
+    - What must the human side deliver first (data, access, people, decisions)?
+    - 'For each item: who owns it and by which date?'
+  architect:
+  - group: existing systems
+    questions: &id005
+    - Which systems exist today that touch this work, and could one of them be extended instead of building new?
+    - Which parts could be reused or generalised?
+  - group: data
+    questions: &id012
+    - Where does the data come from, how much is there, and who owns it?
+    - How is the data kept correct over time?
+  - group: access
+    questions: &id006
+    - Which accounts, networks and tools does the crew need, and who grants them?
+    - How long does it take to get each access?
+  - group: quality targets
+    questions: &id014
+    - Which targets apply for speed, availability and correctness?
+    - How is each target measured?
+  - group: cost
+    questions: &id007
+    - Which running costs exist (hosting, model usage per month, licences, hardware)?
+    - What monthly budget is acceptable?
+  - group: privacy
+    questions: &id008
+    - Which data is personal or secret, and who may see it?
+    - Which rules or contracts apply to storing and sending it?
+  - group: deployment
+    questions: &id009
+    - Where does it run (cloud, own servers, device), and who operates it?
+    - How are releases made and rolled back?
+- id: ai
+  name: AI or machine learning project
+  description: A model is trained or evaluated on the team's data; data readiness drives the plan.
+  analyst:
+  - group: goal and request
+    questions: *id001
+  - group: metric
+    questions:
+    - Which model metric matters (precision, recall, error) and what is the baseline to beat?
+    - Which business number should move because of that metric?
+  - group: owner
+    questions: *id002
+  - group: users
+    questions: *id003
+  - group: scope and phases
+    questions: *id004
+  - group: acceptance
+    questions:
+    - Is a frozen test set agreed and kept apart from training data before any model work starts?
+    - Who labelled the test set and how was its quality checked?
+  - group: pre-work
+    questions:
+    - Who delivers the data, how much, in which format, and by which date?
+    - Who labels the data, how many items per week, and with which written rules?
+  architect:
+  - group: existing systems
+    questions: *id005
+  - group: data
+    questions:
+    - 'Is the data ready: complete, current, free of leaks and representative of real use?'
+    - How many labelled examples exist per class, and is the labelling consistent between people?
+    - Which data cannot be used for training, and why?
+  - group: access
+    questions: *id006
+  - group: quality targets
+    questions:
+    - What is the minimum model quality for phase 1, measured on the frozen test set?
+    - How is drift detected after release?
+  - group: cost
+    questions: *id007
+  - group: privacy
+    questions: *id008
+  - group: deployment
+    questions: *id009
+- id: llm
+  name: LLM-based feature
+  description: A feature built on a large language model; quality target, usage cost and hosting choice come first.
+  analyst:
+  - group: goal and request
+    questions: *id001
+  - group: metric
+    questions: *id010
+  - group: owner
+    questions: *id002
+  - group: users
+    questions: *id003
+  - group: scope and phases
+    questions: *id004
+  - group: acceptance
+    questions:
+    - Which test questions with expected answers define acceptance, and who wrote them?
+  - group: pre-work
+    questions: *id011
+  architect:
+  - group: existing systems
+    questions: *id005
+  - group: data
+    questions: *id012
+  - group: access
+    questions: *id006
+  - group: quality targets
+    questions:
+    - What quality target must the answers meet, and how is it scored (rubric, test questions, human review)?
+    - What response time is acceptable?
+  - group: cost
+    questions:
+    - What is the expected number of requests per month and the model cost per request?
+    - What monthly usage cost is the limit, and what happens when it is reached?
+  - group: privacy
+    questions:
+    - Which inputs may be sent to an outside model provider, and which may not?
+    - Are prompts and answers stored, and for how long?
+  - group: deployment
+    questions:
+    - Cloud model or on-premise model, and why? Which rules force the choice?
+    - What is the fallback when the model service is down?
+- id: integration
+  name: Integration with existing systems
+  description: New code that connects to systems that already run; their code and contracts are the main risk.
+  analyst:
+  - group: goal and request
+    questions: *id001
+  - group: metric
+    questions: *id010
+  - group: owner
+    questions: *id002
+  - group: users
+    questions: *id003
+  - group: scope and phases
+    questions:
+    - Which interfaces need a gating proof of concept before the plan can be trusted?
+    - Which phase 1 slice proves the integration end to end?
+  - group: acceptance
+    questions: *id013
+  - group: pre-work
+    questions: *id011
+  architect:
+  - group: existing systems
+    questions:
+    - Is the code of the existing systems available for review, and who explains it?
+    - Which parts are undocumented or owned by a third party?
+  - group: data
+    questions:
+    - What are the input and output contracts of each interface (fields, formats, error cases, limits)?
+    - Who owns each contract and can change it?
+  - group: access
+    questions:
+    - Is there a test environment for every connected system, with test data?
+    - Who grants access, and how long does it take?
+  - group: quality targets
+    questions:
+    - What throughput and error rate must the integration reach, and how is it tested?
+  - group: cost
+    questions: *id007
+  - group: privacy
+    questions: *id008
+  - group: deployment
+    questions: *id009
+- id: mobile
+  name: Mobile app
+  description: An app for phones or tablets; privacy tiers, consent and the device test matrix shape the work.
+  analyst:
+  - group: goal and request
+    questions: *id001
+  - group: metric
+    questions: *id010
+  - group: owner
+    questions: *id002
+  - group: users
+    questions:
+    - Which user tiers exist (anonymous, registered, staff) and what may each see?
+    - Which phones and operating system versions must be supported?
+  - group: scope and phases
+    questions: *id004
+  - group: acceptance
+    questions:
+    - Who tests on real devices, and is QA planned as a real role with its own hours?
+  - group: pre-work
+    questions: *id011
+  architect:
+  - group: existing systems
+    questions: *id005
+  - group: data
+    questions: *id012
+  - group: access
+    questions: *id006
+  - group: quality targets
+    questions:
+    - Which device test matrix is required (models, OS versions, screen sizes, slow networks)?
+    - Which crash-free and start-up time targets apply?
+  - group: cost
+    questions: *id007
+  - group: privacy
+    questions:
+    - Which privacy tier does each kind of data belong to, and where is it stored?
+    - Where and how is consent asked, recorded and withdrawn?
+  - group: deployment
+    questions:
+    - Which app stores, and who owns the store accounts?
+    - How are updates forced or phased?
+  - group: decisions
+    questions:
+    - Which architecture decisions need a written record (ADR) before building starts?
+- id: small
+  name: Small task
+  description: A small, well-understood piece of work where one engineer estimate plus a safety margin is enough.
+  analyst:
+  - group: goal and request
+    questions: *id001
+  - group: metric
+    questions: *id010
+  - group: owner
+    questions: *id002
+  - group: users
+    questions: *id003
+  - group: scope and phases
+    questions:
+    - What exactly is the deliverable, in one or two sentences?
+    - What is explicitly not part of it?
+  - group: acceptance
+    questions:
+    - How will the requester see that it is done?
+  - group: pre-work
+    questions: *id011
+  architect:
+  - group: existing systems
+    questions:
+    - Which existing code must be changed, and is there a test for it?
+  - group: data
+    questions: *id012
+  - group: access
+    questions: *id006
+  - group: quality targets
+    questions: *id014
+  - group: cost
+    questions:
+    - What is the engineer's own estimate in hours, and which safety margin is added for unknowns?
+    - Who confirms the estimate?
+  - group: privacy
+    questions: *id008
+  - group: deployment
+    questions: *id009

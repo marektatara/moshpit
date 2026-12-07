@@ -1,7 +1,7 @@
 """Load and validate a project's .moshpit/ folder. Pure file reading, no database."""
 
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -55,6 +55,22 @@ class Limits(Strict):
     share: float = Field(1.0, gt=0, le=100)  # weight in the fair share across projects
 
 
+ProjectType = Literal["generic", "ai", "llm", "integration", "mobile", "small"]
+
+
+class Overhead(Strict):
+    """Overhead on top of the task hours, as a fraction of them. pm and risk may reach 0.30 with big unknowns."""
+    pm: float = Field(0.20, ge=0, le=0.30)
+    qa: float = Field(0.15, ge=0, le=0.50)
+    risk: float = Field(0.15, ge=0, le=0.30)
+
+
+class Discovery(Strict):
+    type: ProjectType = "generic"
+    overhead: Overhead = Overhead()
+    max_task_hours: float = Field(40, gt=0, le=200)
+
+
 class ProjectDef(Strict):
     id: str = Field(pattern=SLUG)
     name: str
@@ -66,13 +82,14 @@ class ProjectDef(Strict):
     phases: list[Phase] = Field(min_length=1)
     current_phase: str | None = None
     limits: Limits = Limits()
-    discovery: dict[str, Any] | None = None  # type, overhead, max_task_hours (Discovery phase)
+    discovery: Discovery | None = None
 
 
 class AvatarFamily(Strict):
     base: str
     color: str
     glyph: str
+    prop: str | None = None  # optional hand-held prop of the avatar (mic, setsquare)
 
 
 class GateOverride(Strict):

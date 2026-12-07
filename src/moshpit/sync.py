@@ -47,6 +47,9 @@ def sync_project(conn: sqlite3.Connection, repo_path: Path | str, actor_id: str 
             (*values, p.id),
         )
     _sync_phases(conn, d, ts, created)
+    conn.execute("INSERT INTO discovery (project_id, project_type, updated_at) VALUES (?,?,?) "
+                 "ON CONFLICT(project_id) DO UPDATE SET project_type = excluded.project_type",
+                 (p.id, p.discovery.type if p.discovery else "generic", ts))
     _sync_roles(conn, d, ts)
     conn.execute("DELETE FROM rule_set WHERE project_id = ?", (p.id,))
     for rid, body in d.rule_sets.items():
@@ -94,7 +97,7 @@ def _sync_roles(conn, d: Definition, ts: str) -> None:
             " avatar_family, worker, model, purpose, mode, tools, mcp_servers, eval_command, budget, rule_sets,"
             " context, gates, prompt, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (pid, r.id, new_uid(), r.name, r.label, r.band_name, r.status, r.created_by,
-             dumps(r.avatar_family.model_dump()), r.worker, r.model, r.purpose, r.mode,
+             dumps(r.avatar_family.model_dump(exclude_none=True)), r.worker, r.model, r.purpose, r.mode,
              dumps(r.tools.model_dump()), dumps(r.mcp_servers), r.eval_command, dumps(r.budget.model_dump(exclude_none=True)),
              dumps(r.rule_sets), dumps(r.context.model_dump()),
              dumps({k: v.model_dump(exclude_none=True) for k, v in r.gates.items()}), r.prompt, ts),

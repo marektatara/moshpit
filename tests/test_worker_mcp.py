@@ -82,3 +82,19 @@ def test_tool_errors_do_not_raise():
 def test_build_server_is_an_sdk_server_named_moshpit():
     cfg = build_server(Recorder(), lead=False)
     assert cfg["type"] == "sdk" and cfg["name"] == "moshpit"
+
+
+def test_discovery_tools_are_routed_by_role():
+    analyst, architect = tool_names(False, "analyst"), tool_names(False, "architect")
+    base = {"moshpit_status", "moshpit_ask", "moshpit_handoff", "moshpit_done"}
+    assert set(analyst) == base | {"moshpit_brief_update", "moshpit_discovery_ready", "moshpit_challenge_write"}
+    assert set(architect) == base | {"moshpit_architecture_update", "moshpit_estimate_write", "moshpit_discovery_ready",
+                                     "moshpit_challenge_write", "moshpit_feasibility_write"}
+    assert "moshpit_verdict_write" in tool_names(True, "lead") and "moshpit_verdict_write" not in analyst + architect
+    for role in ("designer", "planner", "reviewer", "backend-dev", None):
+        names = tool_names(False, role)
+        assert not {"moshpit_estimate_write", "moshpit_discovery_ready", "moshpit_challenge_write",
+                    "moshpit_architecture_update", "moshpit_verdict_write"} & set(names)
+    assert sorted(by_name(build_tools(Recorder(), False, "architect"))) == sorted(architect)
+    assert sorted(by_name(build_tools(Recorder(), True, "lead"))) == sorted(tool_names(True, "lead"))
+    assert "moshpit_intake" not in " ".join(analyst) and "moshpit_brief_update" not in architect

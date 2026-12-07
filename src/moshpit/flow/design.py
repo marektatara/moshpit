@@ -4,6 +4,7 @@ Files: .moshpit/design/v<n>/<screen>.html, <screen>.png (desktop), <screen>.phon
 Pins are stored as fractions 0 to 1 (design_comment); the API speaks percent 0 to 100.
 """
 
+import json
 import re
 import shutil
 import sqlite3
@@ -13,7 +14,7 @@ import yaml
 
 from moshpit import audit, db
 from moshpit.flow import render
-from moshpit.flow.brief import publish
+from moshpit.flow.discovery import publish
 from moshpit.flow.gitio import commit_paths
 from moshpit.gates.errors import GateError
 
@@ -200,6 +201,32 @@ def feedback_text(comments: list[dict], note: str | None) -> str:
     return ("\n".join(lines) + (f"\n\nNote from the human: {note}" if note else "")).strip()
 
 
+FEASIBILITY_VERDICTS = ("ok", "concerns", "blocker")
+
+
+def get_feasibility(conn, pid: str, version: int) -> dict | None:
+    row = conn.execute("SELECT feasibility FROM design_version WHERE project_id = ? AND version = ?",
+                       (pid, version)).fetchone()
+    return json.loads(row["feasibility"]) if row and row["feasibility"] else None
+
+
+def write_feasibility(conn, bus, project: dict, version: int, verdict: str, notes: str, *, actor_id: str) -> dict:
+    """The architect's note on a design version (stored as JSON in design_version.feasibility)."""
+    pid = project["id"]
+    if verdict not in FEASIBILITY_VERDICTS:
+        raise GateError(422, "BAD_VERDICT", "verdict must be ok, concerns or blocker")
+    if not conn.execute("SELECT 1 FROM design_version WHERE project_id = ? AND version = ?", (pid, version)).fetchone():
+        raise GateError(404, "VERSION_NOT_FOUND", f"design version v{version} does not exist")
+    note = {"verdict": verdict, "notes": (notes or "").strip(), "agent_id": actor_id, "ts": db.now()}
+    conn.execute("UPDATE design_version SET feasibility = ? WHERE project_id = ? AND version = ?",
+                 (db.dumps(note), pid, version))
+    audit.record(conn, pid, "wrote feasibility", "design", f"v{version}", {"verdict": verdict},
+                 actor_type="agent", actor_id=actor_id)
+    conn.commit()
+    publish(bus, pid, "design", event="feasibility", version=version, verdict=verdict)
+    return note
+
+
 def get_design(conn, project: dict) -> dict:
     pid, repo = project["id"], project["repo_path"]
     versions = []
@@ -208,6 +235,7 @@ def get_design(conn, project: dict) -> dict:
         comments = list_comments(conn, pid, v)
         versions.append({
             "version": v, "accepted": bool(r["accepted"]), "created_at": r["created_at"],
+            "feasibility": json.loads(r["feasibility"]) if r["feasibility"] else None,
             "screens": [{**s, "png_url": f"/v1/projects/{pid}/design/v{v}/{s['png']}",
                          "phone_png_url": f"/v1/projects/{pid}/design/v{v}/{s['phone_png']}",
                          "html_url": f"/v1/projects/{pid}/design/v{v}/{s['file']}"} for s in read_screens(repo, v)],

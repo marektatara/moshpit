@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 
 from moshpit import audit, db
-from moshpit.flow.brief import publish
+from moshpit.flow.discovery import publish
 from moshpit.flow.gitio import commit_paths
 from moshpit.gates import approvals, tasks
 from moshpit.gates.errors import GateError

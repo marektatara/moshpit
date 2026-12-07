@@ -1,0 +1,528 @@
+"""Discovery: the brief, the architecture, the estimate, the challenge, the verdict and the checks.
+
+Files (project repo, committed on every change): .moshpit/discovery/brief.md, architecture.md, estimate.yaml,
+challenge.md, verdict.md, material/. Flags and the stage live in the tables brief_section and discovery.
+This module has no agent logic; flow/service.py drives the stages and talks to the agents.
+"""
+
+import json
+import re
+import sqlite3
+from pathlib import Path
+
+import yaml
+
+from moshpit import audit, db
+from moshpit.flow.gitio import commit_paths
+from moshpit.gates.errors import GateError
+from moshpit.loader import Discovery as DiscoveryDef
+
+# key: (title, required). Keys are unique across both documents.
+BRIEF = {
+    "goal": ("Goal", True), "metric": ("Success metric", True), "owner": ("Decision owner", True),
+    "users": ("Users", True), "scope": ("Scope", True), "out_of_scope": ("Out of scope", True),
+    "acceptance": ("Acceptance criteria", True), "requirements": ("Requirements", True),
+    "prework": ("Pre-work", False), "assumptions": ("Assumptions", False),
+    "open_decisions": ("Open decisions", False), "extras": ("Optional extras", False),
+    "questions": ("Open questions", False),
+}
+ARCHITECTURE = {
+    "current_state": ("Current state", True), "decisions": ("Decisions", True),
+    "risks": ("Risks and unknowns", True), "roadmap": ("First roadmap", True),
+    "costs": ("Non-personnel costs", False),
+}
+DOCS = {"brief": BRIEF, "architecture": ARCHITECTURE}
+DOC_OF = {key: doc for doc, sections in DOCS.items() for key in sections}
+DOC_OF_ROLE = {"analyst": "brief", "architect": "architecture"}
+STAGES = ("not_started", "working", "challenge", "verdict", "ready")
+PRIORITIES = ("must", "should", "could")
+CHALLENGES = {"ba_on_architecture": ("analyst", "BA on architecture"),
+              "architect_on_brief": ("architect", "Architect on brief")}
+CHALLENGE_VERDICTS = ("ok", "concerns")
+MAX_ATTACHMENT = 10 * 1024 * 1024
+MAX_SECTION_CHARS = 20_000
+GATE_TITLE = "Sign the brief and architecture"
+DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+OWNER_RE = re.compile(r"\bowner\b\s*[:=-]?\s*\S+", re.I)
+EXISTING_RE = re.compile(r"existing[ -]systems?|greenfield|from scratch|nothing (?:exists|to reuse)|no (?:legacy|current) system", re.I)
+TASK_ID_RE = re.compile(r"\b[A-Za-z]+\d*-T\d+\b")
+
+
+def publish(bus, project_id: str, kind: str, **data) -> None:
+    """A project event for the UI (SSE event name = kind)."""
+    if bus:
+        bus.publish({"project_id": project_id, "run_id": None, "kind": kind, **data})
+
+
+def ddir(repo: Path | str) -> Path:
+    return Path(repo) / ".moshpit" / "discovery"
+
+
+def rel(*parts: str) -> str:
+    return "/".join((".moshpit", "discovery", *parts))
+
+
+# settings and state ---------------------------------------------------------------------------------
+
+def settings(repo: Path | str) -> DiscoveryDef:
+    """The `discovery:` block of project.yaml (defaults when missing or invalid)."""
+    try:
+        data = yaml.safe_load((Path(repo) / ".moshpit" / "project.yaml").read_text()) or {}
+        return DiscoveryDef(**(data.get("discovery") or {}))
+    except Exception:
+        return DiscoveryDef()
+
+
+def ensure_row(conn: sqlite3.Connection, project: dict) -> None:
+    conn.execute("INSERT OR IGNORE INTO discovery (project_id, project_type, updated_at) VALUES (?,?,?)",
+                 (project["id"], settings(project["repo_path"]).type, db.now()))
+
+
+def state(conn: sqlite3.Connection, project: dict) -> dict:
+    ensure_row(conn, project)
+    r = conn.execute("SELECT * FROM discovery WHERE project_id = ?", (project["id"],)).fetchone()
+    d = dict(r)
+    d["verdict"] = json.loads(d["verdict"]) if d["verdict"] else None
+    for k in ("ba_ready", "architect_ready", "ba_challenged", "architect_challenged"):
+        d[k] = bool(d[k])
+    return d
+
+
+def set_state(conn: sqlite3.Connection, project: dict, bus=None, **fields) -> None:
+    ensure_row(conn, project)
+    if "verdict" in fields and fields["verdict"] is not None:
+        fields["verdict"] = db.dumps(fields["verdict"])
+    for k, v in list(fields.items()):
+        if isinstance(v, bool):
+            fields[k] = int(v)
+    fields["updated_at"] = db.now()
+    cols = ", ".join(f"{k} = ?" for k in fields)
+    conn.execute(f"UPDATE discovery SET {cols} WHERE project_id = ?", (*fields.values(), project["id"]))
+    conn.commit()
+    if "stage" in fields:
+        publish(bus, project["id"], "discovery", stage=fields["stage"])
+
+
+# documents (brief.md, architecture.md) ---------------------------------------------------------------
+
+def read_sections(repo: Path | str, doc: str) -> dict[str, str]:
+    """Section texts of a document. Only headings with a known title split sections, so text may use other headings."""
+    path = ddir(repo) / f"{doc}.md"
+    if not path.exists():
+        return {}
+    by_title = {t: k for k, (t, _) in DOCS[doc].items()}
+    out: dict[str, list[str]] = {}
+    cur = None
+    for line in path.read_text().splitlines():
+        m = re.match(r"^## (.+?)\s*$", line)
+        if m and m.group(1) in by_title:
+            cur = by_title[m.group(1)]
+            out[cur] = []
+        elif cur is not None:
+            out[cur].append(line)
+    return {k: "\n".join(v).strip() for k, v in out.items()}
+
+
+def _write_doc(repo: Path, doc: str, sections: dict[str, str]) -> None:
+    d = ddir(repo)
+    d.mkdir(parents=True, exist_ok=True)
+    parts = [f"# {doc.capitalize()}\n"]
+    for key, (title, _) in DOCS[doc].items():
+        if sections.get(key):
+            parts.append(f"## {title}\n\n{sections[key].strip()}\n")
+    (d / f"{doc}.md").write_text("\n".join(parts))
+
+
+def update_section(conn: sqlite3.Connection, bus, project: dict, section: str, text: str | None = None,
+                   complete: bool | None = None, *, actor_type: str, actor_id: str, doc: str | None = None) -> dict:
+    """Write a section (text), set its completeness flag, or both. `doc` limits the keys an agent may use."""
+    if section not in DOC_OF or (doc and DOC_OF[section] != doc):
+        keys = ", ".join(DOCS[doc] if doc else DOC_OF)
+        raise GateError(422, "UNKNOWN_SECTION", f"unknown section '{section}'; use one of {keys}")
+    doc = DOC_OF[section]
+    if text is None and complete is None:
+        raise GateError(422, "NOTHING_TO_UPDATE", "give text, complete, or both")
+    if text is not None and (not text.strip() or len(text) > MAX_SECTION_CHARS):
+        raise GateError(422, "BAD_SECTION_TEXT", f"text must not be empty or longer than {MAX_SECTION_CHARS} characters")
+    pid, repo = project["id"], Path(project["repo_path"])
+    sections = read_sections(repo, doc)
+    if text is not None:
+        sections[section] = text.strip()
+        _write_doc(repo, doc, sections)
+    if not sections.get(section):
+        raise GateError(409, "SECTION_EMPTY", f"section '{section}' has no text yet")
+    ts = db.now()
+    row = conn.execute("SELECT complete FROM brief_section WHERE project_id = ? AND section = ?", (pid, section)).fetchone()
+    flag = int(complete) if complete is not None else (row["complete"] if row else 0)
+    conn.execute(
+        "INSERT INTO brief_section (project_id, section, doc, uid, complete, updated_at, created_at)"
+        " VALUES (?,?,?,?,?,?,?) ON CONFLICT(project_id, section) DO UPDATE SET complete = excluded.complete,"
+        " updated_at = excluded.updated_at", (pid, section, doc, db.new_uid(), flag, ts, ts))
+    title = DOCS[doc][section][0]
+    commit = commit_paths(repo, [rel(f"{doc}.md")], f"Update {doc}: {title}") if text is not None else None
+    audit.record(conn, pid, "updated discovery section", doc, section,
+                 {"complete": bool(flag), "text_changed": text is not None, "commit": commit},
+                 actor_type=actor_type, actor_id=actor_id)
+    conn.commit()
+    publish(bus, pid, "discovery", stage=state(conn, project)["stage"], section=section, doc=doc, complete=bool(flag))
+    return get_doc(conn, project, doc)
+
+
+def get_doc(conn: sqlite3.Connection, project: dict, doc: str) -> dict:
+    texts = read_sections(project["repo_path"], doc)
+    flags = {r["section"]: r for r in conn.execute("SELECT * FROM brief_section WHERE project_id = ?", (project["id"],))}
+    items = [{"section": k, "title": t, "text": texts.get(k, ""),
+              "complete": bool(flags[k]["complete"]) if k in flags else False, "required": req,
+              "updated_at": flags[k]["updated_at"] if k in flags else None}
+             for k, (t, req) in DOCS[doc].items()]
+    req = [i for i in items if i["required"]]
+    return {"doc": doc, "sections": items, "required_total": len(req),
+            "required_complete": sum(1 for i in req if i["complete"] and i["text"])}
+
+
+def missing_required(conn: sqlite3.Connection, project: dict, doc: str) -> list[str]:
+    return [i["section"] for i in get_doc(conn, project, doc)["sections"]
+            if i["required"] and not (i["complete"] and i["text"])]
+
+
+def documents_text(conn: sqlite3.Connection, project: dict, docs: tuple[str, ...] = ("brief", "architecture"),
+                   limit: int | None = None) -> str:
+    """Section texts for a prompt. `limit` cuts each section to that many characters."""
+    parts = []
+    for doc in docs:
+        parts.append(f"# {doc.capitalize()}")
+        parts += [f"## {s['title']} ({'complete' if s['complete'] else 'open'})\n"
+                  f"{s['text'] if limit is None or len(s['text']) <= limit else s['text'][:limit] + ' ...'}"
+                  for s in get_doc(conn, project, doc)["sections"] if s["text"]] or ["(empty)"]
+    return "\n\n".join(parts)
+
+
+# estimate -------------------------------------------------------------------------------------------
+
+def estimate_path(repo: Path | str) -> Path:
+    return ddir(repo) / "estimate.yaml"
+
+
+def read_estimate(repo: Path | str) -> dict | None:
+    f = estimate_path(repo)
+    if not f.exists():
+        return None
+    data = yaml.safe_load(f.read_text())
+    return data if isinstance(data, dict) and isinstance(data.get("epics"), list) else None
+
+
+def _num(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        return None
+    try:
+        return float(v)
+    except ValueError:
+        return None
+
+
+def normalize_estimate(raw) -> dict:
+    """Shape the estimate. Raises GateError for a broken structure; content problems come from estimate_problems."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("epics"), list) or not raw["epics"]:
+        raise GateError(422, "BAD_ESTIMATE", "the estimate needs a non-empty list 'epics'")
+    epics, seen = [], set()
+    for e in raw["epics"]:
+        if not isinstance(e, dict) or not str(e.get("id", "")).strip() or not str(e.get("title", "")).strip():
+            raise GateError(422, "BAD_ESTIMATE", "every epic needs an id and a title")
+        if not isinstance(e.get("tasks", []), list):
+            raise GateError(422, "BAD_ESTIMATE", f"epic {e['id']}: tasks must be a list")
+        tasks = []
+        for t in e.get("tasks", []):
+            if not isinstance(t, dict) or not str(t.get("id", "")).strip() or not str(t.get("title", "")).strip():
+                raise GateError(422, "BAD_ESTIMATE", f"epic {e['id']}: every task needs an id and a title")
+            tid = str(t["id"]).strip()
+            if tid in seen:
+                raise GateError(422, "BAD_ESTIMATE", f"task id {tid} is used twice")
+            seen.add(tid)
+            hours = _num(t.get("hours"))
+            refs = t.get("refs") or []
+            tasks.append({
+                "id": tid, "title": str(t["title"]).strip(), "role": (str(t["role"]).strip() or None) if t.get("role") else None,
+                "hours": hours, "priority": str(t.get("priority") or "").strip().lower() or None,
+                "input": str(t.get("input") or "").strip() or None, "output": str(t.get("output") or "").strip() or None,
+                "refs": [str(r) for r in refs] if isinstance(refs, list) else [str(refs)],
+                "blocker": str(t["blocker"]).strip() if t.get("blocker") else None,
+                "assumption": str(t["assumption"]).strip() if t.get("assumption") else None})
+        epics.append({"id": str(e["id"]).strip(), "title": str(e["title"]).strip(),
+                      "conditional": bool(e.get("conditional", False)), "tasks": tasks})
+    return {"epics": epics}
+
+
+def _tasks(est: dict):
+    for e in est["epics"]:
+        for t in e["tasks"]:
+            yield e, t
+
+
+def estimate_problems(est: dict, max_hours: float, roles: set[str] | None = None) -> list[str]:
+    out = []
+    ids = {t["id"] for _, t in _tasks(est)}
+    for _, t in _tasks(est):
+        miss = [f for f in ("role", "hours", "input", "output") if not t.get(f)]
+        if t["priority"] not in PRIORITIES:
+            out.append(f"{t['id']}: priority must be one of {', '.join(PRIORITIES)}")
+        if t["priority"] == "must" and miss:
+            out.append(f"{t['id']}: a must task needs {', '.join(miss)}")
+        elif miss and "hours" in miss:
+            out.append(f"{t['id']}: hours are missing")
+        if t["hours"] is not None and t["hours"] <= 0:
+            out.append(f"{t['id']}: hours must be above 0")
+        if t["hours"] and t["hours"] > max_hours:
+            out.append(f"{t['id']}: {t['hours']:g} h is over the limit of {max_hours:g} h; split the task")
+        if roles is not None and t["role"] and t["role"] not in roles:
+            out.append(f"{t['id']}: unknown role '{t['role']}'")
+        for ref in TASK_ID_RE.findall(t["blocker"] or ""):
+            if ref not in ids:
+                out.append(f"{t['id']}: blocker names task {ref}, which does not exist")
+    return out
+
+
+def estimate_totals(est: dict, overhead: dict) -> dict:
+    by_role: dict[str, float] = {}
+    by_prio = {p: 0.0 for p in PRIORITIES}
+    total, n = 0.0, 0
+    for _, t in _tasks(est):
+        n += 1
+        h = t["hours"] or 0.0
+        total += h
+        by_role[t["role"] or "unassigned"] = by_role.get(t["role"] or "unassigned", 0.0) + h
+        if t["priority"] in by_prio:
+            by_prio[t["priority"]] += h
+    ov = {k: round(total * float(rate), 1) for k, rate in overhead.items()}
+    ov_total = round(sum(ov.values()), 1)
+    return {"epics": len(est["epics"]), "tasks": n, "hours": round(total, 1),
+            "by_role": {k: round(v, 1) for k, v in by_role.items()},
+            "by_priority": {k: round(v, 1) for k, v in by_prio.items()},
+            "overhead": {**ov, "total": ov_total, "rates": {k: float(v) for k, v in overhead.items()}},
+            "total_hours": round(total + ov_total, 1)}
+
+
+def estimate_view(conn: sqlite3.Connection, project: dict) -> dict | None:
+    est = read_estimate(project["repo_path"])
+    if est is None:
+        return None
+    s = settings(project["repo_path"])
+    roles = {r["id"] for r in conn.execute("SELECT id FROM role WHERE project_id = ? AND status = 'active'", (project["id"],))}
+    return {"epics": est["epics"], "totals": estimate_totals(est, s.overhead.model_dump()),
+            "problems": estimate_problems(est, s.max_task_hours, roles)}
+
+
+def write_estimate(conn: sqlite3.Connection, bus, project: dict, raw, *, actor_type: str, actor_id: str) -> dict:
+    est = normalize_estimate(raw)
+    repo = Path(project["repo_path"])
+    ddir(repo).mkdir(parents=True, exist_ok=True)
+    estimate_path(repo).write_text(yaml.safe_dump(est, sort_keys=False, allow_unicode=True))
+    commit = commit_paths(repo, [rel("estimate.yaml")], "Update estimate")
+    view = estimate_view(conn, project)
+    audit.record(conn, project["id"], "wrote estimate", "estimate", "estimate",
+                 {"tasks": view["totals"]["tasks"], "hours": view["totals"]["hours"], "problems": len(view["problems"]),
+                  "commit": commit}, actor_type=actor_type, actor_id=actor_id)
+    conn.commit()
+    publish(bus, project["id"], "discovery", stage=state(conn, project)["stage"], doc="estimate")
+    return view
+
+
+# challenge and verdict ------------------------------------------------------------------------------
+
+def read_challenge(repo: Path | str) -> dict[str, dict | None]:
+    out: dict[str, dict | None] = {k: None for k in CHALLENGES}
+    f = ddir(repo) / "challenge.md"
+    if not f.exists():
+        return out
+    cur, buf = None, {}
+    for line in f.read_text().splitlines():
+        m = re.match(r"^## (\S+)\s*$", line)
+        if m and m.group(1) in CHALLENGES:
+            cur = m.group(1)
+            buf[cur] = []
+        elif cur:
+            buf[cur].append(line)
+    for k, lines in buf.items():
+        body = "\n".join(lines).strip()
+        m = re.match(r"^Verdict:\s*(\w+)\s*\n?", body)
+        out[k] = {"verdict": m.group(1) if m else None, "text": body[m.end():].strip() if m else body}
+    return out
+
+
+def write_challenge(conn: sqlite3.Connection, bus, project: dict, role: str, text: str, verdict: str, *,
+                    actor_id: str) -> dict:
+    key = next((k for k, (r, _) in CHALLENGES.items() if r == role), None)
+    if not key:
+        raise GateError(403, "NOT_A_DISCOVERY_ROLE", "only the analyst and the architect write a challenge")
+    if verdict not in CHALLENGE_VERDICTS:
+        raise GateError(422, "BAD_VERDICT", "verdict must be ok or concerns")
+    if not text.strip() or len(text) > MAX_SECTION_CHARS:
+        raise GateError(422, "BAD_TEXT", f"text must not be empty or longer than {MAX_SECTION_CHARS} characters")
+    repo = Path(project["repo_path"])
+    cur = read_challenge(repo)
+    cur[key] = {"verdict": verdict, "text": text.strip()}
+    parts = ["# Challenge\n"]
+    for k in CHALLENGES:
+        if cur[k]:
+            parts.append(f"## {k}\n\nVerdict: {cur[k]['verdict']}\n\n{cur[k]['text']}\n")
+    ddir(repo).mkdir(parents=True, exist_ok=True)
+    (ddir(repo) / "challenge.md").write_text("\n".join(parts))
+    commit = commit_paths(repo, [rel("challenge.md")], f"Write challenge: {CHALLENGES[key][1]}")
+    flag = "ba_challenged" if role == "analyst" else "architect_challenged"
+    set_state(conn, project, bus, **{flag: True})
+    audit.record(conn, project["id"], "wrote challenge", "challenge", key, {"verdict": verdict, "commit": commit},
+                 actor_type="agent", actor_id=actor_id)
+    conn.commit()
+    publish(bus, project["id"], "discovery", stage=state(conn, project)["stage"], doc="challenge")
+    return cur
+
+
+def write_verdict(conn: sqlite3.Connection, bus, project: dict, best: bool, summary: str, tradeoffs: list[str], *,
+                  actor_id: str) -> dict:
+    if not summary.strip():
+        raise GateError(422, "BAD_TEXT", "give a summary")
+    tradeoffs = [str(t).strip() for t in tradeoffs if str(t).strip()]
+    v = {"best": bool(best), "summary": summary.strip(), "tradeoffs": tradeoffs}
+    repo = Path(project["repo_path"])
+    ddir(repo).mkdir(parents=True, exist_ok=True)
+    body = (f"# Verdict\n\n## best_we_can_ship\n\n{'yes' if v['best'] else 'no'}: {v['summary']}\n\n"
+            "## tradeoffs\n\n" + ("\n".join(f"- {t}" for t in tradeoffs) or "none") + "\n")
+    (ddir(repo) / "verdict.md").write_text(body)
+    commit = commit_paths(repo, [rel("verdict.md")], "Write verdict")
+    set_state(conn, project, bus, verdict=v)
+    audit.record(conn, project["id"], "wrote verdict", "verdict", "verdict", {"best": v["best"], "commit": commit},
+                 actor_type="agent", actor_id=actor_id)
+    conn.commit()
+    return v
+
+
+# checks ---------------------------------------------------------------------------------------------
+
+def _lines(text: str) -> list[str]:
+    return [ln.strip() for ln in text.splitlines()
+            if re.match(r"^\s*(?:[-*+]|\d+[.)]|OD-\d+|[A-Z]{1,3}-\d+)", ln)]
+
+
+def run_checks(conn: sqlite3.Connection, project: dict) -> dict:
+    """The check list of the spec (4.1). Failing checks do not block signing; extras_listed is a warning only."""
+    repo = Path(project["repo_path"])
+    docs = {d: get_doc(conn, project, d) for d in DOCS}
+    sec = {s["section"]: s for d in docs.values() for s in d["sections"]}
+    st = state(conn, project)
+    s = settings(repo)
+    est = read_estimate(repo)
+    out: list[dict] = []
+
+    def add(cid, ok, detail, warning=False):
+        out.append({"id": cid, "ok": bool(ok), "detail": detail, "warning": warning})
+
+    bad = [k for k in ("goal", "metric", "owner") if not (sec[k]["complete"] and sec[k]["text"])]
+    add("goal_metric_owner", not bad, "goal, metric and owner are complete" if not bad else f"not complete: {', '.join(bad)}")
+
+    if est is None:
+        add("must_tasks_complete", False, "no estimate yet")
+        add("task_size", False, "no estimate yet")
+    else:
+        bad = [t["id"] for _, t in _tasks(est)
+               if t["priority"] == "must" and not (t["role"] and t["hours"] and t["input"] and t["output"])]
+        add("must_tasks_complete", not bad,
+            "every must task has role, hours, input and output" if not bad else f"incomplete must tasks: {', '.join(bad)}")
+        big = [f"{t['id']} ({t['hours']:g} h)" for _, t in _tasks(est) if t["hours"] and t["hours"] > s.max_task_hours]
+        add("task_size", not big,
+            f"no task over {s.max_task_hours:g} h" if not big else f"over {s.max_task_hours:g} h: {', '.join(big)}")
+
+    risks = sec["risks"]
+    ids = {t["id"] for _, t in _tasks(est)} if est else set()
+    missing_blockers = sorted({r for _, t in (_tasks(est) if est else []) for r in TASK_ID_RE.findall(t["blocker"] or "")
+                               if r not in ids})
+    ok = bool(risks["text"] and risks["complete"]) and not missing_blockers
+    detail = ("every risk is a PoC task or an assumption" if ok else
+              ("risks are not marked complete" if not (risks["text"] and risks["complete"]) else
+               f"blocker tasks do not exist: {', '.join(missing_blockers)}"))
+    add("unknowns_handled", ok, detail)
+
+    add("out_of_scope", bool(sec["out_of_scope"]["text"]), "out of scope is listed" if sec["out_of_scope"]["text"] else "out_of_scope is empty")
+    add("extras_listed", bool(sec["extras"]["text"]), "extras are listed" if sec["extras"]["text"] else "no optional extras listed",
+        warning=True)
+
+    lines = _lines(sec["open_decisions"]["text"]) + _lines(sec["prework"]["text"])
+    bad = [ln[:40] for ln in lines if not (OWNER_RE.search(ln) and DATE_RE.search(ln))]
+    add("owners_dates", not bad, "every open decision and pre-work line has an owner and a date" if not bad
+        else f"{len(bad)} line(s) without owner or date, first: {bad[0]}")
+
+    cs = sec["current_state"]["text"]
+    add("existing_system", bool(EXISTING_RE.search(cs)),
+        "the existing-system check is written" if EXISTING_RE.search(cs) else "current_state does not mention the existing-system check")
+
+    both = st["ba_challenged"] and st["architect_challenged"]
+    add("challenge_done", both, "both challenges are written" if both else "waiting for a challenge")
+    add("verdict", st["verdict"] is not None, "the lead wrote a verdict" if st["verdict"] else "no verdict yet")
+    return {"checks": out, "ok": all(c["ok"] or c["warning"] for c in out)}
+
+
+# material -------------------------------------------------------------------------------------------
+
+def list_material(repo: Path | str) -> list[dict]:
+    d = ddir(repo) / "material"
+    if not d.is_dir():
+        return []
+    return [{"name": f.name, "size": f.stat().st_size} for f in sorted(d.iterdir()) if f.is_file()]
+
+
+def safe_name(raw: str) -> str:
+    """Base name only, letters digits dot dash underscore space, no leading dot, at most 100 characters."""
+    name = re.split(r"[\\/]", raw or "")[-1].strip()
+    name = re.sub(r"[^A-Za-z0-9._ -]", "_", name).lstrip(". ")
+    if not name:
+        raise GateError(422, "BAD_FILE_NAME", "the file name is empty or not allowed")
+    if len(name) > 100:
+        stem, dot, ext = name.rpartition(".")
+        name = (stem[:90] + dot + ext[:9]) if dot else name[:100]
+    return name
+
+
+def save_material(project: dict, filename: str, data: bytes) -> dict:
+    if len(data) > MAX_ATTACHMENT:
+        raise GateError(413, "FILE_TOO_LARGE", f"attachments are limited to {MAX_ATTACHMENT // (1024 * 1024)} MB")
+    if not data:
+        raise GateError(422, "EMPTY_FILE", "the file is empty")
+    d = ddir(project["repo_path"]) / "material"
+    d.mkdir(parents=True, exist_ok=True)
+    name = safe_name(filename)
+    target = d / name
+    n = 1
+    while target.exists():  # never overwrite an earlier attachment
+        n += 1
+        stem, dot, ext = name.rpartition(".")
+        target = d / (f"{stem}-{n}.{ext}" if dot else f"{name}-{n}")
+    if target.resolve().parent != d.resolve():
+        raise GateError(422, "BAD_FILE_NAME", "the file name is not allowed")
+    target.write_bytes(data)
+    return {"name": target.name, "size": len(data), "path": rel("material", target.name)}
+
+
+# question bank --------------------------------------------------------------------------------------
+
+def read_bank(repo: Path | str | None = None) -> list[dict]:
+    """The question bank: the project's own file, else the one in the template."""
+    f = ddir(repo) / "question-bank.yaml" if repo else None
+    if f is None or not f.is_file():
+        from importlib import resources
+        text = resources.files("moshpit").joinpath("template", "default", "discovery", "question-bank.yaml").read_text()
+    else:
+        text = f.read_text()
+    return (yaml.safe_load(text) or {}).get("types", [])
+
+
+def project_types(repo: Path | str | None = None) -> list[dict]:
+    return [{"id": t["id"], "name": t["name"], "description": t["description"]} for t in read_bank(repo)]
+
+
+def bank_text(repo: Path | str, ptype: str, role: str) -> str:
+    """The question groups of one role for a project type, as prompt text."""
+    t = next((x for x in read_bank(repo) if x["id"] == ptype), None) or next((x for x in read_bank(repo) if x["id"] == "generic"), None)
+    if not t:
+        return ""
+    lines = [f"Question bank for project type '{t['id']}' ({t['name']}), your groups:"]
+    for g in t.get(role, []):
+        lines.append(f"- {g['group']}: " + " ".join(g["questions"]))
+    return "\n".join(lines)

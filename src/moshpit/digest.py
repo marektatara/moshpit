@@ -63,6 +63,12 @@ def build_digest(conn: sqlite3.Connection, project_id: str) -> str:
         raise KeyError(project_id)
     out = [f"# Project digest: {p['name']} ({p['id']})", f"As of {db.now()}.",
            f"Phase: {p['current_phase']}. Autonomy: {p['autonomy']}."]
+    d = conn.execute("SELECT * FROM discovery WHERE project_id = ?", (project_id,)).fetchone()
+    if d and p["current_phase"] == "discovery":
+        flags = [n for n, k in (("analyst ready", "ba_ready"), ("architect ready", "architect_ready"),
+                                ("analyst challenged", "ba_challenged"), ("architect challenged", "architect_challenged")) if d[k]]
+        out.append(f"Discovery stage: {d['stage']}" + (f" ({', '.join(flags)})" if flags else "") +
+                   (". Verdict written." if d["verdict"] else ". No verdict yet."))
 
     rows = conn.execute("SELECT * FROM approval WHERE project_id = ? AND status = 'open' ORDER BY rowid",
                         (project_id,)).fetchall()

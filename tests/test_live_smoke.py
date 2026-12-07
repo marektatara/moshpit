@@ -51,7 +51,7 @@ def test_live_start_gate_done(tmp_path, repo):
         "model": "haiku", "tools": {"allow": ["Read"], "deny": []},
         "budget": {"usd_per_task": 0.5, "max_turns": 8}}),))
     conn.execute("INSERT INTO task (project_id, id, uid, phase_id, title, description, status, branch,"
-                 " created_by, created_at) VALUES ('demo','T-1','u1','intake','Say hi',?, 'ready','task/T-1','t',?)",
+                 " created_by, created_at) VALUES ('demo','T-1','u1','discovery','Say hi',?, 'ready','task/T-1','t',?)",
                  (TASK, db.now()))
     conn.commit()
     gate = AllowGate()

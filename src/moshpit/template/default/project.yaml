@@ -5,14 +5,14 @@ worktree_dir: .worktrees
 # setup_command: uv sync
 template: default
 phases:
-  - id: intake
-    name: Intake
-    roles: [analyst, lead]
-    outputs: [brief]
+  - id: discovery
+    name: Discovery
+    roles: [analyst, architect, lead]
+    outputs: [brief, architecture]
     exit_gate: phase
   - id: design
     name: Design
-    roles: [designer, lead]
+    roles: [designer, architect, lead]
     outputs: [design]
     exit_gate: phase
   - id: build
@@ -20,7 +20,11 @@ phases:
     roles: [planner, backend-dev, frontend-dev, agentic-engineer, reviewer, qa, devops, docs-writer, lead]
     outputs: [roadmap, code]
     exit_gate: none
-current_phase: intake
+current_phase: discovery
+discovery:
+  type: generic  # generic | ai | llm | integration | mobile | small
+  overhead: { pm: 0.20, qa: 0.15, risk: 0.15 }  # pm and risk up to 0.30 with big unknowns
+  max_task_hours: 40
 limits:
   max_parallel_agents: 30
   queue_at: 0.85

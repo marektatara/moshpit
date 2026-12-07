@@ -2,7 +2,8 @@
 
 A scripted agent is a function `fn(client, text, tools)`. It is picked by the role named in the system
 prompt ("You are the analyst on this project"). `tools` is the moshpit tools object of the run, so a
-script calls `await tools.brief_update(...)` like the model would call the MCP tool.
+script calls `await tools.brief_update(...)` like the model would call the MCP tool. Discovery prompts start
+with "Discovery for project", challenge prompts with "Challenge round", the lead's with a digest.
 """
 
 import re
@@ -145,11 +146,14 @@ class Flow:
 
     # flow steps, each leaves the project at the start of the next phase ---------------------------
 
-    def sign_intake(self):
-        self.script.on["analyst"] = _intake_script
-        self.ok(self.post("/intake/messages", {"text": "A tiny add function."}), 202)
-        self.until(lambda: self.get("/brief").json()["required_complete"] == 5, "brief complete")
-        a = self.ok(self.post("/brief/sign"), 201)["approval"]
+    def sign_discovery(self):
+        """Discovery with scripted agents: both write their documents, challenge, the lead gives a verdict, sign."""
+        self.script.on.setdefault("analyst", _analyst_script)
+        self.script.on.setdefault("architect", _architect_script)
+        self.script.on.setdefault("lead", _lead_script)
+        self.ok(self.post("/discovery/messages", {"text": "A tiny add function."}), 202)
+        self.until(lambda: self.get("/discovery").json()["stage"] == "ready", "discovery ready")
+        a = self.ok(self.post("/discovery/sign"), 201)["approval"]
         self.ok(self.decide(a["id"]))
         assert self.phase()["design"] == "active"
 
@@ -176,13 +180,46 @@ class Flow:
         return self.until(lambda: self.task(tid)["status"] == status and self.task(tid), f"{tid} {status}")
 
 
-async def _intake_script(client, text, tools):
-    if text.startswith("Intake for project"):
-        await tools.brief_update("vision", "Add two numbers.", True)
-        await tools.brief_update("users", "Developers.", True)
-        await tools.brief_update("scope", "One function, add().", True)
-        await tools.brief_update("constraints", "Python only.", True)
-        await tools.brief_update("acceptance", "1. add(1, 2) returns 3.", True)
+BRIEF = {
+    "goal": "Stated: an add function. Real goal: let developers sum two numbers without writing it again.",
+    "metric": "Calls per week: 20 by month 3.", "owner": "Owner: Sam Example.",
+    "users": "Developers.", "scope": "Phase 1: add(a, b) only.", "out_of_scope": "Subtraction, big numbers.",
+    "acceptance": "1. add(1, 2) returns 3.", "requirements": "FR-01 add two ints.\nNFR-01 runs in under 1 ms.",
+    "extras": "A CLI wrapper.",
+    "prework": "- Repo access. owner: Sam Example, date: 2026-01-15",
+}
+ARCH = {
+    "current_state": "Existing system check: nothing exists, greenfield. Python 3 only.",
+    "decisions": "ADR-01: pure function. Alternative: class. Simpler.", "risks": "None open; assumption: ints only. Effect if false: floats need a new test.",
+    "roadmap": "Phase 1: add().",
+}
+ESTIMATE = {"epics": [{"id": "E1", "title": "Core", "conditional": False, "tasks": [
+    {"id": "E1-T1", "title": "Implement add", "role": "backend-dev", "hours": 8, "priority": "must",
+     "input": "spec", "output": "add.py with tests", "refs": ["FR-01"], "blocker": None, "assumption": None}]}]}
+
+
+async def _analyst_script(client, text, tools):
+    if text.startswith("Discovery for project"):
+        for k, v in BRIEF.items():
+            await tools.brief_update(k, v, True)
+        await tools.discovery_ready("brief done")
+    elif text.startswith("Challenge round"):
+        await tools.challenge_write("The architecture serves the goal.", "ok")
+
+
+async def _architect_script(client, text, tools):
+    if text.startswith("Discovery for project"):
+        for k, v in ARCH.items():
+            await tools.architecture_update(k, v, True)
+        await tools.estimate_write(ESTIMATE)
+        await tools.discovery_ready("architecture done")
+    elif text.startswith("Challenge round"):
+        await tools.challenge_write("The brief is testable.", "ok")
+
+
+async def _lead_script(client, text, tools):
+    if "Discovery verdict" in text:
+        await tools.verdict_write(True, "Small and clear.", ["Floats later"])
 
 
 MOCKUP = "<html><body style='font-family:sans-serif'><h1>Calculator</h1><button>Add</button></body></html>"
@@ -203,6 +240,7 @@ def make_api(tmp_path, repo, monkeypatch, *, eval_command=None, auto_review=True
     app.state.runs = RunManager(app.state.db_path, app.state.bus, OkAdapter(sdk), EngineGate(app.state.db_path, app.state.bus),
                                 tmp_path / "data", auth_check=False, idle_nudge=False)
     app.state.flow.auto_review = auto_review
+    app.state.flow.feasibility_delay_s = 0.05
     for k, v in flow_kw.items():
         setattr(app.state.flow, k, v)
     app.state.runs.flow = app.state.flow

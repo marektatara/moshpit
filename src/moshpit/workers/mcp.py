@@ -18,6 +18,12 @@ class RunTools(Protocol):
     async def escalate(self, approval_id: str, recommendation: str) -> str: ...
     async def propose_role(self, role: dict) -> str: ...
     async def brief_update(self, section: str, text: str | None, complete: bool | None) -> str: ...
+    async def architecture_update(self, section: str, text: str | None, complete: bool | None) -> str: ...
+    async def estimate_write(self, estimate: dict) -> str: ...
+    async def discovery_ready(self, note: str) -> str: ...
+    async def challenge_write(self, text: str, verdict: str) -> str: ...
+    async def verdict_write(self, best: bool, summary: str, tradeoffs: list[str]) -> str: ...
+    async def feasibility_write(self, version: int, verdict: str, notes: str) -> str: ...
     async def design_write(self, screen: str, html: str, title: str | None) -> str: ...
     async def plan_write(self, plan: dict) -> str: ...
     async def review_report(self, verdict: str, summary: str, findings: list[dict]) -> str: ...
@@ -30,15 +36,18 @@ def _text(text: str, is_error: bool = False) -> dict[str, Any]:
     return out
 
 
-# Flow tools, only for the role that needs them (the project flow: Intake, Design, Build).
-ROLE_TOOLS = {"analyst": ["brief_update"], "designer": ["design_write"], "planner": ["plan_write"],
-              "reviewer": ["review_report"]}
-ALL_NAMES = ["status", "ask", "handoff", "done", "decide", "escalate", "propose_role",
-             "brief_update", "design_write", "plan_write", "review_report"]
+# Flow tools, only for the role that needs them (the project flow: Discovery, Design, Build).
+ROLE_TOOLS = {"analyst": ["brief_update", "discovery_ready", "challenge_write"],
+              "architect": ["architecture_update", "estimate_write", "discovery_ready", "challenge_write",
+                            "feasibility_write"],
+              "designer": ["design_write"], "planner": ["plan_write"], "reviewer": ["review_report"]}
+LEAD_TOOLS = ["decide", "escalate", "propose_role", "verdict_write"]
+ALL_NAMES = ["status", "ask", "handoff", "done", *LEAD_TOOLS, "brief_update", "architecture_update", "estimate_write",
+             "discovery_ready", "challenge_write", "feasibility_write", "design_write", "plan_write", "review_report"]
 
 
 def tool_names(lead: bool, role_id: str | None = None) -> list[str]:
-    names = ["status", "ask", "handoff", "done"] + (["decide", "escalate", "propose_role"] if lead else [])
+    names = ["status", "ask", "handoff", "done"] + (LEAD_TOOLS if lead else [])
     return [f"moshpit_{n}" for n in names + ROLE_TOOLS.get(role_id or "", [])]
 
 
@@ -106,15 +115,25 @@ def build_tools(tools: RunTools, lead: bool = False, role_id: str | None = None)
         async def propose_role(args):
             return await guarded(tools.propose_role, args["role"])
 
-        all_tools += [decide, escalate, propose_role]
+        @tool("moshpit_verdict_write",
+              "Lead only: the Discovery verdict, after both challenges. Is this the best we can ship? best is true or "
+              "false, summary says why, tradeoffs lists the open trade-offs, one per entry.",
+              {"type": "object", "properties": {
+                  "best": {"type": "boolean"}, "summary": {"type": "string"},
+                  "tradeoffs": {"type": "array", "items": {"type": "string"}}}, "required": ["best", "summary"]})
+        async def verdict_write(args):
+            return await guarded(tools.verdict_write, bool(args["best"]), args["summary"], args.get("tradeoffs") or [])
+
+        all_tools += [decide, escalate, propose_role, verdict_write]
 
     wanted = ROLE_TOOLS.get(role_id or "", [])
 
     if "brief_update" in wanted:
         @tool("moshpit_brief_update",
-              "Write or update one section of the brief, and set whether it is complete. section is one of "
-              "vision, users, scope, non_goals, constraints, acceptance, open_questions. Give text (the full new "
-              "text of the section, Markdown), complete, or both.",
+              "Write or update one section of the brief, and set whether it is complete. section is one of goal, "
+              "metric, owner, users, scope, out_of_scope, acceptance, requirements, prework, assumptions, "
+              "open_decisions, extras, questions. Give text (the full new text of the section, Markdown), complete, "
+              "or both.",
               {"type": "object", "properties": {
                   "section": {"type": "string"}, "text": {"type": "string"}, "complete": {"type": "boolean"}},
                "required": ["section"]})
@@ -122,6 +141,61 @@ def build_tools(tools: RunTools, lead: bool = False, role_id: str | None = None)
             return await guarded(tools.brief_update, args["section"], args.get("text"), args.get("complete"))
 
         all_tools.append(brief_update)
+
+    if "architecture_update" in wanted:
+        @tool("moshpit_architecture_update",
+              "Write or update one section of the architecture, and set whether it is complete. section is one of "
+              "current_state, decisions, risks, roadmap, costs. Give text (the full new text of the section, "
+              "Markdown), complete, or both.",
+              {"type": "object", "properties": {
+                  "section": {"type": "string"}, "text": {"type": "string"}, "complete": {"type": "boolean"}},
+               "required": ["section"]})
+        async def architecture_update(args):
+            return await guarded(tools.architecture_update, args["section"], args.get("text"), args.get("complete"))
+
+        all_tools.append(architecture_update)
+
+    if "estimate_write" in wanted:
+        @tool("moshpit_estimate_write",
+              "Write the estimate: {epics: [{id, title, conditional, tasks: [{id, title, role, hours, priority "
+              "(must, should or could), input, output, refs, blocker, assumption}]}]}. It replaces the earlier "
+              "estimate. Returns the totals per role and priority, the overhead, and the problems to fix.",
+              {"type": "object", "properties": {"estimate": {"type": "object"}}, "required": ["estimate"]})
+        async def estimate_write(args):
+            return await guarded(tools.estimate_write, args["estimate"])
+
+        all_tools.append(estimate_write)
+
+    if "discovery_ready" in wanted:
+        @tool("moshpit_discovery_ready",
+              "Say your Discovery document is complete. Refused with the missing section keys when a required "
+              "section is not complete. When both agents are ready, the challenge round starts.",
+              {"type": "object", "properties": {"note": {"type": "string"}}})
+        async def discovery_ready(args):
+            return await guarded(tools.discovery_ready, args.get("note") or "")
+
+        all_tools.append(discovery_ready)
+
+    if "challenge_write" in wanted:
+        @tool("moshpit_challenge_write",
+              "Write your challenge of the other document, against the goal of the project. verdict is ok or concerns.",
+              {"type": "object", "properties": {"text": {"type": "string"}, "verdict": {"type": "string"}},
+               "required": ["text", "verdict"]})
+        async def challenge_write(args):
+            return await guarded(tools.challenge_write, args["text"], args["verdict"])
+
+        all_tools.append(challenge_write)
+
+    if "feasibility_write" in wanted:
+        @tool("moshpit_feasibility_write",
+              "Write the feasibility note for a design version. verdict is ok, concerns or blocker.",
+              {"type": "object", "properties": {
+                  "version": {"type": "integer"}, "verdict": {"type": "string"}, "notes": {"type": "string"}},
+               "required": ["version", "verdict"]})
+        async def feasibility_write(args):
+            return await guarded(tools.feasibility_write, int(args["version"]), args["verdict"], args.get("notes") or "")
+
+        all_tools.append(feasibility_write)
 
     if "design_write" in wanted:
         @tool("moshpit_design_write",

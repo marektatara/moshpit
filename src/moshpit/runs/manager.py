@@ -41,7 +41,7 @@ HANDOFF_PROMPT = (
     "Keep it under 1,000 words. Do not do other work."
 )
 # Roles that work on the project, not on a task: they run in the project repo, in plan mode.
-TASKLESS_ROLES = ("analyst", "designer", "planner")
+TASKLESS_ROLES = ("analyst", "architect", "designer", "planner")
 RESUME_PROMPT = "The rate limit has reset. Continue where you left off."
 IDLE_PROMPT = ("You ended your turn without calling moshpit_done. If the task is finished, call moshpit_done "
                "now. If you are blocked, call moshpit_ask with your question. Do not stop without one of them.")
@@ -276,7 +276,7 @@ class RunManager:
         return await self._enqueue(entry, resolve_setup(role, agent)["mode"])
 
     async def start_phase_run(self, project_id: str, agent_id: str, prompt: str, actor_id: str = "moshpit") -> dict:
-        """Start an analyst, designer or planner run: no task, the project repo is its workdir."""
+        """Start an analyst, architect, designer or planner run: no task, the project repo is its workdir."""
         with self._db() as c:
             _, agent, _, role = self._load(c, project_id, agent_id, None)
             if role["id"] not in TASKLESS_ROLES:
@@ -1010,7 +1010,35 @@ class _Tools:
         return self.m.flow
 
     async def brief_update(self, section: str, text: str | None, complete: bool | None) -> str:
-        return await self._flow().brief_update(self.lv.project_id, self.lv.agent_id, section, text, complete)
+        if self.lv.role_id != "analyst":
+            raise PermissionError("only the analyst writes the brief")
+        return await self._flow().doc_update(self.lv.project_id, self.lv.agent_id, "brief", section, text, complete)
+
+    async def architecture_update(self, section: str, text: str | None, complete: bool | None) -> str:
+        self._architect_only()
+        return await self._flow().doc_update(self.lv.project_id, self.lv.agent_id, "architecture", section, text, complete)
+
+    def _architect_only(self) -> None:
+        if self.lv.role_id != "architect":
+            raise PermissionError("only the architect can do this")
+
+    async def estimate_write(self, estimate: dict) -> str:
+        self._architect_only()
+        return await self._flow().estimate_write(self.lv.project_id, self.lv.agent_id, estimate)
+
+    async def discovery_ready(self, note: str) -> str:
+        return await self._flow().discovery_ready(self.lv.project_id, self.lv.agent_id, self.lv.role_id, note)
+
+    async def challenge_write(self, text: str, verdict: str) -> str:
+        return await self._flow().challenge_write(self.lv.project_id, self.lv.agent_id, self.lv.role_id, text, verdict)
+
+    async def verdict_write(self, best: bool, summary: str, tradeoffs: list[str]) -> str:
+        self._lead_only()
+        return await self._flow().verdict_write(self.lv.project_id, self.lv.agent_id, best, summary, tradeoffs)
+
+    async def feasibility_write(self, version: int, verdict: str, notes: str) -> str:
+        self._architect_only()
+        return await self._flow().feasibility_write(self.lv.project_id, self.lv.agent_id, version, verdict, notes)
 
     async def design_write(self, screen: str, html: str, title: str | None) -> str:
         return await self._flow().design_write(self.lv.project_id, self.lv.agent_id, screen, html, title)

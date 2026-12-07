@@ -28,9 +28,9 @@ def audit_actions(client, pid="demo"):
 
 
 def test_create_project_from_template(project):
-    assert project["id"] == "demo" and project["current_phase"] == "intake"
-    assert [p["id"] for p in project["phases"]] == ["intake", "design", "build"]
-    assert len(project["roles"]) == 11 and len(project["agents"]) == 11
+    assert project["id"] == "demo" and project["current_phase"] == "discovery"
+    assert [p["id"] for p in project["phases"]] == ["discovery", "design", "build"]
+    assert len(project["roles"]) == 12 and len(project["agents"]) == 12
     assert project["roles"][0]["avatar_family"]["glyph"]
     assert project["max_parallel_agents"] == 30
 
@@ -70,7 +70,7 @@ def test_tasks_create_list_and_audit(client, project):
     r = client.post("/v1/projects/demo/tasks", json={"title": "Write brief"})
     assert r.status_code == 201
     t = r.json()
-    assert t["id"] == "T-1" and t["status"] == "backlog" and t["phase_id"] == "intake"
+    assert t["id"] == "T-1" and t["status"] == "backlog" and t["phase_id"] == "discovery"
     assert t["branch"] == "task/T-1"
     assert client.post("/v1/projects/demo/tasks", json={"title": "b"}).json()["id"] == "T-2"
     assert [x["id"] for x in client.get("/v1/projects/demo/tasks").json()["items"]] == ["T-1", "T-2"]
