@@ -812,7 +812,21 @@ class _Tools:
     async def decide(self, approval_id: str, decision: str, reason: str) -> str:
         if decision not in ("approve", "reject"):
             raise ValueError("decision must be approve or reject")
-        return json.dumps(await self.m.gate.decide(approval_id, decision, reason, self.lv.agent_id))
+        self._lead_only()
+        out = await self.m.gate.decide(approval_id, decision, reason, self.lv.agent_id,
+                                       project_id=self.lv.project_id)
+        return json.dumps(out)
+
+    async def escalate(self, approval_id: str, recommendation: str) -> str:
+        self._lead_only()
+        out = await self.m.gate.escalate(approval_id, recommendation, self.lv.agent_id,
+                                         project_id=self.lv.project_id)
+        return json.dumps(out)
+
+    def _lead_only(self) -> None:
+        """Lead identity comes from the run, never from the caller: only the lead's own session decides."""
+        if not self.lv.lead:
+            raise PermissionError("only the lead agent's own session can do this")
 
     async def propose_role(self, role: dict) -> str:
         d = await self.m._ask_gate(self.lv, "role", {"role": role})

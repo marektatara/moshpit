@@ -1,7 +1,7 @@
 """The moshpit MCP server that every worker gets (in process, one per run).
 
 The tools act on the current run. The run manager implements `RunTools`.
-decide and propose_role exist only for the lead role.
+decide, escalate and propose_role exist only for the lead role.
 """
 
 from typing import Any, Protocol
@@ -15,6 +15,7 @@ class RunTools(Protocol):
     async def handoff(self, note: str) -> str: ...
     async def done(self, summary: str, commits: list[str]) -> str: ...
     async def decide(self, approval_id: str, decision: str, reason: str) -> str: ...
+    async def escalate(self, approval_id: str, recommendation: str) -> str: ...
     async def propose_role(self, role: dict) -> str: ...
 
 
@@ -26,7 +27,7 @@ def _text(text: str, is_error: bool = False) -> dict[str, Any]:
 
 
 def tool_names(lead: bool) -> list[str]:
-    names = ["status", "ask", "handoff", "done"] + (["decide", "propose_role"] if lead else [])
+    names = ["status", "ask", "handoff", "done"] + (["decide", "escalate", "propose_role"] if lead else [])
     return [f"moshpit_{n}" for n in names]
 
 
@@ -82,12 +83,18 @@ def build_tools(tools: RunTools, lead: bool = False) -> list:
         async def decide(args):
             return await guarded(tools.decide, args["approval_id"], args["decision"], args["reason"])
 
+        @tool("moshpit_escalate",
+              "Lead only: hand an open approval to the human, with your recommendation.",
+              {"approval_id": str, "recommendation": str})
+        async def escalate(args):
+            return await guarded(tools.escalate, args["approval_id"], args["recommendation"])
+
         @tool("moshpit_propose_role",
               "Lead only: propose a new or changed role. Raises the role gate.",
               {"type": "object", "properties": {"role": {"type": "object"}}, "required": ["role"]})
         async def propose_role(args):
             return await guarded(tools.propose_role, args["role"])
 
-        all_tools += [decide, propose_role]
+        all_tools += [decide, escalate, propose_role]
 
     return all_tools

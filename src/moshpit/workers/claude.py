@@ -175,7 +175,7 @@ class ClaudeAdapter:
         if spec.moshpit_server is not None:
             servers["moshpit"] = spec.moshpit_server
         moshpit_tools = [f"mcp__moshpit__{n}" for n in ("status", "ask", "handoff", "done", "decide",
-                                                        "propose_role")]
+                                                        "escalate", "propose_role")]
 
         async def keepalive(_input, _tool_use_id, _ctx):  # the Python SDK needs a PreToolUse hook
             return {"continue_": True}

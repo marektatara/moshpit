@@ -692,3 +692,27 @@ def test_recover_marks_leftover_runs_interrupted(env):
     env.conn.commit()
     env.mgr.recover()
     assert env.run("A-05.9")["status"] == "interrupted" and env.agent("A-05")["status"] == "paused"
+
+
+def test_only_the_lead_run_can_decide_or_escalate(env):
+    out = {}
+
+    async def behavior(client, text):
+        yield init_msg()
+        t = tools_of(client)
+        for name, args in (("decide", ("AP-3", "approve", "x")), ("escalate", ("AP-3", "ask"))):
+            try:
+                await getattr(t, name)(*args)
+            except PermissionError as e:
+                out[name] = str(e)
+        yield result_msg()
+
+    env.sdk.behavior = behavior
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)  # a backend dev, not the lead
+        await env.until(lambda: len(out) == 2)
+
+    run(go())
+    assert env.gate.decided == [] and env.gate.escalated == []

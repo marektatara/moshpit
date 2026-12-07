@@ -1,0 +1,97 @@
+"""EngineGate: the GateClient that workers use, backed by the gate engine and approvals."""
+
+from pathlib import Path
+
+from moshpit import db
+from moshpit.events import EventBus
+from moshpit.gates import approvals
+from moshpit.workers.base import Decision
+
+POINT_TO_GATE = {"spec": "spec", "risky": "risky", "stuck": "stuck", "role": "role"}
+ARG_KEYS = ("command", "file_path", "url", "path", "pattern")
+
+
+def action_string(action: dict) -> str | None:
+    """Claude Code permission syntax for a tool call: `Bash(git push origin)`, or the bare tool name."""
+    tool = action.get("tool")
+    if not tool:
+        return None
+    inp = action.get("input") or {}
+    for key in ARG_KEYS:
+        if isinstance(inp.get(key), str) and inp[key]:
+            return f"{tool}({inp[key]})"
+    return tool
+
+
+def _title(point: str, action: dict, action_str: str | None) -> str:
+    if point == "spec":
+        return "Approve the spec (plan)"
+    if point == "risky":
+        return f"Allow {action_str or 'a tool call'}"[:200]
+    if point == "role":
+        return f"Role proposal: {(action.get('role') or {}).get('id', 'new role')}"
+    text = action.get("question") or ((action.get("questions") or [{}])[0].get("text")) or action.get("reason")
+    return f"Question: {text}"[:200] if text else "Agent is stuck"
+
+
+class EngineGate:
+    """Raises the right gate for a worker request and waits for the decision.
+
+    A request is mapped as: approve -> allow, reject -> deny with the note, answer -> allow with
+    updated_input["answer"], auto -> allow at once, deny rule -> deny with the reason, no approval.
+    """
+
+    def __init__(self, db_path: Path | str, bus: EventBus, wait_timeout: float | None = None):
+        self.db_path, self.bus, self.wait_timeout = Path(db_path), bus, wait_timeout
+
+    def _connect(self):
+        return db.connect(self.db_path)
+
+    async def request_decision(self, gate_point: str, role: str, action: dict, context: dict) -> Decision:
+        if gate_point not in POINT_TO_GATE:
+            return Decision(False, f"unknown gate point '{gate_point}'")
+        pid = context["project_id"]
+        action_str = action_string(action) if gate_point == "risky" else None
+        conn = self._connect()
+        try:
+            res = approvals.raise_gate(
+                conn, self.bus, pid, POINT_TO_GATE[gate_point], _title(gate_point, action, action_str),
+                role=role, action=action_str, task_id=context.get("task_id"), agent_id=context.get("agent_id"),
+                run_id=context.get("run_id"), request_id=context.get("request_id"), payload=dict(action))
+        finally:
+            conn.close()
+        if res.outcome == "denied":
+            return Decision(False, res.decision.reason or "Denied by a gate rule.")
+        if res.outcome == "approved":
+            return Decision(True)
+        a = await approvals.wait_for_decision(self.bus, self._connect, pid, res.approval["id"],
+                                              timeout=self.wait_timeout)
+        return self._map(a)
+
+    @staticmethod
+    def _map(a: dict) -> Decision:
+        note = a.get("decision_note")
+        if a["status"] == "approved":
+            return Decision(True, note)
+        if a["status"] == "answered":
+            return Decision(True, note, updated_input={"answer": a["answer"]})
+        if a["status"] == "rejected":
+            return Decision(False, note or "Rejected.")
+        return Decision(False, "The approval expired.")
+
+    async def decide(self, approval_id: str, decision: str, reason: str, decided_by: str, *,
+                     project_id: str) -> dict:
+        """The lead agent's decision (moshpit_decide). Only the lead's own session calls this."""
+        conn = self._connect()
+        try:
+            return approvals.decide(conn, self.bus, project_id, approval_id, decision, decider_kind="lead",
+                                    decider_id=decided_by, note=reason)
+        finally:
+            conn.close()
+
+    async def escalate(self, approval_id: str, reason: str, decided_by: str, *, project_id: str) -> dict:
+        conn = self._connect()
+        try:
+            return approvals.escalate(conn, self.bus, project_id, approval_id, decider_id=decided_by, note=reason)
+        finally:
+            conn.close()

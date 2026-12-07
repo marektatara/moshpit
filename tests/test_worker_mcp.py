@@ -29,6 +29,10 @@ class Recorder:
         self.calls.append(("decide", approval_id, decision, reason))
         return "decided"
 
+    async def escalate(self, approval_id, recommendation):
+        self.calls.append(("escalate", approval_id, recommendation))
+        return "escalated"
+
     async def propose_role(self, role):
         self.calls.append(("propose_role", role))
         return "proposed"
@@ -38,10 +42,10 @@ def by_name(tools):
     return {t.name: t for t in tools}
 
 
-def test_worker_gets_four_tools_and_lead_gets_six():
+def test_worker_gets_four_tools_and_lead_gets_seven():
     assert sorted(by_name(build_tools(Recorder(), lead=False))) == sorted(tool_names(False))
     assert sorted(by_name(build_tools(Recorder(), lead=True))) == sorted(tool_names(True))
-    assert "moshpit_decide" not in tool_names(False) and "moshpit_propose_role" not in tool_names(False)
+    assert "moshpit_decide" not in tool_names(False) and "moshpit_escalate" not in tool_names(False) and "moshpit_propose_role" not in tool_names(False)
 
 
 def test_tools_call_the_run_and_return_text():
@@ -56,6 +60,7 @@ def test_tools_call_the_run_and_return_text():
             await t["moshpit_done"].handler({"summary": "s"}),
             await t["moshpit_done"].handler({"summary": "s", "commits": ["c1"]}),
             await t["moshpit_decide"].handler({"approval_id": "AP-1", "decision": "approve", "reason": "ok"}),
+            await t["moshpit_escalate"].handler({"approval_id": "AP-1", "recommendation": "ask"}),
             await t["moshpit_propose_role"].handler({"role": {"id": "x"}}),
             await t["moshpit_handoff"].handler({"note": "n"}),
         ]
@@ -63,7 +68,7 @@ def test_tools_call_the_run_and_return_text():
 
     out = asyncio.run(go())
     assert [o["content"][0]["text"] for o in out] == ["ok", "answer", "answer", "done", "done", "decided",
-                                                      "proposed", "saved"]
+                                                      "escalated", "proposed", "saved"]
     assert rec.calls[1] == ("ask", "q?", [], None) and rec.calls[2] == ("ask", "q?", ["a"], "a")
     assert rec.calls[4] == ("done", "s", ["c1"])
 
