@@ -201,7 +201,7 @@ def make_api(tmp_path, repo, monkeypatch, *, eval_command=None, auto_review=True
     app = create_app(tmp_path / "api.db")
     sdk = FakeSDK()
     app.state.runs = RunManager(app.state.db_path, app.state.bus, OkAdapter(sdk), EngineGate(app.state.db_path, app.state.bus),
-                                tmp_path / "data", auth_check=False)
+                                tmp_path / "data", auth_check=False, idle_nudge=False)
     app.state.flow.auto_review = auto_review
     for k, v in flow_kw.items():
         setattr(app.state.flow, k, v)

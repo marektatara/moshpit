@@ -42,11 +42,29 @@ HANDOFF_PROMPT = (
 # Roles that work on the project, not on a task: they run in the project repo, in plan mode.
 TASKLESS_ROLES = ("analyst", "designer", "planner")
 RESUME_PROMPT = "The rate limit has reset. Continue where you left off."
+IDLE_PROMPT = ("You ended your turn without calling moshpit_done. If the task is finished, call moshpit_done "
+               "now. If you are blocked, call moshpit_ask with your question. Do not stop without one of them.")
 HANDOFF_MAX_WORDS = 1500
 RULES_FOOTER = (
     "\n\nYou work as a moshpit agent. Use moshpit_status for short progress notes, moshpit_ask when "
     "you need a decision, and call moshpit_done with a summary when the task is finished."
 )
+
+
+def bash_hint(allow: list[str]) -> str:
+    """One line on Bash use, from the role's allow list. Agents that probe with pwd or ls waste turns
+    on refused gate requests (usage test, 2026-12-07)."""
+    cmds = [p[5:-1] for p in allow if p.startswith("Bash(") and p.endswith(")")]
+    line = ("\n\nYour working directory is already set. Use Read, Glob and Grep to look at files, "
+            "not Bash (no pwd, ls, cat or find).")
+    if "Bash" in allow:
+        return line
+    if cmds:
+        return line + " Bash you may run without asking: " + ", ".join(f"`{c}`" for c in cmds) + \
+            ". Other Bash commands go to a gate and may be refused."
+    return line + " Every Bash command goes to a gate and may be refused, so use it only when needed."
+
+
 # Event kinds the worker emits, mapped to stored run event kinds.
 STORED_KIND = {"started": "system", "finished": "system", "assistant_text": "assistant"}
 
@@ -134,6 +152,7 @@ class _Live:
     exit_reason: str | None = None
     context_fraction: float = 0.0
     waiting: int = 0  # open gate requests
+    idle_nudges: int = 0  # turns ended without moshpit_done
     asks: dict[str, asyncio.Task] = field(default_factory=dict)
     gate_tasks: set[asyncio.Task] = field(default_factory=set)
     ready: asyncio.Event = field(default_factory=asyncio.Event)  # set when the session exists
@@ -158,13 +177,13 @@ class RunManager:
                  jitter: Callable[[float, float], float] = random.uniform,
                  ask_wait_s: float = 240.0, auth_check: bool = True, jitter_max_s: float = 30.0,
                  backoff_base_s: float = 30.0, backoff_cap_s: float = 900.0, poll_min_s: float = 60.0,
-                 poll_on_start: bool = False):
+                 poll_on_start: bool = False, idle_nudge: bool = True):
         self.db_path, self.bus, self.adapter, self.gate = Path(db_path), bus, adapter, gate
         self.data_dir = Path(data_dir)
         self._sleep, self._clock, self._jitter = sleep, clock, jitter
         self.ask_wait_s, self.auth_check = ask_wait_s, auth_check
         self.jitter_max_s, self.backoff_base_s, self.backoff_cap_s = jitter_max_s, backoff_base_s, backoff_cap_s
-        self.poll_min_s, self.poll_on_start = poll_min_s, poll_on_start
+        self.poll_min_s, self.poll_on_start, self.idle_nudge = poll_min_s, poll_on_start, idle_nudge
         self.known_seats: dict[str, Seat] = {"default": Seat("default", None)}
         self.live: dict[tuple[str, str], _Live] = {}
         self.queue: list[_Entry] = []
@@ -446,7 +465,8 @@ class RunManager:
         live.spec = RunSpec(
             run_id=e.run_id, agent_id=e.agent_id, prompt=e.prompt,
             workdir=task["worktree_path"] if task else project["repo_path"],
-            system_append="\n\n".join([role["prompt"], agent["prompt_additions"], *rules]).strip() + RULES_FOOTER,
+            system_append="\n\n".join([role["prompt"], agent["prompt_additions"], *rules]).strip() + RULES_FOOTER
+            + bash_hint(list(setup["tools"].get("allow", []))),
             model=setup["model"], mode=setup["mode"],
             allowed_tools=list(setup["tools"].get("allow", [])), disallowed_tools=list(setup["tools"].get("deny", [])),
             max_turns=budget.get("max_turns"), budget=Budget(max_usd=budget.get("usd_per_task")),
@@ -716,7 +736,30 @@ class RunManager:
             self._event(live, None, "system", {"event": "handoff_requested", "context": ctx["fraction"]})
             await self._send(live, HANDOFF_PROMPT)
             return
+        if self.idle_nudge and live.task_id and not live.lead and not live.waiting and not live.asks:
+            # A task run that stops talking without moshpit_done would hold its slot forever.
+            if live.idle_nudges < 1:
+                live.idle_nudges += 1
+                await self._send(live, IDLE_PROMPT)
+                return
+            t = asyncio.create_task(self._idle_stuck(live, str(d.get("result") or "")[:500]))
+            live.gate_tasks.add(t)
+            t.add_done_callback(live.gate_tasks.discard)
+            return
         self._set_agent(live.project_id, live.agent_id, status="waiting", step="idle")
+
+    async def _idle_stuck(self, live: _Live, last: str) -> None:
+        """Ask the stuck gate: allow = continue with the decider's note, deny = stop the run."""
+        self._set_agent(live.project_id, live.agent_id, status="stuck", step="ended without done")
+        d = await self._ask_gate(live, "stuck", {"reason": "ended without done", "last_message": last}, {})
+        if (live.project_id, live.run_id) not in self.live:
+            return
+        if d.allow:
+            live.idle_nudges = 0
+            await self._send(live, "Continue. " + (d.message or "Finish the task, then call moshpit_done."))
+        else:
+            self._set_agent(live.project_id, live.agent_id, status="stuck", step="ended without done")
+            await self.adapter.stop(live.handle, "stopped")
 
     async def _finish(self, live: _Live) -> None:
         reason = live.exit_reason or "completed"

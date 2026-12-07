@@ -17,7 +17,7 @@ def api(tmp_path, repo, monkeypatch):
     app = create_app(tmp_path / "api.db")
     sdk = FakeSDK()
     app.state.runs = RunManager(app.state.db_path, app.state.bus, OkAdapter(sdk), FakeGate(),
-                                tmp_path / "data", auth_check=False)
+                                tmp_path / "data", auth_check=False, idle_nudge=False)
     with TestClient(app) as c:
         c.sdk = sdk
         assert c.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)}).status_code == 201

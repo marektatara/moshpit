@@ -718,6 +718,39 @@ def test_only_the_lead_run_can_decide_or_escalate(env):
     assert env.gate.decided == [] and env.gate.escalated == []
 
 
+# turn ends without moshpit_done -----------------------------------------------------------------
+
+def test_bash_hint_lists_allowed_commands():
+    from moshpit.runs.manager import bash_hint
+    h = bash_hint(["Read", "Bash(pytest*)", "Bash(git status)"])
+    assert "no pwd, ls, cat or find" in h and "`pytest*`, `git status`" in h and "may be refused" in h
+    assert "without asking" not in bash_hint(["Read"]) and "may be refused" in bash_hint(["Read"])
+    assert "refused" not in bash_hint(["Bash"])
+
+
+def test_idle_task_run_is_nudged_then_raises_the_stuck_gate(env):
+    async def behavior(client, text):
+        yield init_msg()
+        yield text_msg("I am blocked, not calling done")
+        yield result_msg()
+
+    env.sdk.behavior = behavior
+    env.mgr.idle_nudge = True
+    env.gate.decisions = {"stuck": Decision(False, "stop it")}
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: env.run("A-05.1")["status"] != "running")
+
+    run(go())
+    prompts = env.client(0).prompts
+    assert len(prompts) == 2 and "without calling moshpit_done" in prompts[1]
+    [(point, role, action, ctx)] = env.gate.calls
+    assert point == "stuck" and action["reason"] == "ended without done"
+    assert env.run("A-05.1")["exit_reason"] == "stopped"
+
+
 # seat meter polling ---------------------------------------------------------------------------
 
 USAGE_RESP = {"rate_limits": {
