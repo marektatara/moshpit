@@ -8,7 +8,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from moshpit import audit, db
-from moshpit.flow import checks, design, discovery, plan, sources
+from moshpit.flow import checks, design, discovery, plan, po, sources
 from moshpit.flow import next_action as next_mod
 from moshpit.flow.gitio import commit_paths
 from moshpit.flow.service import FlowService
@@ -35,6 +35,11 @@ class PastedLinks(BaseModel):
     text: str = Field(min_length=1, max_length=100_000)
     note: str = Field(default="", max_length=sources.MAX_NOTE)
     fetch: bool = True
+
+
+class Override(BaseModel):
+    answer: str = Field(min_length=1, max_length=2000)
+    note: str = Field(default="", max_length=500)
 
 
 class SectionEdit(BaseModel):
@@ -90,6 +95,26 @@ def _proj(request: Request, c, pid: str) -> dict:
 @router.get("/discovery")
 def get_discovery(pid: str, request: Request, c: sqlite3.Connection = Conn):
     return _flow(request).discovery_view(c, pid)
+
+
+@router.get("/inbox")
+def inbox(pid: str, request: Request, c: sqlite3.Connection = Conn):
+    """The PO inbox: business questions and advisor proposals (open first), and the decisions file."""
+    _proj(request, c, pid)
+    return _flow(request).inbox(c, pid)
+
+
+@router.get("/decisions")
+def decisions(pid: str, request: Request, c: sqlite3.Connection = Conn):
+    p = _proj(request, c, pid)
+    return {"items": po.list_decisions(p["repo_path"])}
+
+
+@router.post("/decisions/{did}/override", status_code=201)
+def override_decision(pid: str, did: str, body: Override, request: Request, c: sqlite3.Connection = Conn):
+    """The PO replaces an answer; the old one stays in the file, marked replaced."""
+    _proj(request, c, pid)
+    return _flow(request).override_decision(c, pid, did, body.answer, body.note)
 
 
 @router.get("/discovery/sources")

@@ -33,6 +33,11 @@ def _commit_gates_file(repo: Path, autonomy: str) -> str | None:
         return None
 
 
+def _gate_payload(conn, project_id: str, aid: str) -> tuple[str, dict]:
+    a = approvals.get(conn, project_id, aid)
+    return a["gate"], a["payload"]
+
+
 def set_autonomy(conn, bus, project_id: str, autonomy: str, *, actor_id: str) -> dict:
     if autonomy not in MODES:
         raise GateError(422, "UNKNOWN_AUTONOMY", f"autonomy must be one of {', '.join(MODES)}")
@@ -65,7 +70,8 @@ def set_autonomy(conn, bus, project_id: str, autonomy: str, *, actor_id: str) ->
             "SELECT a.id FROM approval a LEFT JOIN agent g ON g.project_id = a.project_id AND g.id = a.agent_id"
             " WHERE a.project_id = ? AND a.status = 'open' AND a.mode = 'human'"
             " AND (g.role_id IS NULL OR g.role_id != ?)", (project_id, lead_role)).fetchall()
-        moved = [r["id"] for r in rows]
+        moved = [r["id"] for r in rows
+                 if not approvals.human_only(*_gate_payload(conn, project_id, r["id"]))]
         for aid in moved:
             conn.execute("UPDATE approval SET mode = 'lead' WHERE project_id = ? AND id = ?", (project_id, aid))
             audit.record(conn, project_id, "moved approval to lead", "approval", aid,

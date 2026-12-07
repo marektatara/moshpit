@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 SLUG = r"^[a-z0-9][a-z0-9-]*$"
 Status = Literal["proposed", "active", "retired"]
-GateName = Literal["phase", "spec", "risky", "merge", "budget", "stuck", "role"]
+GateName = Literal["phase", "spec", "risky", "merge", "budget", "stuck", "role", "question", "proposal"]
 GateMode = Literal["human", "lead", "reviewer", "auto", "deny"]
 
 

@@ -16,7 +16,7 @@ import anyio
 
 from moshpit import audit, db
 from moshpit.events import append_run_event
-from moshpit.flow import checks, design, discovery, merge, plan, sources
+from moshpit.flow import checks, design, discovery, merge, plan, po, sources
 from moshpit.flow.discovery import publish
 from moshpit.flow.gitio import commit_paths, git
 from moshpit.digest import lead_prompt
@@ -907,6 +907,99 @@ class FlowService:
         return merge.merge_task(c, self.bus, self.project(c, pid), tasks.get(c, pid, tid),
                                 actor_type="human", actor_id=self.actor)
 
+    # PO questions (M5) -----------------------------------------------------------------------
+
+    def ask_po(self, pid: str, agent_id: str, run_id: str, task_id: str | None, role: str, question: str,
+               context: str, options: list[str], recommendation: str | None, blocking: bool) -> dict:
+        """A business question for the PO. Returns {known: decision} when it was answered before, else
+        {approval} (open), {auto: True} (a gate rule approved it) or {denied: reason}."""
+        q, ctx, opts = po.check_question(question, context, options)
+        with self.conn() as c:
+            p = self.project(c, pid)
+            known = po.find_answer(p["repo_path"], q)
+            if known:
+                return {"known": known}
+            payload = {"question": q, "context": ctx, "options": opts, "recommendation": (recommendation or "").strip()[:2000],
+                       "blocking": bool(blocking)}
+            res = approvals.raise_gate(c, self.bus, pid, "question", f"PO: {q}"[:200], role=role, task_id=task_id,
+                                       agent_id=agent_id, run_id=run_id, payload=payload)
+        if res.outcome == "denied":
+            return {"denied": res.decision.reason or "denied by a gate rule"}
+        if res.outcome == "approved":
+            return {"auto": True}
+        return {"approval": res.approval}
+
+    def question_decided(self, c, a: dict) -> dict:
+        """A PO question was answered or rejected: write the decision and tell the asking run."""
+        p, pl = self.project(c, a["project_id"]), a["payload"]
+        if a["status"] == "answered":
+            answer = po.answer_text(a["answer"])
+        else:
+            answer = "Not answered: " + (a["decision_note"] or "the PO leaves it to you") + \
+                (f". Go with the recommendation: {pl['recommendation']}" if pl.get("recommendation") else "")
+        by = "human" if a["decider_kind"] == "human" else "lead (autonomous)"
+        asked = f"{a['agent_id'] or 'moshpit'}" + (f" on {a['task_id']}" if a["task_id"] else "") + \
+            (", blocking" if pl.get("blocking") else "")
+        d = po.add(c, p, pl.get("question") or a["title"], answer, by=by, asked_by=asked, approval_id=a["id"],
+                   context=pl.get("context") or "", note=a["decision_note"] or "")
+        audit.record(c, p["id"], "recorded decision", "decision", d["id"], {"approval": a["id"], "by": by},
+                     actor_type="agent" if a["decider_kind"] == "lead" else "human", actor_id=a["decided_by"] or self.actor)
+        c.commit()
+        publish(self.bus, p["id"], "inbox", event="decided", approval_id=a["id"], decision=d["id"])
+        if a["run_id"]:
+            self._later(self._tell_asker, p["id"], a["run_id"], a["id"],
+                        f"The PO answered your question {a['id']} ({d['id']}): {pl.get('question')}\nAnswer: {answer}\n"
+                        "Go on with the task.")
+        return {"decision": d["id"]}
+
+    def override_decision(self, c, pid: str, did: str, answer: str, note: str = "") -> dict:
+        """The PO replaces an answer (for example one the lead gave in autonomous mode)."""
+        p = self.project(c, pid)
+        old = po.get(p["repo_path"], did)
+        if old["kind"] != "question" or old["replaced_by"]:
+            raise GateError(409, "NOT_OVERRIDABLE", f"{did} is not a live answer to a question")
+        if not (answer or "").strip():
+            raise GateError(422, "ANSWER_REQUIRED", "an answer is required")
+        d = po.add(c, p, old["question"], answer.strip(), by="human", asked_by=old["asked_by"],
+                   approval_id=old["approval_id"], context=old["context"], note=note, replaces=did)
+        audit.record(c, pid, "overrode decision", "decision", did, {"new": d["id"], "note": note}, actor_id=self.actor)
+        c.commit()
+        publish(self.bus, pid, "inbox", event="override", decision=d["id"])
+        row = c.execute("SELECT run_id FROM approval WHERE project_id = ? AND id = ?", (pid, old["approval_id"] or "")).fetchone()
+        if row and row["run_id"]:
+            self._later(self._tell_asker, pid, row["run_id"], old["approval_id"],
+                        f"The PO changed the answer to {old['question']}\nNew answer ({d['id']}, replaces {did}): {d['answer']}")
+        return d
+
+    async def _tell_asker(self, pid: str, run_id: str, aid: str, text: str) -> None:
+        """Send the answer to the asking run if it is still live; it may be mid-turn, so try again shortly."""
+        mgr = self.get_mgr()
+        lv = mgr.live.get((pid, run_id))
+        if not lv:
+            return
+        lv.po_wait.discard(aid)
+        for _ in range(self.max_tries):
+            if (pid, run_id) not in mgr.live:
+                return
+            try:
+                await mgr.send_message(pid, run_id, text)
+                return
+            except RunError as e:
+                if e.code not in ("TURN_RUNNING", "SEAT_PAUSED", "RUN_NOT_ACTIVE"):
+                    raise
+                await asyncio.sleep(self.poll_s)
+
+    def inbox(self, c, pid: str) -> dict:
+        p = self.project(c, pid)
+        rows = [approvals.get(c, pid, r["id"]) for r in c.execute(
+            "SELECT id FROM approval WHERE project_id = ? AND gate IN ('question','proposal')"
+            " ORDER BY status != 'open', rowid DESC LIMIT 200", (pid,))]
+        return {"questions": [a for a in rows if a["gate"] == "question"],
+                "proposals": [a for a in rows if a["gate"] == "proposal"],
+                "decisions": po.list_decisions(p["repo_path"]),
+                "open": sum(1 for a in rows if a["status"] == "open"),
+                "blocking": sum(1 for a in rows if a["status"] == "open" and a["payload"].get("blocking"))}
+
     # gate side effects of the flow -----------------------------------------------------------
 
     def _gate_out(self, c, res) -> dict:
@@ -917,6 +1010,8 @@ class FlowService:
 
     def after_decision(self, c, a: dict) -> dict:
         """Called after an approval was approved over HTTP (or by auto): do what the flow needs next."""
+        if a["gate"] == "question" and a["status"] in ("answered", "rejected"):
+            return self.question_decided(c, a)
         if a["status"] == "rejected" and a["gate"] == "phase" and a["payload"].get("phase_id") == "discovery":
             return self.discovery_rejected(c, a)  # the note goes to both agents, the stage goes back to working
         if a["status"] != "approved":

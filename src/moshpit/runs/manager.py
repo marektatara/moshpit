@@ -110,10 +110,21 @@ def resolve_setup(role: dict, agent: dict) -> dict:
     return out
 
 
-def build_prompt(task: dict, note: str | None = None) -> str:
+def decisions_block(repo) -> str:
+    """The PO decisions for a task prompt (flow/po.py); '' when there are none or the file is unreadable."""
+    try:
+        from moshpit.flow import po
+        return po.prompt_block(repo)
+    except Exception:
+        return ""
+
+
+def build_prompt(task: dict, note: str | None = None, decisions: str = "") -> str:
     parts = [f"Task {task['id']}: {task['title']}", f"Branch: {task['branch']}"]
     if task.get("description"):
         parts.append(task["description"])
+    if decisions:
+        parts.append(decisions)
     if note:
         parts.append("You continue earlier work of another session. Its handoff note:\n\n" + note)
     return "\n\n".join(parts)
@@ -171,6 +182,7 @@ class _Live:
     waiting: int = 0  # open gate requests
     idle_nudges: int = 0  # turns ended without moshpit_done
     asks: dict[str, asyncio.Task] = field(default_factory=dict)
+    po_wait: set[str] = field(default_factory=set)  # open blocking PO questions: the run waits for the answer
     gate_tasks: set[asyncio.Task] = field(default_factory=set)
     ready: asyncio.Event = field(default_factory=asyncio.Event)  # set when the session exists
 
@@ -260,7 +272,9 @@ class RunManager:
             c.execute("UPDATE agent SET task_id = ? WHERE project_id = ? AND id = ?", (task_id, project_id, agent_id))
             c.execute("UPDATE task SET agent_id = ? WHERE project_id = ? AND id = ?", (agent_id, project_id, task_id))
             c.commit()
-        entry = self._entry(project_id, agent_id, run_id, prompt or build_prompt(task), task, lead, agent)
+        decisions = decisions_block(project["repo_path"])
+        text = (prompt + ("\n\n" + decisions if decisions else "")) if prompt else build_prompt(task, decisions=decisions)
+        entry = self._entry(project_id, agent_id, run_id, text, task, lead, agent)
         return await self._enqueue(entry, setup["mode"])
 
     async def start_lead(self, project_id: str, prompt: str | None = None) -> dict:
@@ -781,6 +795,10 @@ class RunManager:
             self._event(live, None, "system", {"event": "handoff_requested", "context": ctx["fraction"]})
             await self._send(live, HANDOFF_PROMPT)
             return
+        if live.po_wait:  # a blocking PO question: wait quietly, the answer comes as a message
+            self._set_agent(live.project_id, live.agent_id, status="paused",
+                            step="waiting for the PO: " + ", ".join(sorted(live.po_wait)))
+            return
         if self.idle_nudge and live.task_id and not live.lead and not live.waiting and not live.asks:
             # A task run that stops talking without moshpit_done would hold its slot forever.
             if live.idle_nudges < 1:
@@ -848,7 +866,9 @@ class RunManager:
             n = db.next_id(c, live.project_id, "run:" + live.agent_id)
             c.commit()
         if task:
-            prompt = build_prompt(task, note)
+            with self._db() as c:
+                repo = c.execute("SELECT repo_path FROM project WHERE id = ?", (live.project_id,)).fetchone()[0]
+            prompt = build_prompt(task, note, decisions_block(repo))
         elif live.lead:  # the lead: a fresh digest plus its own note
             with self._db() as c:
                 prompt = lead_prompt(c, live.project_id, note)
@@ -980,6 +1000,36 @@ class _Tools:
             return f"The question was refused: {d.message or 'no reason given'}"
         answer = (d.updated_input or {}).get("answer")
         return str(answer if answer is not None else d.message or "approved")
+
+    async def ask_po(self, question: str, context: str, options: list[str], recommendation: str | None,
+                     blocking: bool) -> str:
+        lv = self.lv
+        if lv.role_id == "fetcher":
+            raise PermissionError("the source fetcher does not ask the PO")
+        out = self.m.flow.ask_po(lv.project_id, lv.agent_id, lv.run_id, lv.task_id, lv.role_id, question,
+                                 context, options, recommendation, blocking) if self.m.flow else None
+        if out is None:
+            raise RuntimeError("the project flow is not available")
+        if "known" in out:
+            d = out["known"]
+            return f"Already decided ({d['id']}): {d['answer']}. Follow it; do not ask again."
+        if "denied" in out:
+            return f"The question was refused: {out['denied']}. Go with your recommendation."
+        if "auto" in out:
+            return "A gate rule lets you decide this yourself. Go with your recommendation."
+        aid = out["approval"]["id"]
+        self.m._event(lv, None, "question", {"via": "moshpit_ask_po", "approval_id": aid, "question": question,
+                                              "blocking": bool(blocking)})
+        if blocking:
+            lv.po_wait.add(aid)
+            return (f"{aid} blocks this task. End your turn now and wait; moshpit sends the answer as a message. "
+                    "Do not work around the question.")
+        return f"Recorded as {aid}. Go on with your recommendation; the answer comes as a message."
+
+    async def answer(self, approval_id: str, answer: str, reason: str) -> str:
+        self._lead_only()
+        out = await self.m.gate.answer(approval_id, answer, reason, self.lv.agent_id, project_id=self.lv.project_id)
+        return json.dumps({k: out.get(k) for k in ("id", "status", "effects")})
 
     async def handoff(self, note: str) -> str:
         words = len(note.split())

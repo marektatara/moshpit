@@ -17,7 +17,8 @@ from moshpit.gates import phases, tasks
 from moshpit.gates.engine import Decision, decide_mode, load_policy
 from moshpit.gates.errors import GateError
 
-GATES = ("phase", "spec", "risky", "merge", "budget", "stuck", "role")
+GATES = ("phase", "spec", "risky", "merge", "budget", "stuck", "role", "question", "proposal")
+ANSWERABLE = ("stuck", "question")
 TERMINAL = ("approved", "rejected", "answered", "expired")
 OUTCOMES = {"approve": "approved", "reject": "rejected", "answer": "answered"}
 
@@ -83,6 +84,8 @@ def raise_gate(conn: sqlite3.Connection, bus, project_id: str, gate: str, title:
     policy, autonomy = load_policy(conn, project_id)
     decision = decide_mode(policy, gate, role=role, action=action, autonomy=autonomy,
                            amount=payload.get("requested") if gate == "budget" else None)
+    if human_only(gate, payload):
+        decision = Decision(decision.configured_mode, "human", decision.level, reason="always the PO")
     if task_id:
         tasks.get(conn, project_id, task_id)
     who = {"actor_type": "agent", "actor_id": agent_id} if agent_id else {"actor_type": "moshpit", "actor_id": "moshpit"}
@@ -153,6 +156,12 @@ def _side_effects_rejected(conn, a: dict, actor_type: str, actor_id: str) -> Non
 
 # ---- decide ----
 
+def human_only(gate: str, payload: dict) -> bool:
+    """Proposals and blocking PO questions always go to the human (the PO), whatever the rules and the
+    autonomy mode say. Only the human can decide them."""
+    return gate == "proposal" or (gate == "question" and bool(payload.get("blocking")))
+
+
 def _check_open(conn, bus, a: dict) -> None:
     if a["status"] != "open":
         raise GateError(409, "APPROVAL_NOT_OPEN", f"approval {a['id']} is {a['status']}, not open")
@@ -181,8 +190,10 @@ def decide(conn: sqlite3.Connection, bus, project_id: str, approval_id: str, out
         raise GateError(422, "UNKNOWN_DECIDER", "decider_kind must be human or lead")
     a = get(conn, project_id, approval_id)
     _check_open(conn, bus, a)
-    if outcome == "answer" and a["gate"] != "stuck":
-        raise GateError(422, "NOT_A_QUESTION", "only stuck gate approvals (questions) can be answered")
+    if outcome == "answer" and a["gate"] not in ANSWERABLE:
+        raise GateError(422, "NOT_A_QUESTION", "only questions (stuck and question gates) can be answered")
+    if outcome != "answer" and a["gate"] == "question" and outcome == "approve":
+        raise GateError(422, "ANSWER_OR_REJECT", "a PO question is answered or rejected, not approved")
     if outcome == "answer" and answer is None:
         raise GateError(422, "ANSWER_REQUIRED", "an answer is required")
     if decider_kind == "lead":

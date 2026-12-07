@@ -1,6 +1,7 @@
 """SQLite access: connection factory, schema at startup, small helpers."""
 
 import json
+import re
 import os
 import secrets
 import sqlite3
@@ -9,7 +10,7 @@ from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _ULID_CHARS = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 
@@ -45,8 +46,10 @@ def init_db(path: Path | str) -> None:
         if current > SCHEMA_VERSION:
             raise RuntimeError(f"database schema {current} is newer than this moshpit ({SCHEMA_VERSION})")
         if current < SCHEMA_VERSION:
-            conn.executescript(resources.files("moshpit").joinpath("schema.sql").read_text())
+            schema = resources.files("moshpit").joinpath("schema.sql").read_text()
+            conn.executescript(schema)
             _add_columns(conn)
+            _widen_gates(conn, schema)
             conn.execute("INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,))
             conn.commit()
     finally:
@@ -79,6 +82,19 @@ def _add_columns(conn: sqlite3.Connection) -> None:
               SELECT project_id, section, uid, complete, updated_at, created_at FROM brief_section_v2;
             DROP TABLE brief_section_v2;
         """)
+
+
+def _widen_gates(conn: sqlite3.Connection, schema: str) -> None:
+    """v4 adds the gate types question and proposal. SQLite cannot change a CHECK, so approval and
+    gate_rule are rebuilt from schema.sql when their CHECK lacks them. Rows are kept."""
+    for table in ("approval", "gate_rule"):
+        sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0]
+        if "'question'" in sql:
+            continue
+        create = re.search(rf"CREATE TABLE IF NOT EXISTS {table} \(.*?\n\);", schema, re.S).group(0)
+        cols = ", ".join(r["name"] for r in conn.execute(f"PRAGMA table_info({table})"))
+        conn.executescript(f"ALTER TABLE {table} RENAME TO {table}_v3;\n{create}\n"
+                           f"INSERT INTO {table} ({cols}) SELECT {cols} FROM {table}_v3;\nDROP TABLE {table}_v3;")
 
 
 def dumps(value) -> str:

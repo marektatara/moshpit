@@ -15,6 +15,14 @@ class Recorder:
         self.calls.append(("ask", question, options, recommendation))
         return "answer"
 
+    async def ask_po(self, question, context, options, recommendation, blocking):
+        self.calls.append(("ask_po", question, context, options, recommendation, blocking))
+        return "recorded"
+
+    async def answer(self, approval_id, answer, reason):
+        self.calls.append(("answer", approval_id, answer, reason))
+        return "answered"
+
     async def handoff(self, note):
         if not note.strip():
             raise ValueError("the note is empty")
@@ -86,7 +94,9 @@ def test_build_server_is_an_sdk_server_named_moshpit():
 
 def test_discovery_tools_are_routed_by_role():
     analyst, architect = tool_names(False, "analyst"), tool_names(False, "architect")
-    base = {"moshpit_status", "moshpit_ask", "moshpit_handoff", "moshpit_done"}
+    base = {"moshpit_status", "moshpit_ask", "moshpit_ask_po", "moshpit_handoff", "moshpit_done"}
+    assert "moshpit_ask_po" not in tool_names(False, "fetcher")              # the fetcher never asks the PO
+    assert "moshpit_answer" in tool_names(True, "lead") and "moshpit_answer" not in analyst
     assert set(analyst) == base | {"moshpit_brief_update", "moshpit_discovery_ready", "moshpit_challenge_write"}
     assert set(architect) == base | {"moshpit_architecture_update", "moshpit_estimate_write", "moshpit_discovery_ready",
                                      "moshpit_challenge_write", "moshpit_feasibility_write"}
@@ -98,3 +108,11 @@ def test_discovery_tools_are_routed_by_role():
     assert sorted(by_name(build_tools(Recorder(), False, "architect"))) == sorted(architect)
     assert sorted(by_name(build_tools(Recorder(), True, "lead"))) == sorted(tool_names(True, "lead"))
     assert "moshpit_intake" not in " ".join(analyst) and "moshpit_brief_update" not in architect
+
+
+def test_ask_po_and_answer_reach_the_run_tools():
+    rec = Recorder()
+    tools = by_name(build_tools(rec, True, "lead"))
+    asyncio.run(tools["moshpit_ask_po"].handler({"question": "Q?", "blocking": True}))
+    asyncio.run(tools["moshpit_answer"].handler({"approval_id": "AP-1", "answer": "yes", "reason": "fits the goal"}))
+    assert rec.calls == [("ask_po", "Q?", "", [], None, True), ("answer", "AP-1", "yes", "fits the goal")]

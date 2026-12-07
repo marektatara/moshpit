@@ -1,4 +1,4 @@
--- moshpit schema v3. Times are UTC ISO 8601 text. Money is integer micro-USD.
+-- moshpit schema v4. Times are UTC ISO 8601 text. Money is integer micro-USD.
 -- Short ids are unique per project, so keys are (project_id, id).
 
 CREATE TABLE IF NOT EXISTS user (
@@ -94,7 +94,7 @@ CREATE TABLE IF NOT EXISTS rule_set (
 CREATE TABLE IF NOT EXISTS gate_rule (
   project_id TEXT NOT NULL REFERENCES project(id),
   uid TEXT NOT NULL UNIQUE,
-  gate TEXT NOT NULL CHECK (gate IN ('phase','spec','risky','merge','budget','stuck','role')),
+  gate TEXT NOT NULL CHECK (gate IN ('phase','spec','risky','merge','budget','stuck','role','question','proposal')),
   role_id TEXT,
   action_pattern TEXT,
   mode TEXT NOT NULL CHECK (mode IN ('human','lead','reviewer','auto','deny')),
@@ -191,7 +191,7 @@ CREATE TABLE IF NOT EXISTS approval (
   project_id TEXT NOT NULL REFERENCES project(id),
   id TEXT NOT NULL,
   uid TEXT NOT NULL UNIQUE,
-  gate TEXT NOT NULL CHECK (gate IN ('phase','spec','risky','merge','budget','stuck','role')),
+  gate TEXT NOT NULL CHECK (gate IN ('phase','spec','risky','merge','budget','stuck','role','question','proposal')),
   title TEXT NOT NULL,
   task_id TEXT,
   agent_id TEXT,
@@ -345,4 +345,15 @@ CREATE TABLE IF NOT EXISTS test_result (
   exit_code INTEGER,
   log_ref TEXT,
   ran_at TEXT NOT NULL
+);
+
+-- M5: advisor triggers, each fired once per key (schema 4).
+CREATE TABLE IF NOT EXISTS advisor_trigger (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  key TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('demand','failures','cost','scope','milestone')),
+  reason TEXT NOT NULL,
+  run_id TEXT,
+  fired_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, key)
 );

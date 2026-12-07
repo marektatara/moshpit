@@ -51,6 +51,10 @@ def _approval_line(conn, a: sqlite3.Row) -> str:
 def approval_message(conn: sqlite3.Connection, project_id: str, approval_id: str) -> str:
     """The short message sent to a running lead when an approval is set to be decided by the lead."""
     a = conn.execute("SELECT * FROM approval WHERE project_id = ? AND id = ?", (project_id, approval_id)).fetchone()
+    if a["gate"] == "question":
+        return (f"PO question waiting for you (autonomous mode): {_approval_line(conn, a)}\n"
+                f"Answer with moshpit_answer({approval_id}, answer, reason), or moshpit_escalate({approval_id}, "
+                "recommendation) to leave it to the PO.")
     return (f"Approval waiting for you: {_approval_line(conn, a)}\n"
             f"Decide with moshpit_decide({approval_id}, approve or reject, reason), "
             f"or moshpit_escalate({approval_id}, recommendation).")
@@ -111,6 +115,11 @@ def build_digest(conn: sqlite3.Connection, project_id: str) -> str:
         out += ["", "## Recent decisions"]
         out += [f"- {a['id']} {a['status']} by {a['decider_kind']} {a['decided_by']}: "
                 f"{_short(a['decision_note'] or 'no reason', 120)}" for a in decided]
+
+    from moshpit.flow import po  # the PO decisions file of the project repo
+    block = po.prompt_block(p["repo_path"]) if p["repo_path"] else ""
+    if block:
+        out += ["", "## PO decisions", block]
 
     events, _ = audit.list_events(conn, project_id, None, AUDIT_LIMIT)
     out += ["", "## Recent audit (newest first)"]

@@ -98,3 +98,38 @@ def test_next_id_counts_per_project(tmp_path):
         )
     assert [db.next_id(conn, "a", "task") for _ in range(3)] == [1, 2, 3]
     assert db.next_id(conn, "b", "task") == 1
+
+
+def test_v3_database_gets_the_question_and_proposal_gates(tmp_path):
+    path = tmp_path / "v3.db"
+    db.init_db(path)
+    conn = db.connect(path)
+    old = "'phase','spec','risky','merge','budget','stuck','role')"
+    for table in ("approval", "gate_rule"):  # put back the v3 CHECK
+        sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (table,)).fetchone()[0]
+        conn.executescript(f"DROP TABLE {table}; " + sql.replace("'phase','spec','risky','merge','budget','stuck','role',"
+                                                                  "'question','proposal')", old) + ";")
+    conn.execute("DROP TABLE advisor_trigger")
+    conn.execute("DELETE FROM schema_version")
+    conn.execute("INSERT INTO schema_version VALUES (3)")
+    conn.execute("INSERT INTO project (id, uid, name, repo_path, created_at) VALUES ('p', 'u', 'P', '/r', 't')")
+    conn.execute("INSERT INTO approval (project_id, id, uid, gate, title, configured_mode, mode, created_at)"
+                 " VALUES ('p', 'AP-1', 'a1', 'stuck', 'Old', 'human', 'human', 't')")
+    conn.execute("INSERT INTO gate_rule (project_id, uid, gate, mode, level, created_at)"
+                 " VALUES ('p', 'g1', 'merge', 'human', 4, 't')")
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO approval (project_id, id, uid, gate, title, configured_mode, mode, created_at)"
+                     " VALUES ('p', 'AP-2', 'a2', 'question', 'Q', 'human', 'human', 't')")
+    conn.close()
+    db.init_db(path)
+    c = db.connect(path)
+    assert c.execute("SELECT title FROM approval WHERE id = 'AP-1'").fetchone()["title"] == "Old"
+    assert c.execute("SELECT COUNT(*) n FROM gate_rule").fetchone()["n"] == 1
+    for gate in ("question", "proposal"):
+        c.execute("INSERT INTO approval (project_id, id, uid, gate, title, configured_mode, mode, created_at)"
+                  f" VALUES ('p', 'AP-{gate}', 'u-{gate}', '{gate}', 'Q', 'human', 'human', 't')")
+        c.execute("INSERT INTO gate_rule (project_id, uid, gate, mode, level, created_at)"
+                  f" VALUES ('p', 'g-{gate}', '{gate}', 'human', 4, 't')")
+    assert c.execute("SELECT COUNT(*) n FROM advisor_trigger").fetchone()["n"] == 0
+    assert c.execute("SELECT MAX(version) v FROM schema_version").fetchone()["v"] == 4

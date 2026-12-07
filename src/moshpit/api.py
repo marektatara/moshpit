@@ -292,11 +292,15 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
         return {"task_id": tid, "path": str(wt.path), "branch": wt.branch, "base_commit": wt.head}
 
     @app.get("/v1/projects/{pid}/approvals")
-    def list_approvals(pid: str, status: str | None = None, conn: sqlite3.Connection = Conn):
+    def list_approvals(pid: str, status: str | None = None, inbox: bool | None = None,
+                       conn: sqlite3.Connection = Conn):
+        """inbox=false leaves out PO questions and proposals (the PO inbox shows them), inbox=true gives only those."""
         _project(conn, pid)
         sql, args = "SELECT * FROM approval WHERE project_id = ?", [pid]
         if status:
             sql, args = sql + " AND status = ?", [*args, status]
+        if inbox is not None:
+            sql += (" AND gate IN ('question','proposal')" if inbox else " AND gate NOT IN ('question','proposal')")
         rows = conn.execute(sql + " ORDER BY rowid DESC", args).fetchall()
         return {"items": [_row(r, ("payload", "answer")) for r in rows]}
 

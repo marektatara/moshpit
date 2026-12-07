@@ -12,6 +12,9 @@ from claude_agent_sdk import create_sdk_mcp_server, tool
 class RunTools(Protocol):
     async def status(self, text: str) -> str: ...
     async def ask(self, question: str, options: list[str], recommendation: str | None) -> str: ...
+    async def ask_po(self, question: str, context: str, options: list[str], recommendation: str | None,
+                     blocking: bool) -> str: ...
+    async def answer(self, approval_id: str, answer: str, reason: str) -> str: ...
     async def handoff(self, note: str) -> str: ...
     async def done(self, summary: str, commits: list[str]) -> str: ...
     async def decide(self, approval_id: str, decision: str, reason: str) -> str: ...
@@ -44,14 +47,15 @@ ROLE_TOOLS = {"analyst": ["brief_update", "discovery_ready", "challenge_write"],
                             "feasibility_write"],
               "designer": ["design_write"], "planner": ["plan_write"], "reviewer": ["review_report"],
               "fetcher": ["source_save", "source_failed"]}
-LEAD_TOOLS = ["decide", "escalate", "propose_role", "verdict_write"]
-ALL_NAMES = ["status", "ask", "handoff", "done", *LEAD_TOOLS, "brief_update", "architecture_update", "estimate_write",
+LEAD_TOOLS = ["decide", "escalate", "propose_role", "verdict_write", "answer"]
+NO_PO = ("fetcher",)  # roles that never ask the PO
+ALL_NAMES = ["status", "ask", "ask_po", "handoff", "done", *LEAD_TOOLS, "brief_update", "architecture_update", "estimate_write",
              "discovery_ready", "challenge_write", "feasibility_write", "design_write", "plan_write", "review_report",
              "source_save", "source_failed"]
 
 
 def tool_names(lead: bool, role_id: str | None = None) -> list[str]:
-    names = ["status", "ask", "handoff", "done"] + (LEAD_TOOLS if lead else [])
+    names = ["status", "ask"] + ([] if role_id in NO_PO else ["ask_po"]) + ["handoff", "done"] + (LEAD_TOOLS if lead else [])
     return [f"moshpit_{n}" for n in names + ROLE_TOOLS.get(role_id or "", [])]
 
 
@@ -99,7 +103,21 @@ def build_tools(tools: RunTools, lead: bool = False, role_id: str | None = None)
     async def done(args):
         return await guarded(tools.done, args["summary"], args.get("commits") or [])
 
-    all_tools = [status, ask, handoff, done]
+    @tool("moshpit_ask_po",
+          "Ask the product owner (PO) a business question: what to build, which behaviour, what to cut, what a "
+          "word means. Not for technical choices you can make yourself. Give context, the options and your "
+          "recommendation. blocking true only if the task cannot go on without the answer: then end your turn and "
+          "wait, the answer comes as a message. Non-blocking: go on with your recommendation.",
+          {"type": "object", "properties": {
+              "question": {"type": "string"}, "context": {"type": "string"},
+              "options": {"type": "array", "items": {"type": "string"}},
+              "recommendation": {"type": "string"}, "blocking": {"type": "boolean"}},
+           "required": ["question"]})
+    async def ask_po(args):
+        return await guarded(tools.ask_po, args["question"], args.get("context") or "", args.get("options") or [],
+                             args.get("recommendation"), bool(args.get("blocking")))
+
+    all_tools = [status, ask, handoff, done] + ([] if role_id in NO_PO else [ask_po])
 
     if lead:
         @tool("moshpit_decide", "Lead only: decide an open approval. decision is approve or reject.",
@@ -128,7 +146,14 @@ def build_tools(tools: RunTools, lead: bool = False, role_id: str | None = None)
         async def verdict_write(args):
             return await guarded(tools.verdict_write, bool(args["best"]), args["summary"], args.get("tradeoffs") or [])
 
-        all_tools += [decide, escalate, propose_role, verdict_write]
+        @tool("moshpit_answer",
+              "Lead only: answer a PO question that is set to you (non-blocking questions in autonomous mode). "
+              "Give the answer and your reason; it is logged as answered by the lead and the PO can override it.",
+              {"approval_id": str, "answer": str, "reason": str})
+        async def answer(args):
+            return await guarded(tools.answer, args["approval_id"], args["answer"], args["reason"])
+
+        all_tools += [decide, escalate, propose_role, verdict_write, answer]
 
     wanted = ROLE_TOOLS.get(role_id or "", [])
 

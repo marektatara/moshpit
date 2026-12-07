@@ -1,0 +1,161 @@
+"""PO inbox (M5): business questions from Build agents, answers as decisions. Fake SDK, scripted agents."""
+
+import asyncio
+
+import pytest
+
+from moshpit.flow import po
+from moshpit.gates.errors import GateError
+from tests.flow_env import GOOD_ADD, commit_in, make_api
+
+Q = "Should a cancelled booking free the slot at once?"
+PLAN2 = {"milestones": [{"id": "M1", "name": "Core", "items": [
+    {"id": "R-1", "title": "Cancel", "spec": "Context: an invented booking toy.\n\n1. A booking can be cancelled.",
+     "tasks": [{"title": "Cancel a booking", "description": "Write cancel.py.", "role": "backend-dev"}]},
+    {"id": "R-2", "title": "List", "spec": "Context: an invented booking toy.\n\n1. Bookings are listed.",
+     "tasks": [{"title": "List bookings", "description": "Write list.py.", "role": "frontend-dev"}]},
+]}]}
+
+
+@pytest.fixture
+def build(tmp_path, repo, monkeypatch):
+    client, f = make_api(tmp_path, repo, monkeypatch, auto_review=False)
+    with client:
+        f.ok(client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)}), 201)
+        f.sign_discovery()
+        f.approve_design()
+        yield f
+
+
+def asker(blocking: bool, question: str = Q):
+    async def fn(client, text, tools):
+        if text.startswith("Task"):
+            client.reply = await tools.ask_po(question, "The cancel flow of the invented toy.", ["Yes", "No"],
+                                              "Yes, a free slot can be booked again.", blocking)
+            if not blocking:
+                commit_in(client.options.cwd, {"cancel.py": GOOD_ADD})
+                await tools.done("cancel done", [])
+        elif text.startswith("The PO answered"):
+            client.answer_text = text
+            commit_in(client.options.cwd, {"cancel.py": GOOD_ADD})
+            await tools.done("cancel done", [])
+    return fn
+
+
+async def lister(client, text, tools):
+    if text.startswith("Task"):
+        commit_in(client.options.cwd, {"list.py": GOOD_ADD})
+        await tools.done("list done", [])
+
+
+def start_build(f, backend, autonomy="supervised"):
+    f.script.on.update({"backend-dev": backend, "frontend-dev": lister})
+    f.c.app.state.runs.idle_nudge = True  # a blocked run must not be nudged or sent to the stuck gate
+    ids = f.plan_and_approve_specs(PLAN2)
+    if autonomy != "supervised":
+        f.ok(f.c.put(f.p + "/autonomy", json={"autonomy": autonomy}))
+    f.ok(f.post("/build/dispatch"))
+    return ids
+
+
+def test_blocking_question_pauses_only_its_task_and_the_answer_becomes_a_decision(build):
+    f = build
+    cancel, listing = start_build(f, asker(True), autonomy="autonomous")
+    q = f.until(lambda: f.get("/inbox").json()["questions"], "question raised")[0]
+    assert q["gate"] == "question" and q["status"] == "open" and q["payload"]["blocking"] is True
+    assert q["mode"] == "human"                                # blocking stays with the PO, even autonomous
+    assert q["task_id"] == cancel and q["payload"]["options"] == ["Yes", "No"]
+    f.until(lambda: f.sql("SELECT status, step FROM agent WHERE id = 'A-05'")[0]["status"] == "paused", "paused")
+    assert q["id"] in f.sql("SELECT step FROM agent WHERE id = 'A-05'")[0]["step"]
+    f.wait_task(listing, "review")                             # the other task goes on
+    assert f.task(cancel)["status"] == "building"
+    assert not f.approvals("stuck")                            # no idle stuck gate for the waiting run
+    assert all(a["gate"] != "question" for a in f.get("/approvals", params={"inbox": "false"}).json()["items"])
+    assert f.get("/inbox").json()["blocking"] == 1
+
+    a = f.ok(f.decide(q["id"], "answer", answer="Yes, at once"))
+    assert a["status"] == "answered" and a["effects"]["decision"] == "D-1"
+    f.wait_task(cancel, "review")
+    backend = next(c for c in f.sdk.clients if getattr(c, "answer_text", None))
+    assert "Yes, at once" in backend.answer_text and "blocks this task" in backend.reply
+
+    d = po.list_decisions(f.repo)[0]
+    assert d["id"] == "D-1" and d["question"] == Q and d["answer"] == "Yes, at once" and d["by"].startswith("human")
+    assert "blocking" in d["asked_by"] and d["approval_id"] == q["id"]
+    assert "Record decision D-1" in f.git("log", "--format=%s", "-3")
+    assert f.get("/decisions").json()["items"][0]["id"] == "D-1"
+
+    # asked again (other words in case and spacing): the saved answer, no new approval
+    out = f.c.app.state.flow.ask_po("demo", "A-06", "x", listing, "frontend-dev", "  should a CANCELLED booking "
+                                    "free the slot at once ", "", [], None, True)
+    assert out["known"]["id"] == "D-1"
+    assert len(f.get("/inbox").json()["questions"]) == 1
+    # every new task prompt and the lead digest carry the decisions
+    assert "D-1 (question): " + Q in f.get("/lead/digest").json()["digest"]
+
+
+def test_autonomous_lead_answers_non_blocking_and_the_po_can_override(build):
+    f = build
+    cancel, _ = start_build(f, asker(False), autonomy="autonomous")
+    q = f.until(lambda: f.get("/inbox").json()["questions"], "question raised")[0]
+    assert q["mode"] == "lead" and q["payload"]["blocking"] is False
+    f.wait_task(cancel, "review")                              # non-blocking: the run went on
+    gate = f.c.app.state.gate_client
+    with pytest.raises(GateError) as e:                        # a question is answered, not approved
+        asyncio.run(gate.decide(q["id"], "approve", "fine", "A-01", project_id="demo"))
+    assert e.value.code == "ANSWER_OR_REJECT"
+    a = asyncio.run(gate.answer(q["id"], "No, keep it for 10 minutes", "short cancels are often mistakes", "A-01",
+                                project_id="demo"))
+    assert a["status"] == "answered" and a["decider_kind"] == "lead" and a["effects"]["decision"] == "D-1"
+    d1 = po.list_decisions(f.repo)[0]
+    assert d1["by"].startswith("lead (autonomous)") and d1["lead"] is True
+    audit = f.get("/audit").json()["items"]
+    assert any(x["action"] == "answered approval" and x["actor_id"] == "A-01" for x in audit)
+
+    d2 = f.ok(f.post("/decisions/D-1/override", {"answer": "Yes, at once", "note": "the PO decides this"}), 201)
+    assert d2["id"] == "D-2" and d2["replaces"] == "D-1"
+    items = {d["id"]: d for d in f.get("/decisions").json()["items"]}
+    assert items["D-1"]["replaced_by"] == "D-2" and items["D-2"]["answer"] == "Yes, at once"
+    assert po.find_answer(f.repo, Q)["id"] == "D-2"
+    assert "D-1" not in po.prompt_block(f.repo)
+    assert f.post("/decisions/D-1/override", {"answer": "x"}).status_code == 409
+    assert f.post("/decisions/D-9/override", {"answer": "x"}).status_code == 404
+
+
+def test_supervised_returns_open_lead_questions_to_the_po(build):
+    f = build
+    start_build(f, asker(False), autonomy="autonomous")
+    q = f.until(lambda: f.get("/inbox").json()["questions"], "question raised")[0]
+    assert q["mode"] == "lead"
+    out = f.ok(f.c.put(f.p + "/autonomy", json={"autonomy": "supervised"}))
+    assert q["id"] in out["returned_to_human"]
+    assert f.get(f"/approvals/{q['id']}").json()["mode"] == "human"
+    # rejected by the PO: the agent goes with its recommendation, and that is saved too
+    a = f.ok(f.decide(q["id"], "reject", note="your call"))
+    assert a["effects"]["decision"] == "D-1"
+    assert po.list_decisions(f.repo)[0]["answer"].startswith("Not answered: your call")
+
+
+def test_blocking_questions_never_move_to_the_lead(build):
+    f = build
+    start_build(f, asker(True))
+    q = f.until(lambda: f.get("/inbox").json()["questions"], "question raised")[0]
+    out = f.ok(f.c.put(f.p + "/autonomy", json={"autonomy": "autonomous"}))
+    assert q["id"] not in out["moved_to_lead"]
+    assert f.get(f"/approvals/{q['id']}").json()["mode"] == "human"
+
+
+def test_question_checks_and_decisions_file_round_trip(tmp_path):
+    with pytest.raises(ValueError):
+        po.check_question("", "", [])
+    with pytest.raises(ValueError):
+        po.check_question("x" * 501, "", [])
+    with pytest.raises(ValueError):
+        po.check_question("ok?", "", [str(i) for i in range(7)])
+    assert po.norm("  Free the SLOT?  ") == po.norm("free the slot")
+    text = po.HEAD + "\n### D-2: B?\n- Answer: two\n- Kind: question\n- Answered by: lead (autonomous), t\n" \
+        "\n### D-1: A?\n- Answer: one\n- Kind: question\n- Answered by: human, t\n- Replaced by: D-2\n"
+    items = po.parse(text)
+    assert [(d["id"], d["answer"], d["lead"], d["replaced_by"]) for d in items] == [
+        ("D-2", "two", True, None), ("D-1", "one", False, "D-2")]
+    assert po.answer_text(["a", "b"]) == "a, b" and po.answer_text({"q": "yes"}) == "yes"
