@@ -1,0 +1,269 @@
+-- moshpit schema v1. Times are UTC ISO 8601 text. Money is integer micro-USD.
+-- Short ids are unique per project, so keys are (project_id, id).
+
+CREATE TABLE IF NOT EXISTS user (
+  id TEXT PRIMARY KEY,
+  uid TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  claude_config_dir TEXT,
+  seat_status TEXT NOT NULL DEFAULT 'unknown' CHECK (seat_status IN ('unknown','ok','auth_failed')),
+  role TEXT NOT NULL DEFAULT 'owner' CHECK (role IN ('owner')),
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project (
+  id TEXT PRIMARY KEY,
+  uid TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  repo_path TEXT NOT NULL,
+  main_branch TEXT NOT NULL DEFAULT 'main',
+  worktree_dir TEXT NOT NULL DEFAULT '.worktrees',
+  setup_command TEXT,
+  default_gate_mode TEXT NOT NULL DEFAULT 'human' CHECK (default_gate_mode IN ('human','reviewer','auto')),
+  current_phase TEXT,
+  max_parallel_agents INTEGER NOT NULL DEFAULT 30,
+  queue_at REAL NOT NULL DEFAULT 0.85,
+  autonomy TEXT NOT NULL DEFAULT 'supervised' CHECK (autonomy IN ('supervised','autonomous')),
+  lead_role TEXT,
+  budget_cap TEXT,
+  synced_commit TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS counter (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  name TEXT NOT NULL,
+  value INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (project_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS phase (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  id TEXT NOT NULL,
+  uid TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  roles TEXT NOT NULL DEFAULT '[]',
+  outputs TEXT NOT NULL DEFAULT '[]',
+  exit_gate TEXT NOT NULL DEFAULT 'none' CHECK (exit_gate IN ('phase','none')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','active','at_gate','done','reopened')),
+  started_at TEXT,
+  ended_at TEXT,
+  exit_approval_id TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS role (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  id TEXT NOT NULL,
+  uid TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  label TEXT NOT NULL,
+  band_name TEXT,
+  status TEXT NOT NULL CHECK (status IN ('proposed','active','retired')),
+  created_by TEXT NOT NULL,
+  avatar_family TEXT NOT NULL,
+  worker TEXT NOT NULL CHECK (worker IN ('claude','local')),
+  model TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('plan','build')),
+  tools TEXT NOT NULL,
+  mcp_servers TEXT NOT NULL DEFAULT '[]',
+  budget TEXT NOT NULL,
+  rule_sets TEXT NOT NULL,
+  context TEXT NOT NULL,
+  gates TEXT NOT NULL DEFAULT '{}',
+  prompt TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS rule_set (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  id TEXT NOT NULL,
+  uid TEXT NOT NULL UNIQUE,
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS gate_rule (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  uid TEXT NOT NULL UNIQUE,
+  gate TEXT NOT NULL CHECK (gate IN ('phase','spec','risky','merge','budget','stuck','role')),
+  role_id TEXT,
+  action_pattern TEXT,
+  mode TEXT NOT NULL CHECK (mode IN ('human','lead','reviewer','auto','deny')),
+  reviewer_role TEXT,
+  level INTEGER NOT NULL CHECK (level BETWEEN 1 AND 4),
+  created_at TEXT NOT NULL
+);
+
+-- Definition fields come from .moshpit/agents/<id>.md, runtime fields are owned by the scheduler.
+CREATE TABLE IF NOT EXISTS agent (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  id TEXT NOT NULL,
+  uid TEXT NOT NULL UNIQUE,
+  role_id TEXT NOT NULL,
+  stage_name TEXT NOT NULL,
+  def_status TEXT NOT NULL CHECK (def_status IN ('proposed','active','retired')),
+  created_by TEXT NOT NULL,
+  setup TEXT NOT NULL DEFAULT '{}',
+  avatar TEXT NOT NULL DEFAULT '{}',
+  prompt_additions TEXT NOT NULL DEFAULT '',
+  worker TEXT,
+  model TEXT,
+  task_id TEXT,
+  status TEXT NOT NULL DEFAULT 'done' CHECK (status IN ('starting','running','waiting','paused','stuck','done','failed','stopped')),
+  step TEXT,
+  seat_user_id TEXT REFERENCES user(id),
+  auth_mode TEXT NOT NULL DEFAULT 'seat' CHECK (auth_mode IN ('seat','api_key','none')),
+  session_id TEXT,
+  started_at TEXT,
+  ended_at TEXT,
+  last_event_at TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, id),
+  UNIQUE (project_id, stage_name)
+);
+
+CREATE TABLE IF NOT EXISTS task (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  id TEXT NOT NULL,
+  uid TEXT NOT NULL UNIQUE,
+  item_id TEXT,
+  phase_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'backlog' CHECK (status IN ('backlog','spec','ready','building','review','done','stuck','cancelled')),
+  status_before_stuck TEXT,
+  agent_id TEXT,
+  branch TEXT NOT NULL,
+  worktree_path TEXT,
+  base_commit TEXT,
+  budget_usd_micro INTEGER,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS run (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  id TEXT NOT NULL,
+  uid TEXT NOT NULL UNIQUE,
+  agent_id TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('plan','build')),
+  status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running','finished','failed','interrupted')),
+  session_id TEXT,
+  resumed_from TEXT,
+  handoff_from TEXT,
+  handoff_note_ref TEXT,
+  context_used REAL,
+  context_peak REAL,
+  worker_version TEXT,
+  definition_commit TEXT,
+  setup_hash TEXT,
+  exit_reason TEXT,
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS run_event (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  run_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  uid TEXT NOT NULL UNIQUE,
+  ts TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('system','assistant','tool_call','tool_result','usage','rate_limit','permission_request','question','turn_end','error')),
+  payload TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, run_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS approval (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  id TEXT NOT NULL,
+  uid TEXT NOT NULL UNIQUE,
+  gate TEXT NOT NULL CHECK (gate IN ('phase','spec','risky','merge','budget','stuck','role')),
+  title TEXT NOT NULL,
+  task_id TEXT,
+  agent_id TEXT,
+  run_id TEXT,
+  request_id TEXT,
+  payload TEXT NOT NULL DEFAULT '{}',
+  configured_mode TEXT NOT NULL CHECK (configured_mode IN ('human','lead','reviewer','auto','deny')),
+  mode TEXT NOT NULL CHECK (mode IN ('human','lead','reviewer','auto')),
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','approved','rejected','answered','expired','reversed')),
+  decided_by TEXT,
+  decider_kind TEXT CHECK (decider_kind IN ('human','lead','reviewer','auto')),
+  decision_note TEXT,
+  escalated INTEGER NOT NULL DEFAULT 0,
+  answer TEXT,
+  created_at TEXT NOT NULL,
+  decided_at TEXT,
+  expires_at TEXT,
+  PRIMARY KEY (project_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS usage_record (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  uid TEXT NOT NULL UNIQUE,
+  run_id TEXT NOT NULL,
+  ts TEXT NOT NULL,
+  model TEXT NOT NULL,
+  tokens_in INTEGER NOT NULL DEFAULT 0,
+  tokens_out INTEGER NOT NULL DEFAULT 0,
+  tokens_cache_read INTEGER,
+  tokens_cache_write INTEGER,
+  cost_estimate_usd_micro INTEGER NOT NULL DEFAULT 0,
+  gpu_seconds INTEGER,
+  plan_utilization REAL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS brief_section (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  section TEXT NOT NULL CHECK (section IN ('vision','users','scope','non_goals','constraints','acceptance','open_questions')),
+  uid TEXT NOT NULL UNIQUE,
+  complete INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, section)
+);
+
+CREATE TABLE IF NOT EXISTS design_comment (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  uid TEXT PRIMARY KEY,
+  version INTEGER NOT NULL,
+  screen TEXT NOT NULL,
+  x REAL NOT NULL CHECK (x BETWEEN 0 AND 1),
+  y REAL NOT NULL CHECK (y BETWEEN 0 AND 1),
+  author TEXT NOT NULL,
+  text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','done','wontfix')),
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_event (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  uid TEXT NOT NULL UNIQUE,
+  project_id TEXT,
+  ts TEXT NOT NULL,
+  actor_type TEXT NOT NULL CHECK (actor_type IN ('human','agent','moshpit')),
+  actor_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  object_type TEXT NOT NULL,
+  object_id TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '{}',
+  prev_hash TEXT,
+  hash TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS audit_event_no_update BEFORE UPDATE ON audit_event
+BEGIN SELECT RAISE(ABORT, 'audit_event is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS audit_event_no_delete BEFORE DELETE ON audit_event
+BEGIN SELECT RAISE(ABORT, 'audit_event is append-only'); END;
