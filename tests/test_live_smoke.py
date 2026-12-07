@@ -20,7 +20,8 @@ from moshpit.workers.claude import ClaudeAdapter
 pytestmark = pytest.mark.skipif(os.environ.get("MOSHPIT_LIVE") != "1", reason="set MOSHPIT_LIVE=1 to run")
 
 TASK = (
-    "Do exactly this and nothing else. 1) Use the Bash tool once to run: echo hi > hello.txt  "
+    "Do exactly this and nothing else. 1) Use the Bash tool once to run: "
+    "python3 -c \"open('hello.txt', 'w').write('hi')\"  "
     "2) Call moshpit_done with the summary 'created hello.txt'. Do not read other files."
 )
 
@@ -44,6 +45,7 @@ def test_live_start_gate_done(tmp_path, repo):
     db.init_db(path)
     conn = db.connect(path)
     sync_project(conn, repo)
+    # Plain `echo > file` is auto-allowed by acceptEdits (first live run), so use python3 to hit the gate.
     # Tiny and cheap: haiku, nothing pre-allowed (so Bash hits the gate), few turns, small cap.
     conn.execute("UPDATE agent SET setup = ? WHERE id = 'A-05'", (json.dumps({
         "model": "haiku", "tools": {"allow": ["Read"], "deny": []},
