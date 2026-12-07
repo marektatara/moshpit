@@ -5,7 +5,7 @@ A local control room that runs Claude Code worker sessions through a project flo
 
 Design docs live in the docs repo (`docs/concept.md`, `docs/plan-v0.md`, `docs/spec/`).
 
-## Status: M2 (workers, gates, lead agent)
+## Status: M3 (project flow)
 
 Done in M1:
 
@@ -18,7 +18,7 @@ Done in M1:
 - REST API under `/v1`, server-sent events for run events, an audit event for every change.
 - CLI: `moshpit serve`, `moshpit init <repo>`.
 
-Not yet: UI, the project flow (M3).
+Not yet: UI (M4).
 
 M2 part A (`src/moshpit/gates/`): pure gate engine (`engine.py`), approvals with audit and bus
 events plus `wait_for_decision` for workers (`approvals.py`), task transitions (`tasks.py`),
@@ -49,6 +49,32 @@ M2 part C: the real gate engine behind the workers and the lead agent.
   gets a short message with its context. `moshpit serve` also starts the lead on demand; the library default
   does not. The lead is handed to a fresh session (new digest plus its note) at `handoff_at` and once a day.
   `GET /v1/projects/{id}/lead/digest` shows the digest.
+
+M3 (`src/moshpit/flow/`): the project flow Intake, Design, Build, driven from the API.
+
+- Intake: `POST /intake/messages` starts or messages the analyst (its answers and questions stream on `/events`,
+  history on `GET /intake/messages`). The analyst writes sections with `moshpit_brief_update` into
+  `.moshpit/brief/brief.md` and table `brief_section` (complete flag; the human can edit and override).
+  Attachments go to `.moshpit/brief/material/` (base name only, safe characters, 10 MB limit, never overwrites).
+  `POST /brief/sign` raises the Intake phase gate.
+- Design: the designer saves screens with `moshpit_design_write` into `.moshpit/design/v<n>/<screen>.html`
+  (no external resources). moshpit renders `<screen>.png` (1440x900) and `<screen>.phone.png` (390x844) with
+  headless Chrome (file only, network blocked; set `MOSHPIT_CHROME` to pick a binary). Pins are stored in
+  `design_comment` (API uses percent 0 to 100). `request-changes` sends the open comments to the designer and starts
+  v(n+1) as a copy. `approve` raises the Design phase gate; approval marks the accepted version.
+- Build: the planner calls `moshpit_plan_write` (milestones, items, specs, tasks with a role; AI-feature tasks get
+  `agentic-engineer`). It writes `roadmap.yaml` and `specs/<item>.md`, creates tasks in `spec` and raises one
+  spec gate per task. `dispatch` / `assign` start ready tasks on a free agent of the task role. When a builder calls
+  `moshpit_done`, moshpit runs `test_command` (project.yaml) and the role's `eval_command` in the worktree, stores
+  `test_result`, then starts the reviewer on the task branch (`moshpit_review_report`). Failed tests or a review with
+  changes send the task back to the builder (stuck after 3 failed test runs). `merge-request` raises the merge gate
+  (needs passing tests and eval on the current commit). When it is approved, moshpit runs a local
+  `git merge --no-ff task/<id>` in the project repo (no push), marks the task done and removes the worktree.
+  A conflict aborts the merge, moves the task to stuck and lists the files.
+- Analyst, designer and planner run without a task, in plan mode, in the project repo; they change files only through
+  the moshpit tools, which commit to `main`.
+
+M3 exit check: `uv run pytest tests/test_flow_e2e.py -s` (toy project, intake to one merged task, fake SDK).
 
 Run endpoints: `POST /v1/projects/{id}/runs`, `GET .../runs/{rid}` (with events, `?after_seq=`),
 `POST .../runs/{rid}/messages|interrupt|stop|resume`, `GET .../queue`, `GET /v1/usage/meter`.
@@ -93,5 +119,26 @@ curl localhost:8765/v1/projects/demo
 | `POST /v1/projects/{id}/tasks/{tid}/transition` | Move a task (`{"to": "spec"}`); `spec -> ready` and `review -> done` need an approved spec or merge gate |
 | `GET /v1/projects/{id}/audit` | Audit log, newest first, cursor paging |
 | `GET /v1/projects/{id}/events` | Server-sent run events (`?run_id=`) |
+
+Flow endpoints, all under `/v1/projects/{id}`:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /brief`, `PUT /brief/sections/{section}` | Sections with text and complete flags; human edit or override |
+| `POST /brief/material?filename=` | Attach a file (raw body) |
+| `GET`, `POST /intake/messages` | Intake chat history; send a message to the analyst |
+| `POST /brief/sign` | Raise the Intake exit gate |
+| `POST /design/start`, `GET /design` | Start the designer; versions, screens, comment counts, accepted version |
+| `GET /design/v{n}/{file}`, `POST /design/v{n}/render` | Serve a mockup (sandboxed) or PNG; render again |
+| `GET`, `POST /design/comments`, `PATCH /design/comments/{uid}` | Pins; set `open`, `done`, `wontfix` |
+| `POST /design/request-changes`, `POST /design/approve` | Next version; raise the Design exit gate |
+| `POST /planning/start`, `GET /roadmap`, `GET /specs/{item}` | Start the planner; roadmap with derived status; spec |
+| `POST /build/dispatch`, `POST /tasks/{tid}/assign` | Start ready tasks on agents by role |
+| `GET /tasks/{tid}/checks`, `POST /tasks/{tid}/checks/run` | Test, eval results and reviews; run now |
+| `POST /tasks/{tid}/review/start` | Start the reviewer by hand |
+| `POST /tasks/{tid}/merge-request`, `POST /tasks/{tid}/merge` | Raise the merge gate; retry a merge |
+
+Deciding an approval (`/approvals/{aid}/decide`) returns `effects` when the flow did something (the merge result).
+Project events on `/events`: `approval`, `task`, `agent`, `brief`, `design`, `plan`, `tests`, `review`, `merge`.
 
 Errors use `{"error": {"code", "message", "details"}}`.
