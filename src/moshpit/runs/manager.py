@@ -130,7 +130,7 @@ def deny_read(c, project: dict, data_dir) -> tuple[str, ...]:
     # Keys and tokens on this machine (deploy keys, the gh login) are never for agents: moshpit's own push
     # step uses them, not the run.
     cands = [Path(data_dir).resolve(), Path(db.default_db_path()).resolve().parent,
-             Path.home() / ".ssh", Path.home() / ".config" / "gh"]
+             Path.home() / ".ssh", Path.home() / ".config" / "gh", Path.home() / ".claude.json"]
     if (src / "pyproject.toml").is_file():
         cands.append(src)
     cands += [Path(r["repo_path"]).resolve() for r in c.execute("SELECT repo_path FROM project WHERE id != ?",

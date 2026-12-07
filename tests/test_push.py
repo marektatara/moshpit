@@ -1,0 +1,166 @@
+"""Guarded push after a merge. The remote is a local bare repo; nothing touches the network or ssh keys."""
+
+import subprocess
+
+import pytest
+import yaml
+
+from moshpit import audit
+from moshpit.integrations import push
+from tests.conftest import run_git
+from tests.test_flow import build_flow, build_one  # noqa: F401  (fixtures and helper)
+from tests.test_flow import flow  # noqa: F401
+
+
+class Bus:
+    def __init__(self):
+        self.events = []
+
+    def publish(self, ev):
+        self.events.append(ev)
+
+
+@pytest.fixture
+def env(tmp_path, repo, conn):
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    run_git(repo, "remote", "add", "origin", str(bare))
+    run_git(repo, "push", "-q", "origin", "main")  # the test's own setup push, to a local path
+    conn.execute("INSERT INTO project (id, uid, name, repo_path, created_at) VALUES ('p', 'u', 'P', ?, 't')", (str(repo),))
+    conn.commit()
+
+    class E:
+        pass
+    e = E()
+    e.bare, e.repo, e.conn, e.bus, e.dir = bare, repo, conn, Bus(), tmp_path
+    e.project = {"id": "p", "repo_path": str(repo), "main_branch": "main"}
+
+    def configure(**over):
+        cfg = {"remote": str(bare), "key": "~/.ssh/fake_deploy", "branches": ["main"], **over}
+        (tmp_path / "integrations.yaml").write_text(yaml.safe_dump({"p": {"push": cfg}}))
+    e.configure = configure
+
+    def commit(msg="more"):
+        (repo / "f.txt").write_text(msg)
+        run_git(repo, "add", ".")
+        run_git(repo, "commit", "-q", "-m", msg)
+        return run_git(repo, "rev-parse", "HEAD")
+    e.commit = commit
+    e.actions = lambda: [x["action"] for x in audit.list_events(conn, "p")[0]]
+    e.run = lambda sha: push.push_after_merge(conn, e.bus, e.project, sha, actor_type="human", actor_id="marek")
+    return e
+
+
+def test_push_off_without_config(env):
+    sha = env.commit()
+    assert env.run(sha)["outcome"] == "off"
+    assert env.actions() == []
+    assert run_git(env.bare, "rev-parse", "main") != sha
+
+
+def test_push_succeeds_and_is_audited(env):
+    env.configure()
+    old = run_git(env.repo, "rev-parse", "HEAD")
+    sha = env.commit()
+    out = env.run(sha)
+    assert out["outcome"] == "pushed" and out["old"] == old and out["new"] == sha
+    assert run_git(env.bare, "rev-parse", "main") == sha
+    ev = audit.list_events(env.conn, "p")[0][0]
+    assert ev["action"] == "pushed" and ev["actor_id"] == "marek"
+    assert ev["detail"]["remote"] == str(env.bare) and ev["detail"]["ref"] == "refs/heads/main"
+    assert ev["detail"]["range"] == f"{old[:8]}..{sha[:8]}"
+    assert env.bus.events[-1]["kind"] == "push" and env.bus.events[-1]["outcome"] == "pushed"
+
+
+def test_origin_url_must_equal_the_configured_remote(env, tmp_path):
+    env.configure(remote=str(tmp_path / "other.git"))
+    sha = env.commit()
+    out = env.run(sha)
+    assert out["outcome"] == "refused" and "origin" in out["reason"]
+    assert env.actions() == ["push refused"]
+    assert run_git(env.bare, "rev-parse", "main") != sha
+
+
+def test_branch_must_be_in_the_allow_list(env):
+    env.configure(branches=["release"])
+    sha = env.commit()
+    out = env.run(sha)
+    assert out["outcome"] == "refused" and "allow list" in out["reason"]
+    assert env.actions() == ["push refused"]
+    assert run_git(env.bare, "rev-parse", "main") != sha
+
+
+def test_argv_never_forces():
+    for b in ("main", "+main", "x:+y"):
+        try:
+            argv = push.build_argv(b)
+        except push.PushRefused:
+            continue
+        assert argv == ["push", "origin", f"refs/heads/{b}:refs/heads/{b}"]
+        assert not any(a.startswith(("+", "--force", "-f")) or ":+" in a for a in argv)
+    assert "--force-with-lease" not in " ".join(push.build_argv("main"))
+
+
+def test_real_command_has_no_force_and_sets_ssh_command(env, monkeypatch):
+    env.configure(key="~/.ssh/fake_deploy")
+    seen = []
+    real = subprocess.run
+
+    def spy(cmd, **kw):
+        if "push" in cmd:
+            seen.append((cmd, kw.get("env")))
+        return real(cmd, **kw)
+    monkeypatch.setattr(push.subprocess, "run", spy)
+    env.run(env.commit())
+    (cmd, e), = seen
+    assert cmd[-3:] == ["push", "origin", "refs/heads/main:refs/heads/main"]
+    assert not any(a in ("-f", "--force") or a.startswith(("--force", "+")) for a in cmd)
+    assert e["GIT_SSH_COMMAND"].startswith("ssh -i ") and "fake_deploy" in e["GIT_SSH_COMMAND"]
+    assert not e["GIT_SSH_COMMAND"].startswith("ssh -i ~") and e["GIT_SSH_COMMAND"].endswith("-o IdentitiesOnly=yes")
+
+
+def test_non_fast_forward_is_not_retried_or_forced(env, tmp_path):
+    env.configure()
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", str(env.bare), str(other)], check=True)
+    (other / "x.txt").write_text("x")
+    run_git(other, "add", ".")
+    run_git(other, "commit", "-q", "-m", "elsewhere")
+    run_git(other, "push", "-q", "origin", "main")
+    theirs = run_git(env.bare, "rev-parse", "main")
+    sha = env.commit()
+    out = env.run(sha)
+    assert out["outcome"] == "failed" and out["output"]
+    assert run_git(env.bare, "rev-parse", "main") == theirs  # not overwritten
+    assert env.actions() == ["push failed"]
+    assert env.bus.events[-1]["kind"] == "push" and env.bus.events[-1]["outcome"] == "failed"
+
+
+def test_merge_stays_done_when_the_push_fails(build_flow, tmp_path):
+    f = build_flow
+
+    async def reviewer(client, text, tools):
+        await tools.review_report("approve", "ok", [])
+
+    f.script.on["reviewer"] = reviewer
+    tid = build_one(f)[0]
+    f.until(lambda: f.get(f"/tasks/{tid}/checks").json()["reviews"], "review")
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    run_git(f.repo, "remote", "add", "origin", str(bare))
+    (tmp_path / "integrations.yaml").write_text(yaml.safe_dump(
+        {"demo": {"push": {"remote": str(tmp_path / "wrong.git"), "key": "~/.ssh/k", "branches": ["main"]}}}))
+    res = f.ok(f.post(f"/tasks/{tid}/merge-request"), 201)
+    d = f.ok(f.decide(res["approval"]["id"]))
+    assert d["effects"]["merge"]["outcome"] == "merged"
+    assert f.task(tid)["status"] == "done"
+    acts = [a["action"] for a in f.get("/audit", params={"limit": 200}).json()["items"]]
+    assert "push refused" in acts and "merged task" in acts
+    # fix the remote: the next merge pushes
+    (tmp_path / "integrations.yaml").write_text(yaml.safe_dump(
+        {"demo": {"push": {"remote": str(bare), "key": "~/.ssh/k", "branches": ["main"]}}}))
+    sha = f.git("rev-parse", "HEAD")
+    with f.c.app.state.flow.conn() as c:
+        out = push.push_after_merge(c, None, {"id": "demo", "repo_path": str(f.repo), "main_branch": "main"}, sha,
+                                    actor_type="human", actor_id="m")
+    assert out["outcome"] == "pushed" and run_git(bare, "rev-parse", "main") == sha

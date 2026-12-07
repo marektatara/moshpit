@@ -162,6 +162,7 @@ def test_runs_may_not_read_moshpit_data_or_other_projects(env, tmp_path, monkeyp
     assert str((tmp_path / "extra").resolve()) in out
     from pathlib import Path
     assert str(Path.home() / ".ssh") in out
+    assert str(Path.home() / ".claude.json") in out  # holds the MCP server env values (the Plane token)
     assert str(env.repo.parent.resolve()) not in out  # holds the own repo: skipped
     assert str(env.repo.resolve()) not in out
 
