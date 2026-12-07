@@ -3,11 +3,13 @@
 import getpass
 import json
 import os
+import secrets
 import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Iterator, Literal
 
+import yaml
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -19,6 +21,7 @@ from moshpit import audit, db
 from moshpit.events import EventBus, event_stream
 from moshpit.flow import next_action
 from moshpit.flow import sources as sources_mod
+from moshpit.flow.gitio import commit_paths
 from moshpit.flow.routes import install as install_flow_routes
 from moshpit.gates.errors import GateError
 from moshpit.gates.client import EngineGate
@@ -81,6 +84,14 @@ class CreateTask(BaseModel):
     description: str = ""
     phase_id: str | None = None
     item_id: str | None = None
+
+
+class CreateAgent(BaseModel):
+    role: str = Field(min_length=1)
+    stage_name: str = Field(min_length=1, max_length=40)
+    model: Literal["haiku", "sonnet", "opus"] | None = None
+    seed: int | None = Field(None, ge=0, le=2**31 - 1)
+    prompt_additions: str = Field(default="", max_length=4000)
 
 
 def _load(value):
@@ -234,6 +245,50 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
         except LoadError as e:
             raise ApiError(422, "INVALID_DEFINITION", "the .moshpit files are invalid", e.problems)
         return _detail(conn, pid)
+
+    @app.get("/v1/projects/{pid}/agents")
+    def list_agents(pid: str, conn: sqlite3.Connection = Conn):
+        _project(conn, pid)
+        rows = conn.execute("SELECT * FROM agent WHERE project_id = ? ORDER BY id", (pid,)).fetchall()
+        return {"items": [_row(r, ("setup", "avatar")) for r in rows]}
+
+    @app.post("/v1/projects/{pid}/agents", status_code=201)
+    def create_agent(pid: str, body: CreateAgent, conn: sqlite3.Connection = Conn):
+        p = _project(conn, pid)
+        stage = body.stage_name.strip()
+        if not stage:
+            raise ApiError(422, "VALIDATION_ERROR", "invalid request", ["stage_name: must not be blank"])
+        if not conn.execute("SELECT 1 FROM role WHERE project_id = ? AND id = ? AND status = 'active'",
+                            (pid, body.role)).fetchone():
+            raise ApiError(422, "UNKNOWN_ROLE", f"role '{body.role}' is not an active role of this project")
+        if conn.execute("SELECT 1 FROM agent WHERE project_id = ? AND stage_name = ?", (pid, stage)).fetchone():
+            raise ApiError(409, "STAGE_NAME_TAKEN", f"stage name '{stage}' is already used")
+        repo = Path(p["repo_path"])
+        agents_dir = repo / ".moshpit" / "agents"
+        numbers = [int(f.stem[2:]) for f in agents_dir.glob("A-*.md") if f.stem[2:].isdigit()]
+        numbers += [int(r[0][2:]) for r in conn.execute("SELECT id FROM agent WHERE project_id = ?", (pid,))
+                    if r[0][2:].isdigit()]
+        aid = f"A-{max(numbers, default=0) + 1:02d}"
+        seed = body.seed if body.seed is not None else secrets.randbelow(10_000)
+        meta = {"id": aid, "stage_name": stage, "role": body.role, "status": "active", "created_by": "human",
+                "setup": {"model": body.model} if body.model else {}, "avatar": {"seed": seed}}
+        text = "---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True) + "---\n"
+        if body.prompt_additions.strip():
+            text += body.prompt_additions.strip() + "\n"
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        f = agents_dir / f"{aid}.md"
+        f.write_text(text)
+        try:
+            sync_project(conn, repo, actor_id=app.state.actor)
+        except LoadError as e:
+            f.unlink(missing_ok=True)
+            raise ApiError(422, "INVALID_DEFINITION", "the .moshpit files are invalid", e.problems)
+        commit = commit_paths(repo, [f".moshpit/agents/{aid}.md"], f"Add agent {aid} ({stage})")
+        audit.record(conn, pid, "created agent", "agent", aid,
+                     {"stage_name": stage, "role": body.role, "commit": commit}, actor_id=app.state.actor)
+        conn.commit()
+        row = conn.execute("SELECT * FROM agent WHERE project_id = ? AND id = ?", (pid, aid)).fetchone()
+        return _row(row, ("setup", "avatar"))
 
     def _detail(conn, pid: str) -> dict:
         p = _row(_project(conn, pid), ("budget_cap",))
