@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from moshpit import db
 from moshpit.gates import approvals, tasks
-from moshpit.gates.autonomy import set_autonomy
+from moshpit.gates.autonomy import set_autonomy, set_mcp_can_decide
 from moshpit.gates.engine import load_policy, preview
 from moshpit.gates.errors import GateError
 
@@ -40,6 +40,10 @@ class Note(BaseModel):
 
 class SetAutonomy(BaseModel):
     autonomy: Literal["supervised", "autonomous"]
+
+
+class SetMcpCanDecide(BaseModel):
+    mcp_can_decide: bool
 
 
 class Transition(BaseModel):
@@ -137,6 +141,19 @@ def get_autonomy(pid: str, conn: sqlite3.Connection = Conn):
 @router.put("/autonomy")
 def put_autonomy(pid: str, body: SetAutonomy, request: Request, conn: sqlite3.Connection = Conn):
     return set_autonomy(conn, request.app.state.bus, pid, body.autonomy, actor_id=request.app.state.actor)
+
+
+@router.get("/mcp-can-decide")
+def get_mcp_can_decide(pid: str, conn: sqlite3.Connection = Conn):
+    _check_project(conn, pid)
+    return {"mcp_can_decide": bool(conn.execute("SELECT mcp_can_decide FROM project WHERE id = ?",
+                                                (pid,)).fetchone()[0])}
+
+
+@router.put("/mcp-can-decide")
+def put_mcp_can_decide(pid: str, body: SetMcpCanDecide, request: Request, conn: sqlite3.Connection = Conn):
+    """Whether agents on the control MCP (/mcp) may decide approvals. Off by default. Not reachable through MCP."""
+    return set_mcp_can_decide(conn, pid, body.mcp_can_decide, actor_id=request.app.state.actor)
 
 
 @router.post("/tasks/{tid}/transition")

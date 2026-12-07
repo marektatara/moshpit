@@ -132,4 +132,40 @@ def test_v3_database_gets_the_question_and_proposal_gates(tmp_path):
         c.execute("INSERT INTO gate_rule (project_id, uid, gate, mode, level, created_at)"
                   f" VALUES ('p', 'g-{gate}', '{gate}', 'human', 4, 't')")
     assert c.execute("SELECT COUNT(*) n FROM advisor_trigger").fetchone()["n"] == 0
-    assert c.execute("SELECT MAX(version) v FROM schema_version").fetchone()["v"] == 4
+    assert c.execute("SELECT MAX(version) v FROM schema_version").fetchone()["v"] == db.SCHEMA_VERSION
+
+
+def test_v4_database_gets_mcp_decider_draft_answer_and_the_setting(tmp_path):
+    path = tmp_path / "v4.db"
+    db.init_db(path)
+    conn = db.connect(path)
+    for table, edits in (("approval", [(",'mcp')", ")"), ("  draft_answer TEXT,\n", "")]),
+                         ("audit_event", [(",'mcp')", ")")])):  # put back the v4 tables
+        sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (table,)).fetchone()[0]
+        for old, new in edits:
+            sql = sql.replace(old, new)
+        conn.executescript(f"DROP TABLE {table}; {sql};")
+    conn.execute("ALTER TABLE project DROP COLUMN mcp_can_decide")
+    conn.execute("DELETE FROM schema_version")
+    conn.execute("INSERT INTO schema_version VALUES (4)")
+    conn.execute("INSERT INTO project (id, uid, name, repo_path, created_at) VALUES ('p', 'u', 'P', '/r', 't')")
+    conn.execute("INSERT INTO approval (project_id, id, uid, gate, title, configured_mode, mode, decider_kind, created_at)"
+                 " VALUES ('p', 'AP-1', 'a1', 'merge', 'Old', 'human', 'human', 'human', 't')")
+    audit.record(conn, "p", "old event", "thing", "X-1")
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        audit.record(conn, "p", "x", "thing", "X-2", actor_type="mcp")
+    conn.close()
+    db.init_db(path)
+    c = db.connect(path)
+    assert c.execute("SELECT mcp_can_decide FROM project").fetchone()[0] == 0
+    row = c.execute("SELECT * FROM approval").fetchone()
+    assert row["title"] == "Old" and row["draft_answer"] is None
+    c.execute("UPDATE approval SET decider_kind = 'mcp', draft_answer = '{}'")
+    audit.record(c, "p", "new event", "thing", "X-3", actor_type="mcp", actor_id="caller")
+    assert [r["action"] for r in c.execute("SELECT action FROM audit_event ORDER BY id")] == ["old event", "new event"]
+    with pytest.raises(sqlite3.DatabaseError):  # the append-only triggers came back
+        c.execute("UPDATE audit_event SET action = 'x'")
+    with pytest.raises(sqlite3.DatabaseError):
+        c.execute("DELETE FROM audit_event")
+    assert c.execute("SELECT MAX(version) v FROM schema_version").fetchone()["v"] == 5

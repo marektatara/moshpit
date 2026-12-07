@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
     "claude-agent-sdk>=0.2.190",
     "fastapi>=0.165.2",
+    "mcp>=2.3.0",
     "pyyaml>=6.0.4",
     "uvicorn>=0.56.0",
 ]

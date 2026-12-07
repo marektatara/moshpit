@@ -100,6 +100,36 @@ uv run moshpit init /path/to/repo # write .moshpit/ and register the project
 
 The database is `~/.moshpit/moshpit.db`. Override with `MOSHPIT_DB` or `--db`.
 
+## Control MCP
+
+Other agents (a Claude Code session, an orchestrator) can drive moshpit through MCP. This is the control
+server in `src/moshpit/control_mcp.py`. It is not the worker MCP that runs get in their own session.
+
+- Streamable HTTP at `/mcp` on the moshpit server, so local only (127.0.0.1).
+- Every request needs `Authorization: Bearer <token>`. Without it, or with a wrong token, the answer is 401.
+- The token is `MOSHPIT_MCP_TOKEN`, or the file `mcp.token` next to the database (`~/.moshpit/mcp.token`). The file
+  is made on the first start with 32 random bytes as hex and mode 600. Show it with `cat ~/.moshpit/mcp.token`.
+- Send `X-Moshpit-Caller: <your name>` (80 characters at most, default `mcp`). Your changes are audited with
+  actor type `mcp` and that name.
+
+Add it to Claude Code:
+
+```
+claude mcp add --transport http moshpit http://127.0.0.1:8765/mcp --header "Authorization: Bearer <token>" --header "X-Moshpit-Caller: <your name>"
+```
+
+Tools. Read: `list_projects`, `get_project`, `status`, `queue`, `usage`, `list_runs`, `run_log`, `list_approvals`,
+`get_approval`, `inbox`, `decisions`, `proposals`, `brief`, `roadmap`, `discovery_chat`, `audit`. Change something:
+`create_project`, `discovery_post`, `add_sources`, `draft_answer`, `decide`, `stop_run`, `resume_run`,
+`kill_the_amps` (stops every live run and drops the queue; REST: `POST /v1/stop-all`). Each change writes an audit
+event `mcp <tool>` with the arguments (long text cut). Reads are not audited.
+
+Deciding is off by default. `decide` is refused (`MCP_DECIDE_OFF`) until a human turns on `mcp_can_decide` for the
+project with `PUT /v1/projects/{id}/mcp-can-decide` (`{"mcp_can_decide": true}`; REST or UI only, there is no MCP tool
+for it). When it is on, `decide` needs a `reason`, and the audit event has your name and the reason. Without it, use
+`draft_answer`: it stores a suggested answer on the approval (`approval.draft_answer`, with the caller and time) and
+leaves the approval open for the human.
+
 ## API
 
 ```
@@ -123,6 +153,7 @@ curl localhost:8765/v1/projects/demo
 | `POST /v1/projects/{id}/approvals/{aid}/take-over` | Human takes an open lead approval |
 | `POST /v1/projects/{id}/approvals/{aid}/escalate` | Always 403: the lead escalates with `moshpit_escalate` in its own session |
 | `GET /v1/projects/{id}/gates/preview` | Who decides: `?gate=risky&role=backend-dev&action=Bash(git push*)` (optional `autonomy`) |
+| `GET`, `PUT /v1/projects/{id}/mcp-can-decide` | Whether agents on the control MCP may decide approvals (default off) |
 | `GET`, `PUT /v1/projects/{id}/autonomy` | Read or set `supervised` / `autonomous` (audited, written to `gates.yaml` and committed) |
 | `POST /v1/projects/{id}/tasks/{tid}/transition` | Move a task (`{"to": "spec"}`); `spec -> ready` and `review -> done` need an approved spec or merge gate |
 | `GET /v1/projects/{id}/audit` | Audit log, newest first, cursor paging |
