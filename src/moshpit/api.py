@@ -24,6 +24,7 @@ from moshpit.flow import next_action
 from moshpit.flow import sources as sources_mod
 from moshpit.flow.gitio import commit_paths
 from moshpit.flow.routes import install as install_flow_routes
+from moshpit.gates import approvals
 from moshpit.gates.errors import GateError
 from moshpit.gates.client import EngineGate
 from moshpit.gates.routes import install as install_gate_routes
@@ -115,6 +116,93 @@ def _project(conn: sqlite3.Connection, pid: str) -> sqlite3.Row:
     return row
 
 
+def project_detail(conn: sqlite3.Connection, pid: str) -> dict:
+    p = _row(_project(conn, pid), ("budget_cap",))
+    q = lambda t, order: conn.execute(  # noqa: E731
+        f"SELECT * FROM {t} WHERE project_id = ? ORDER BY {order}", (pid,)).fetchall()
+    p["phases"] = [_row(r, ("roles", "outputs")) for r in q("phase", "position")]
+    p["roles"] = [_row(r, ("avatar_family", "tools", "mcp_servers", "budget", "rule_sets",
+                           "context", "gates")) for r in q("role", "id")]
+    p["agents"] = [_row(r, ("setup", "avatar")) for r in q("agent", "id")]
+    p["rule_sets"] = [dict(r) for r in q("rule_set", "id")]
+    p["gate_rules"] = [dict(r) for r in q("gate_rule", "level, gate")]
+    return p
+
+
+async def create_project_from(app: FastAPI, conn: sqlite3.Connection, body: CreateProject) -> dict:
+    """The wizard: register (and maybe create) the repo, add the sources, start Discovery. Shared by REST and MCP."""
+    repo = Path(body.repo_path).expanduser()
+    if body.project_type is not None and body.project_type not in PROJECT_TYPE_IDS:
+        raise ApiError(422, "VALIDATION_ERROR", "invalid request",
+                       [f"project_type: must be one of {', '.join(PROJECT_TYPE_IDS)}"])
+    is_repo = repo.is_dir() and (repo / ".git").exists()
+    if not is_repo and not body.create_repo:
+        raise ApiError(400, "REPO_NOT_FOUND", f"{body.repo_path} is not a git repository")
+    try:
+        pid = body.id or slugify(body.name)
+    except TemplateError as e:
+        raise ApiError(422, "VALIDATION_ERROR", str(e))
+    if conn.execute("SELECT 1 FROM project WHERE id = ?", (pid,)).fetchone():
+        raise ApiError(409, "PROJECT_EXISTS", f"project '{pid}' already exists")
+    if not is_repo:
+        if repo.exists() and (not repo.is_dir() or any(repo.iterdir())):
+            raise ApiError(409, "REPO_NOT_EMPTY",
+                           f"{body.repo_path} exists, is not empty and is not a git repository")
+        try:
+            git_init(repo)
+        except (OSError, subprocess.CalledProcessError) as e:
+            raise ApiError(409, "REPO_INIT_FAILED", f"cannot create the repository: {e}")
+    try:
+        if not (repo / ".moshpit").exists():
+            write_template(repo, body.name, pid, project_type=body.project_type, share=body.share)
+        sync_project(conn, repo, actor_id=app.state.actor)
+    except LoadError as e:
+        raise ApiError(422, "INVALID_DEFINITION", "the .moshpit files are invalid", e.problems)
+    except (TemplateError, ProjectExists) as e:
+        raise ApiError(409, "PROJECT_CONFLICT", str(e))
+    added, failed = [], []
+    for src in body.sources:  # links are fetched with the first message, or on the Discovery page
+        try:
+            added.append(app.state.flow.add_source(pid, src.kind, src.ref, src.note,
+                                                   src.text if src.kind == "text" else None)["id"])
+        except GateError as e:
+            failed.append({"ref": src.ref[:200], "code": e.code, "message": e.message})
+    detail = project_detail(conn, pid)
+    if body.sources:
+        detail["sources"] = {"added": added, "failed": failed}
+    if body.first_message and body.first_message.strip():
+        # The wizard's "what do you want to build?" starts Discovery right away.
+        try:
+            detail["discovery"] = await app.state.flow.start_discovery(pid, body.first_message.strip())
+        except (GateError, RunError) as e:
+            detail["first_message_error"] = {"code": e.code, "message": e.message}
+    return detail
+
+
+def overview_data(app: FastAPI, conn: sqlite3.Connection) -> dict:
+    """All projects: phase, progress, waiting approvals, agents and the next action of each."""
+    mgr = app.state.runs
+    out = []
+    for p in conn.execute("SELECT id, name, autonomy FROM project ORDER BY id").fetchall():
+        nxt = next_action.compute(conn, p["id"], mgr)
+        pending = conn.execute("SELECT COUNT(*) FROM approval WHERE project_id = ? AND status = 'open'"
+                               " AND mode = 'human'", (p["id"],)).fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) FROM agent WHERE project_id = ? AND def_status = 'active'",
+                             (p["id"],)).fetchone()[0]
+        out.append({"id": p["id"], "name": p["name"], "autonomy": p["autonomy"], "phase": nxt["phase"],
+                    "phases": nxt["phases"], "progress": nxt["progress"], "pending_approvals": pending,
+                    "agents_running": sum(1 for (pid, _) in mgr.live if pid == p["id"]),
+                    "agents_total": total, "next": nxt["action"], "waiting_on": nxt.get("waiting_on")})
+    q = mgr.overview_queue()
+    return {"projects": out, "meter": mgr.meter(), "queue": {"cap": q["cap"], "running": q["running"],
+                                                            "queued": len(q["queued"])}}
+
+
+def list_project_rows(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute("SELECT id, name, repo_path, current_phase, synced_commit FROM project ORDER BY id")
+    return [dict(r) for r in rows]
+
+
 def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
                meter_poll_s: float | None = None, ui_dist: Path | str | None = None) -> FastAPI:
     path = Path(db_path) if db_path else db.default_db_path()
@@ -158,52 +246,7 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
 
     @app.post("/v1/projects", status_code=201)
     async def create_project(body: CreateProject, conn: sqlite3.Connection = Conn):
-        repo = Path(body.repo_path).expanduser()
-        if body.project_type is not None and body.project_type not in PROJECT_TYPE_IDS:
-            raise ApiError(422, "VALIDATION_ERROR", "invalid request",
-                           [f"project_type: must be one of {', '.join(PROJECT_TYPE_IDS)}"])
-        is_repo = repo.is_dir() and (repo / ".git").exists()
-        if not is_repo and not body.create_repo:
-            raise ApiError(400, "REPO_NOT_FOUND", f"{body.repo_path} is not a git repository")
-        try:
-            pid = body.id or slugify(body.name)
-        except TemplateError as e:
-            raise ApiError(422, "VALIDATION_ERROR", str(e))
-        if conn.execute("SELECT 1 FROM project WHERE id = ?", (pid,)).fetchone():
-            raise ApiError(409, "PROJECT_EXISTS", f"project '{pid}' already exists")
-        if not is_repo:
-            if repo.exists() and (not repo.is_dir() or any(repo.iterdir())):
-                raise ApiError(409, "REPO_NOT_EMPTY",
-                               f"{body.repo_path} exists, is not empty and is not a git repository")
-            try:
-                git_init(repo)
-            except (OSError, subprocess.CalledProcessError) as e:
-                raise ApiError(409, "REPO_INIT_FAILED", f"cannot create the repository: {e}")
-        try:
-            if not (repo / ".moshpit").exists():
-                write_template(repo, body.name, pid, project_type=body.project_type, share=body.share)
-            sync_project(conn, repo, actor_id=app.state.actor)
-        except LoadError as e:
-            raise ApiError(422, "INVALID_DEFINITION", "the .moshpit files are invalid", e.problems)
-        except (TemplateError, ProjectExists) as e:
-            raise ApiError(409, "PROJECT_CONFLICT", str(e))
-        added, failed = [], []
-        for src in body.sources:  # links are fetched with the first message, or on the Discovery page
-            try:
-                added.append(app.state.flow.add_source(pid, src.kind, src.ref, src.note,
-                                                       src.text if src.kind == "text" else None)["id"])
-            except GateError as e:
-                failed.append({"ref": src.ref[:200], "code": e.code, "message": e.message})
-        detail = _detail(conn, pid)
-        if body.sources:
-            detail["sources"] = {"added": added, "failed": failed}
-        if body.first_message and body.first_message.strip():
-            # The wizard's "what do you want to build?" starts Discovery right away.
-            try:
-                detail["discovery"] = await app.state.flow.start_discovery(pid, body.first_message.strip())
-            except (GateError, RunError) as e:
-                detail["first_message_error"] = {"code": e.code, "message": e.message}
-        return detail
+        return await create_project_from(app, conn, body)
 
     @app.get("/v1/source-kinds")
     def source_kinds():
@@ -213,22 +256,7 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
 
     @app.get("/v1/overview")
     def overview(conn: sqlite3.Connection = Conn):
-        """All projects: phase, progress, waiting approvals, agents and the next action of each."""
-        mgr = app.state.runs
-        out = []
-        for p in conn.execute("SELECT id, name, autonomy FROM project ORDER BY id").fetchall():
-            nxt = next_action.compute(conn, p["id"], mgr)
-            pending = conn.execute("SELECT COUNT(*) FROM approval WHERE project_id = ? AND status = 'open'"
-                                   " AND mode = 'human'", (p["id"],)).fetchone()[0]
-            total = conn.execute("SELECT COUNT(*) FROM agent WHERE project_id = ? AND def_status = 'active'",
-                                 (p["id"],)).fetchone()[0]
-            out.append({"id": p["id"], "name": p["name"], "autonomy": p["autonomy"], "phase": nxt["phase"],
-                        "phases": nxt["phases"], "progress": nxt["progress"], "pending_approvals": pending,
-                        "agents_running": sum(1 for (pid, _) in mgr.live if pid == p["id"]),
-                        "agents_total": total, "next": nxt["action"], "waiting_on": nxt.get("waiting_on")})
-        q = mgr.overview_queue()
-        return {"projects": out, "meter": mgr.meter(), "queue": {"cap": q["cap"], "running": q["running"],
-                                                                "queued": len(q["queued"])}}
+        return overview_data(app, conn)
 
     @app.get("/v1/project-types")
     def project_types():
@@ -236,12 +264,11 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
 
     @app.get("/v1/projects")
     def list_projects(conn: sqlite3.Connection = Conn):
-        rows = conn.execute("SELECT id, name, repo_path, current_phase, synced_commit FROM project ORDER BY id")
-        return {"items": [dict(r) for r in rows]}
+        return {"items": list_project_rows(conn)}
 
     @app.get("/v1/projects/{pid}")
     def get_project(pid: str, conn: sqlite3.Connection = Conn):
-        return _detail(conn, pid)
+        return project_detail(conn, pid)
 
     @app.post("/v1/projects/{pid}/sync")
     def resync(pid: str, conn: sqlite3.Connection = Conn):
@@ -250,7 +277,7 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
             sync_project(conn, p["repo_path"], actor_id=app.state.actor)
         except LoadError as e:
             raise ApiError(422, "INVALID_DEFINITION", "the .moshpit files are invalid", e.problems)
-        return _detail(conn, pid)
+        return project_detail(conn, pid)
 
     @app.get("/v1/projects/{pid}/agents")
     def list_agents(pid: str, conn: sqlite3.Connection = Conn):
@@ -295,18 +322,6 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
         conn.commit()
         row = conn.execute("SELECT * FROM agent WHERE project_id = ? AND id = ?", (pid, aid)).fetchone()
         return _row(row, ("setup", "avatar"))
-
-    def _detail(conn, pid: str) -> dict:
-        p = _row(_project(conn, pid), ("budget_cap",))
-        q = lambda t, order: conn.execute(  # noqa: E731
-            f"SELECT * FROM {t} WHERE project_id = ? ORDER BY {order}", (pid,)).fetchall()
-        p["phases"] = [_row(r, ("roles", "outputs")) for r in q("phase", "position")]
-        p["roles"] = [_row(r, ("avatar_family", "tools", "mcp_servers", "budget", "rule_sets",
-                               "context", "gates")) for r in q("role", "id")]
-        p["agents"] = [_row(r, ("setup", "avatar")) for r in q("agent", "id")]
-        p["rule_sets"] = [dict(r) for r in q("rule_set", "id")]
-        p["gate_rules"] = [dict(r) for r in q("gate_rule", "level, gate")]
-        return p
 
     @app.get("/v1/projects/{pid}/tasks")
     def list_tasks(pid: str, status: str | None = None, conn: sqlite3.Connection = Conn):
@@ -357,13 +372,7 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
                        conn: sqlite3.Connection = Conn):
         """inbox=false leaves out PO questions and proposals (the PO inbox shows them), inbox=true gives only those."""
         _project(conn, pid)
-        sql, args = "SELECT * FROM approval WHERE project_id = ?", [pid]
-        if status:
-            sql, args = sql + " AND status = ?", [*args, status]
-        if inbox is not None:
-            sql += (" AND gate IN ('question','proposal')" if inbox else " AND gate NOT IN ('question','proposal')")
-        rows = conn.execute(sql + " ORDER BY rowid DESC", args).fetchall()
-        return {"items": [_row(r, ("payload", "answer")) for r in rows]}
+        return {"items": approvals.list_approvals(conn, pid, status, inbox)}
 
     @app.get("/v1/projects/{pid}/audit")
     def list_audit(pid: str, cursor: int | None = None, limit: int = Query(50, ge=1, le=200),
@@ -378,6 +387,10 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
         _project(conn, pid)
         return StreamingResponse(event_stream(app.state.bus, pid, run_id), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    from moshpit import control_mcp  # imports this module, so it is imported here
+
+    control_mcp.install(app)  # /mcp, before the UI catch-all below
 
     dist = Path(ui_dist) if ui_dist else default_ui_dist()
     if (dist / "index.html").is_file():  # the built UI, mounted last so it never shadows /v1

@@ -203,17 +203,17 @@ def test_task_events_are_debounced_per_task_and_do_not_block(env):
     assert len(env.sess.of("state", "list")) == 1
 
 
-def test_schema_5_adds_plane_link(tmp_path):
+def test_schema_6_adds_plane_link(tmp_path):
     path = tmp_path / "old.db"
     db.init_db(path)
     c = db.connect(path)
     c.execute("DROP TABLE plane_link")
     c.execute("DELETE FROM schema_version")
-    c.execute("INSERT INTO schema_version VALUES (4)")
+    c.execute("INSERT INTO schema_version VALUES (5)")
     c.commit()
     c.close()
     db.init_db(path)
     c = db.connect(path)
     assert {r["name"] for r in c.execute("PRAGMA table_info(plane_link)")} >= {
         "project_id", "kind", "local_id", "plane_id", "updated_at"}
-    assert c.execute("SELECT MAX(version) v FROM schema_version").fetchone()["v"] == 5
+    assert c.execute("SELECT MAX(version) v FROM schema_version").fetchone()["v"] == 6

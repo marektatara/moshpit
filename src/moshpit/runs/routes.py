@@ -39,10 +39,8 @@ async def start_run(pid: str, body: StartRun, request: Request):
                                          actor_id=request.app.state.actor)
 
 
-@router.get("/projects/{pid}/runs")
-async def list_runs(pid: str, request: Request, status: str | None = None, limit: int = 100):
+def list_runs_data(mgr: RunManager, pid: str, status: str | None = None, limit: int = 100) -> dict:
     """Newest first: run id, agent, status and live state. Queued runs come first with status `queued`."""
-    mgr = _mgr(request)
     queued = [{"id": q["run_id"], "agent_id": q["agent_id"], "status": "queued", "state": "queued",
                "position": q["position"]} for q in mgr.queued() if q.get("project_id", pid) == pid]
     with mgr._db() as c:
@@ -53,6 +51,12 @@ async def list_runs(pid: str, request: Request, status: str | None = None, limit
         rows = c.execute(sql + " ORDER BY started_at DESC, rowid DESC LIMIT ?", [*args, max(1, min(limit, 500))])
         items = [{**dict(r), "state": mgr.run_state(pid, r["id"]) or r["status"]} for r in rows]
     return {"items": ([] if status and status != "queued" else queued) + items}
+
+
+@router.get("/projects/{pid}/runs")
+async def list_runs(pid: str, request: Request, status: str | None = None, limit: int = 100):
+    """Newest first: run id, agent, status and live state. Queued runs come first with status `queued`."""
+    return list_runs_data(_mgr(request), pid, status, limit)
 
 
 @router.get("/projects/{pid}/runs/{rid}")
@@ -104,6 +108,12 @@ async def queue(pid: str, request: Request):
 async def global_queue(request: Request):
     """Global queue: cap, live runs, queued runs in start order and the counts per project."""
     return _mgr(request).overview_queue()
+
+
+@router.post("/stop-all")
+async def stop_all(request: Request):
+    """Kill the amps: stop every live run and drop every queued run, in every project."""
+    return await _mgr(request).kill_all()
 
 
 @router.get("/usage/meter")
