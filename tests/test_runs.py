@@ -822,7 +822,7 @@ def test_poll_usage_fills_the_meter_and_is_throttled(env):
 
     async def usage(seat):
         calls.append(seat.user_id)
-        return {"five_hour": {"utilization": 0.9, "resets_at": env.now + 100, "status": "allowed"}}
+        return {"five_hour": {"utilization": 0.8, "resets_at": env.now + 100, "status": "allowed"}}
 
     env.mgr.adapter.usage = usage
 
@@ -835,8 +835,38 @@ def test_poll_usage_fills_the_meter_and_is_throttled(env):
     run(go())
     assert calls == ["default", "default"]
     m = env.mgr.meter()[0]
-    assert m["five_hour"]["utilization"] == 0.9 and m["source"] == "poll"
-    assert env.mgr.utilization("default") == 0.9  # new runs queue on it
+    assert m["five_hour"]["utilization"] == 0.8 and m["source"] == "poll"
+    assert env.mgr.utilization("default") == 0.8  # new runs queue on it
+    assert m["notice"]["level"] == "warning" and m["notice"]["window"] == "five_hour"  # above warn_at (0.75)
+
+
+def test_the_seat_pauses_at_pause_at_and_resumes_after_the_reset(env):
+    env.mgr.warn_at, env.mgr.pause_at = 0.6, 0.9
+    seen = []
+    reading = {"u": 0.65}
+
+    async def usage(seat):
+        return {"five_hour": {"utilization": reading["u"], "resets_at": env.now + 600, "status": "allowed"}}
+
+    env.mgr.adapter.usage = usage
+
+    async def go():
+        q = env.mgr.bus.subscribe()
+        await env.mgr.poll_usage("default", force=True)
+        await env.mgr.poll_usage("default", force=True)  # warned once per window
+        reading["u"] = 0.91
+        await env.mgr.poll_usage("default", force=True)
+        await env.until(lambda: env.mgr.seats["default"]["notice"]["level"] == "resumed")
+        await asyncio.sleep(0)
+        while not q.empty():
+            ev = q.get_nowait()
+            if ev.get("kind") == "seat":
+                seen.append(ev["level"])
+
+    run(go())
+    assert seen == ["warning", "paused", "resumed"]
+    assert any(s >= 600 for s in env.sleeps)  # waited for the window to reset
+    assert env.mgr.seats["default"]["paused_until"] is None
 
 
 def test_poll_failure_keeps_the_old_reading(env):

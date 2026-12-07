@@ -144,6 +144,14 @@ def deny_read(c, project: dict, data_dir) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _env_share(name: str, default: float) -> float:
+    try:
+        v = float(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return v if 0 < v <= 1 else default
+
+
 def ask_reply(d: Decision) -> str:
     if not d.allow:
         return f"The question was refused: {d.message or 'no reason given'}"
@@ -246,6 +254,10 @@ class RunManager:
         self.jitter_max_s, self.backoff_base_s, self.backoff_cap_s = jitter_max_s, backoff_base_s, backoff_cap_s
         self.poll_min_s, self.poll_on_start, self.idle_nudge = poll_min_s, poll_on_start, idle_nudge
         self.global_cap = global_cap if global_cap is not None else _env_cap()
+        # Seat thresholds over any window that has not reset: warn once per window, pause every run on the seat
+        # until the window resets, then resume on its own (MOSHPIT_WARN_AT, MOSHPIT_PAUSE_AT).
+        self.warn_at = _env_share("MOSHPIT_WARN_AT", 0.75)
+        self.pause_at = _env_share("MOSHPIT_PAUSE_AT", 0.9)
         self.known_seats: dict[str, Seat] = {"default": Seat("default", None)}
         self.live: dict[tuple[str, str], _Live] = {}
         self.queue: list[_Entry] = []
@@ -717,7 +729,8 @@ class RunManager:
             await self._pause_seat(live.seat_key, d.get("resets_at") or self._clock() + self.backoff_base_s)
         else:
             seat["fails"] = 0
-            await self._drain()
+            if not await self._check_thresholds(live.seat_key):
+                await self._drain()
 
     async def poll_usage(self, seat_key: str, force: bool = False) -> None:
         """Read the seat's windows straight from Claude Code (no tokens). Runs only report them while
@@ -738,7 +751,32 @@ class RunManager:
         seat["windows"] = merged
         seat["updated_at"] = db.now()
         seat["source"] = "poll"
-        await self._drain()
+        if not await self._check_thresholds(seat_key):
+            await self._drain()
+
+    async def _check_thresholds(self, seat_key: str) -> bool:
+        """Warn at warn_at, pause at pause_at (per window that has not reset). True when the seat was paused."""
+        seat = self.seats.setdefault(seat_key, {"windows": {}})
+        now = self._clock()
+        for name, w in sorted((seat.get("windows") or {}).items()):
+            u, resets = w.get("utilization"), w.get("resets_at")
+            if u is None or not resets or resets <= now:
+                continue
+            warned = seat.setdefault("warned", {})
+            if u >= self.warn_at and warned.get(name) != resets:
+                warned[name] = resets
+                self._seat_notice(seat_key, "warning", name, u, resets)
+            if u >= self.pause_at and not self.seat_paused(seat_key):
+                self._seat_notice(seat_key, "paused", name, u, resets)
+                await self._pause_seat(seat_key, resets)
+                return True
+        return False
+
+    def _seat_notice(self, seat_key: str, level: str, window: str, used: float, resets_at: float) -> None:
+        note = {"level": level, "window": window, "utilization": used, "resets_at": resets_at, "at": db.now()}
+        self.seats.setdefault(seat_key, {"windows": {}})["notice"] = note
+        if self.bus:
+            self.bus.publish({"project_id": None, "run_id": None, "kind": "seat", "seat": seat_key, **note})
 
     def _poll_soon(self, seat_key: str) -> None:
         key = "poll:" + seat_key
@@ -782,6 +820,10 @@ class RunManager:
         await self._sleep(wait)
         seat["paused_until"] = None
         seat["windows"] = {}  # the old readings are stale after the reset
+        if (seat.get("notice") or {}).get("level") == "paused":
+            seat["notice"] = {**seat["notice"], "level": "resumed", "at": db.now()}
+            if self.bus:
+                self.bus.publish({"project_id": None, "run_id": None, "kind": "seat", "seat": seat_key, **seat["notice"]})
         paused = [lv for lv in self.live.values() if lv.seat_key == seat_key and lv.paused]
         for lv in paused:
             await self._sleep(self._jitter(0.0, self.jitter_max_s))  # do not wake all agents at once
@@ -1015,7 +1057,8 @@ class RunManager:
             w = s.get("windows", {})
             out.append({"seat": key, "five_hour": w.get("five_hour"), "seven_day": w.get("seven_day"),
                         "paused_until": s.get("paused_until"), "updated_at": s.get("updated_at"),
-                        "source": s.get("source")})
+                        "source": s.get("source"), "notice": s.get("notice"),
+                        "warn_at": self.warn_at, "pause_at": self.pause_at})
         return out
 
 
