@@ -1,7 +1,7 @@
 [project]
 name = "moshpit"
 version = "0.1.0"
-description = "Add your description here"
+description = "Local control room for Claude Code worker sessions"
 readme = "README.md"
 authors = [
     { name = "Marek S. Tatara", email = "marek.tatara@dac.digital" }

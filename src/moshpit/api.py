@@ -1,0 +1,208 @@
+"""REST API (FastAPI). Every state change writes an audit event in the same transaction."""
+
+import getpass
+import json
+import sqlite3
+from pathlib import Path
+from typing import Iterator
+
+from fastapi import Depends, FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from moshpit import audit, db
+from moshpit.events import EventBus, event_stream
+from moshpit.loader import LoadError
+from moshpit.sync import ProjectExists, sync_project
+from moshpit.template import TemplateError, slugify, write_template
+from moshpit.worktree import WorktreeError, WorktreeManager
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, code: str, message: str, details: list | None = None):
+        self.status, self.code, self.message, self.details = status, code, message, details or []
+
+
+class CreateProject(BaseModel):
+    name: str = Field(min_length=1)
+    repo_path: str = Field(min_length=1)
+    id: str | None = None
+
+
+class CreateTask(BaseModel):
+    title: str = Field(min_length=1)
+    description: str = ""
+    phase_id: str | None = None
+    item_id: str | None = None
+
+
+def _load(value):
+    return json.loads(value) if isinstance(value, str) else value
+
+
+def _row(row: sqlite3.Row, json_cols: tuple[str, ...] = ()) -> dict:
+    d = dict(row)
+    for c in json_cols:
+        if c in d and d[c] is not None:
+            d[c] = _load(d[c])
+    return d
+
+
+def _project(conn: sqlite3.Connection, pid: str) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM project WHERE id = ?", (pid,)).fetchone()
+    if not row:
+        raise ApiError(404, "PROJECT_NOT_FOUND", f"project '{pid}' not found")
+    return row
+
+
+def create_app(db_path: Path | str | None = None) -> FastAPI:
+    path = Path(db_path) if db_path else db.default_db_path()
+    db.init_db(path)
+    app = FastAPI(title="moshpit", version="0.1.0")
+    app.state.bus = EventBus()
+    app.state.actor = getpass.getuser()
+
+    def get_conn() -> Iterator[sqlite3.Connection]:
+        conn = db.connect(path)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    Conn = Depends(get_conn)
+
+    @app.exception_handler(ApiError)
+    async def _api_error(_: Request, e: ApiError):
+        return JSONResponse({"error": {"code": e.code, "message": e.message, "details": e.details}},
+                            status_code=e.status)
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation(_: Request, e: RequestValidationError):
+        details = [f"{'.'.join(str(p) for p in x['loc'])}: {x['msg']}" for x in e.errors()]
+        return JSONResponse({"error": {"code": "VALIDATION_ERROR", "message": "invalid request",
+                                       "details": details}}, status_code=422)
+
+    @app.get("/v1/health")
+    def health():
+        return {"status": "ok"}
+
+    @app.post("/v1/projects", status_code=201)
+    def create_project(body: CreateProject, conn: sqlite3.Connection = Conn):
+        repo = Path(body.repo_path).expanduser()
+        if not repo.is_dir() or not (repo / ".git").exists():
+            raise ApiError(400, "REPO_NOT_FOUND", f"{body.repo_path} is not a git repository")
+        try:
+            pid = body.id or slugify(body.name)
+        except TemplateError as e:
+            raise ApiError(422, "VALIDATION_ERROR", str(e))
+        if conn.execute("SELECT 1 FROM project WHERE id = ?", (pid,)).fetchone():
+            raise ApiError(409, "PROJECT_EXISTS", f"project '{pid}' already exists")
+        try:
+            if not (repo / ".moshpit").exists():
+                write_template(repo, body.name, pid)
+            sync_project(conn, repo, actor_id=app.state.actor)
+        except LoadError as e:
+            raise ApiError(422, "INVALID_DEFINITION", "the .moshpit files are invalid", e.problems)
+        except (TemplateError, ProjectExists) as e:
+            raise ApiError(409, "PROJECT_CONFLICT", str(e))
+        return _detail(conn, pid)
+
+    @app.get("/v1/projects")
+    def list_projects(conn: sqlite3.Connection = Conn):
+        rows = conn.execute("SELECT id, name, repo_path, current_phase, synced_commit FROM project ORDER BY id")
+        return {"items": [dict(r) for r in rows]}
+
+    @app.get("/v1/projects/{pid}")
+    def get_project(pid: str, conn: sqlite3.Connection = Conn):
+        return _detail(conn, pid)
+
+    @app.post("/v1/projects/{pid}/sync")
+    def resync(pid: str, conn: sqlite3.Connection = Conn):
+        p = _project(conn, pid)
+        try:
+            sync_project(conn, p["repo_path"], actor_id=app.state.actor)
+        except LoadError as e:
+            raise ApiError(422, "INVALID_DEFINITION", "the .moshpit files are invalid", e.problems)
+        return _detail(conn, pid)
+
+    def _detail(conn, pid: str) -> dict:
+        p = _row(_project(conn, pid), ("budget_cap",))
+        q = lambda t, order: conn.execute(  # noqa: E731
+            f"SELECT * FROM {t} WHERE project_id = ? ORDER BY {order}", (pid,)).fetchall()
+        p["phases"] = [_row(r, ("roles", "outputs")) for r in q("phase", "position")]
+        p["roles"] = [_row(r, ("avatar_family", "tools", "mcp_servers", "budget", "rule_sets",
+                               "context", "gates")) for r in q("role", "id")]
+        p["agents"] = [_row(r, ("setup", "avatar")) for r in q("agent", "id")]
+        p["rule_sets"] = [dict(r) for r in q("rule_set", "id")]
+        p["gate_rules"] = [dict(r) for r in q("gate_rule", "level, gate")]
+        return p
+
+    @app.get("/v1/projects/{pid}/tasks")
+    def list_tasks(pid: str, status: str | None = None, conn: sqlite3.Connection = Conn):
+        _project(conn, pid)
+        sql, args = "SELECT * FROM task WHERE project_id = ?", [pid]
+        if status:
+            sql, args = sql + " AND status = ?", [*args, status]
+        rows = conn.execute(sql + " ORDER BY rowid", args).fetchall()
+        return {"items": [dict(r) for r in rows]}
+
+    @app.post("/v1/projects/{pid}/tasks", status_code=201)
+    def create_task(pid: str, body: CreateTask, conn: sqlite3.Connection = Conn):
+        p = _project(conn, pid)
+        phase = body.phase_id or p["current_phase"]
+        if not conn.execute("SELECT 1 FROM phase WHERE project_id = ? AND id = ?", (pid, phase)).fetchone():
+            raise ApiError(422, "UNKNOWN_PHASE", f"phase '{phase}' does not exist")
+        tid = f"T-{db.next_id(conn, pid, 'task')}"
+        conn.execute(
+            "INSERT INTO task (project_id, id, uid, item_id, phase_id, title, description, branch,"
+            " created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (pid, tid, db.new_uid(), body.item_id, phase, body.title, body.description,
+             WorktreeManager.branch_for(tid), app.state.actor, db.now()),
+        )
+        audit.record(conn, pid, "created task", "task", tid, {"title": body.title, "phase": phase},
+                     actor_id=app.state.actor)
+        conn.commit()
+        return dict(conn.execute("SELECT * FROM task WHERE project_id = ? AND id = ?", (pid, tid)).fetchone())
+
+    @app.post("/v1/projects/{pid}/tasks/{tid}/worktree", status_code=201)
+    def create_worktree(pid: str, tid: str, conn: sqlite3.Connection = Conn):
+        p = _project(conn, pid)
+        if not conn.execute("SELECT 1 FROM task WHERE project_id = ? AND id = ?", (pid, tid)).fetchone():
+            raise ApiError(404, "TASK_NOT_FOUND", f"task '{tid}' not found")
+        mgr = WorktreeManager(p["repo_path"], p["worktree_dir"], p["main_branch"], p["setup_command"])
+        try:
+            wt = mgr.create(tid)
+        except WorktreeError as e:
+            raise ApiError(409, "WORKTREE_FAILED", str(e))
+        conn.execute("UPDATE task SET worktree_path = ?, base_commit = ? WHERE project_id = ? AND id = ?",
+                     (str(wt.path), wt.head, pid, tid))
+        audit.record(conn, pid, "created worktree", "task", tid,
+                     {"path": str(wt.path), "branch": wt.branch}, actor_id=app.state.actor)
+        conn.commit()
+        return {"task_id": tid, "path": str(wt.path), "branch": wt.branch, "base_commit": wt.head}
+
+    @app.get("/v1/projects/{pid}/approvals")
+    def list_approvals(pid: str, status: str | None = None, conn: sqlite3.Connection = Conn):
+        _project(conn, pid)
+        sql, args = "SELECT * FROM approval WHERE project_id = ?", [pid]
+        if status:
+            sql, args = sql + " AND status = ?", [*args, status]
+        rows = conn.execute(sql + " ORDER BY rowid DESC", args).fetchall()
+        return {"items": [_row(r, ("payload", "answer")) for r in rows]}
+
+    @app.get("/v1/projects/{pid}/audit")
+    def list_audit(pid: str, cursor: int | None = None, limit: int = Query(50, ge=1, le=200),
+                   conn: sqlite3.Connection = Conn):
+        _project(conn, pid)
+        items, nxt = audit.list_events(conn, pid, cursor, limit)
+        return {"items": items, "nextCursor": nxt}
+
+    @app.get("/v1/projects/{pid}/events")
+    def run_events(pid: str, run_id: str | None = None, conn: sqlite3.Connection = Conn):
+        """Server-sent events: live run events of the project, optionally one run."""
+        _project(conn, pid)
+        return StreamingResponse(event_stream(app.state.bus, pid, run_id), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    return app

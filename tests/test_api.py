@@ -1,0 +1,161 @@
+import asyncio
+
+import pytest
+from fastapi.testclient import TestClient
+
+from moshpit import db
+from moshpit.api import create_app
+from moshpit.events import append_run_event, event_stream
+
+
+@pytest.fixture
+def client(tmp_path):
+    app = create_app(tmp_path / "api.db")
+    with TestClient(app) as c:
+        c.app_state = app.state
+        yield c
+
+
+@pytest.fixture
+def project(client, repo):
+    r = client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def audit_actions(client, pid="demo"):
+    return [e["action"] for e in client.get(f"/v1/projects/{pid}/audit").json()["items"]]
+
+
+def test_create_project_from_template(project):
+    assert project["id"] == "demo" and project["current_phase"] == "intake"
+    assert [p["id"] for p in project["phases"]] == ["intake", "design", "build"]
+    assert len(project["roles"]) == 8 and len(project["agents"]) == 8
+    assert project["roles"][0]["avatar_family"]["glyph"]
+    assert project["max_parallel_agents"] == 30
+
+
+def test_get_and_list_projects(client, project):
+    assert client.get("/v1/projects/demo").json()["name"] == "Demo"
+    assert [p["id"] for p in client.get("/v1/projects").json()["items"]] == ["demo"]
+
+
+def test_error_envelope(client, project):
+    r = client.get("/v1/projects/nope")
+    assert r.status_code == 404
+    assert r.json()["error"]["code"] == "PROJECT_NOT_FOUND"
+    r = client.post("/v1/projects", json={"name": "Demo", "repo_path": "/nonexistent"})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "REPO_NOT_FOUND"
+    r = client.post("/v1/projects", json={"name": ""})
+    assert r.status_code == 422 and r.json()["error"]["code"] == "VALIDATION_ERROR"
+
+
+def test_duplicate_project_conflicts(client, project, repo):
+    r = client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)})
+    assert r.status_code == 409 and r.json()["error"]["code"] == "PROJECT_EXISTS"
+
+
+def test_adopts_existing_moshpit_folder_and_reports_bad_files(client, repo):
+    from moshpit.template import write_template
+    write_template(repo, "Demo")
+    (repo / ".moshpit" / "gates.yaml").write_text("autonomy: sideways\n")
+    r = client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)})
+    assert r.status_code == 422
+    err = r.json()["error"]
+    assert err["code"] == "INVALID_DEFINITION" and any("gates.yaml" in d for d in err["details"])
+    assert client.get("/v1/projects").json()["items"] == []
+
+
+def test_tasks_create_list_and_audit(client, project):
+    r = client.post("/v1/projects/demo/tasks", json={"title": "Write brief"})
+    assert r.status_code == 201
+    t = r.json()
+    assert t["id"] == "T-1" and t["status"] == "backlog" and t["phase_id"] == "intake"
+    assert t["branch"] == "task/T-1"
+    assert client.post("/v1/projects/demo/tasks", json={"title": "b"}).json()["id"] == "T-2"
+    assert [x["id"] for x in client.get("/v1/projects/demo/tasks").json()["items"]] == ["T-1", "T-2"]
+    assert client.get("/v1/projects/demo/tasks?status=ready").json()["items"] == []
+    assert audit_actions(client).count("created task") == 2
+
+
+def test_task_with_unknown_phase(client, project):
+    r = client.post("/v1/projects/demo/tasks", json={"title": "x", "phase_id": "ghost"})
+    assert r.status_code == 422 and r.json()["error"]["code"] == "UNKNOWN_PHASE"
+
+
+def test_create_project_is_audited(client, project):
+    assert "created project" in audit_actions(client)
+
+
+def test_resync_is_audited(client, project):
+    assert client.post("/v1/projects/demo/sync").status_code == 200
+    assert audit_actions(client)[0] == "synced project definition"
+
+
+def test_approvals_list(client, project, tmp_path):
+    assert client.get("/v1/projects/demo/approvals").json()["items"] == []
+    conn = db.connect(tmp_path / "api.db")
+    conn.execute(
+        "INSERT INTO approval (project_id, id, uid, gate, title, configured_mode, mode, created_at)"
+        " VALUES ('demo','AP-1',?, 'spec','Approve spec','human','human',?)", (db.new_uid(), db.now()))
+    conn.commit()
+    items = client.get("/v1/projects/demo/approvals?status=open").json()["items"]
+    assert [a["id"] for a in items] == ["AP-1"] and items[0]["payload"] == {}
+    assert client.get("/v1/projects/demo/approvals?status=approved").json()["items"] == []
+
+
+def test_audit_pagination(client, project):
+    for i in range(3):
+        client.post("/v1/projects/demo/tasks", json={"title": f"t{i}"})
+    page = client.get("/v1/projects/demo/audit?limit=2").json()
+    assert len(page["items"]) == 2 and page["nextCursor"] is not None
+    rest = client.get(f"/v1/projects/demo/audit?limit=2&cursor={page['nextCursor']}").json()
+    assert len(rest["items"]) == 2 and rest["nextCursor"] is None
+
+
+def test_worktree_endpoint_and_audit(client, project, repo):
+    client.post("/v1/projects/demo/tasks", json={"title": "x"})
+    r = client.post("/v1/projects/demo/tasks/T-1/worktree")
+    assert r.status_code == 201 and r.json()["branch"] == "task/T-1"
+    t = client.get("/v1/projects/demo/tasks").json()["items"][0]
+    assert t["worktree_path"] == r.json()["path"] and t["base_commit"]
+    assert "created worktree" in audit_actions(client)
+    assert client.post("/v1/projects/demo/tasks/T-1/worktree").status_code == 409
+    assert client.post("/v1/projects/demo/tasks/T-9/worktree").status_code == 404
+
+
+def test_run_event_bus_and_stream(client, project, tmp_path):
+    bus = client.app_state.bus
+    conn = db.connect(tmp_path / "api.db")
+
+    async def scenario():
+        gen = event_stream(bus, "demo", keepalive=0.05)
+        assert await gen.__anext__() == ": connected\n\n"
+        append_run_event(conn, bus, "demo", "A-01.1", "system", {"hello": 1})
+        append_run_event(conn, bus, "other", "A-01.1", "system")  # other project, filtered
+        append_run_event(conn, bus, "demo", "A-01.1", "turn_end")
+        chunks = []
+        while len(chunks) < 2:
+            c = await gen.__anext__()
+            if c.startswith("id:"):
+                chunks.append(c)
+        await gen.aclose()
+        return chunks
+
+    # the "other" project has no row; disable FK checks for this bus-only check
+    conn.execute("PRAGMA foreign_keys = OFF")
+    chunks = asyncio.run(scenario())
+    assert "id: A-01.1:1" in chunks[0] and '"hello": 1' in chunks[0]
+    assert "id: A-01.1:2" in chunks[1]
+    seqs = [r["seq"] for r in conn.execute("SELECT seq FROM run_event WHERE project_id='demo'")]
+    assert seqs == [1, 2]
+
+
+def test_run_events_endpoint_requires_project(client):
+    assert client.get("/v1/projects/nope/events").status_code == 404
+
+
+def test_unknown_event_kind_rejected(tmp_path):
+    db.init_db(tmp_path / "x.db")
+    with pytest.raises(ValueError):
+        append_run_event(db.connect(tmp_path / "x.db"), None, "p", "r", "bogus")

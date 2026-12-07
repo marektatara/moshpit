@@ -1,0 +1,53 @@
+"""Command line: `moshpit serve` and `moshpit init <repo>`."""
+
+import argparse
+import sys
+from pathlib import Path
+
+from moshpit import db
+from moshpit.loader import LoadError
+from moshpit.sync import ProjectExists, sync_project
+from moshpit.template import TemplateError, write_template
+
+HOST = "127.0.0.1"  # local only, by design
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="moshpit")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve", help="run the API on 127.0.0.1")
+    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--db", type=Path, default=None, help="SQLite file (default ~/.moshpit/moshpit.db)")
+    i = sub.add_parser("init", help="write the default .moshpit/ template into a git repo")
+    i.add_argument("repo", type=Path)
+    i.add_argument("--name", default=None, help="project name (default: repo folder name)")
+    i.add_argument("--db", type=Path, default=None)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.cmd == "serve":
+        import uvicorn
+
+        from moshpit.api import create_app
+
+        uvicorn.run(create_app(args.db), host=HOST, port=args.port)
+        return 0
+    repo = args.repo.expanduser().resolve()
+    try:
+        if not (repo / ".moshpit").exists():
+            write_template(repo, args.name or repo.name)
+            print(f"wrote {repo / '.moshpit'}")
+        path = args.db or db.default_db_path()
+        db.init_db(path)
+        conn = db.connect(path)
+        pid = sync_project(conn, repo)
+        print(f"project '{pid}' registered in {path}")
+    except LoadError as e:
+        print("invalid .moshpit files:", *e.problems, sep="\n  ", file=sys.stderr)
+        return 2
+    except (TemplateError, ProjectExists) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
