@@ -4,7 +4,7 @@ import { Avatar, RoleTag, STATE_INFO, specFor, stateOf } from '../lib/avatar'
 
 export function CrewCard({ a, d }: { a: Agent; d: ProjectDetail }) {
   const role = d.roles.find((r) => r.id === a.role_id)
-  const st = stateOf(a.status)
+  const st = stateOf(a.status, a.started_at)
   const info = st ? STATE_INFO[st] : undefined
   return (
     <div className={`card m ${st === 'stuck' ? 'stuck' : ''} ${role?.id === 'agentic-engineer' ? 'se' : ''}`} tabIndex={0}
@@ -18,7 +18,7 @@ export function CrewCard({ a, d }: { a: Agent; d: ProjectDetail }) {
         </div>
         <div className="sub">
           <span>{a.id}</span>
-          <span title={info ? `${info.name}: ${info.plain}` : undefined}>{info ? info.plain : a.status}</span>
+          <span title={info ? `${info.name}: ${info.plain}` : 'Off stage: idle, no run yet'}>{info ? info.plain : 'idle'}</span>
           {a.task_id && <span>on {a.task_id}</span>}
         </div>
         {a.step && <div className="ln">{a.step}</div>}

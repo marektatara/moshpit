@@ -78,13 +78,17 @@ export function RoleTag({ role, label }: { role?: Pick<Role, 'id' | 'label' | 'a
   const fam = role ? ROLE_FAMILY[role.id] : undefined
   const f = fam ? BS.FAMILIES[fam] : undefined
   const parts = role && typeof role.avatar_family === 'object' ? role.avatar_family : {}
-  const color = BS.PAL[f?.color || parts.color || ''] || BS.PAL.bone
+  const key = f?.color || parts.color || ''
+  // ink is the badge colour of DEVOPS; as a chip on a dark page it would vanish, so it shows as steel
+  const color = key === 'ink' ? BS.PAL.steel : BS.PAL[key] || BS.PAL.bone
   const text = label || role?.label || ''
   return <span className="rl" style={{ ['--c' as string]: color }}>{text}</span>
 }
 
-/** Agent run status (db) to the avatar state. */
-export function stateOf(status?: string): AvatarState | undefined {
+/** Agent run status (db) to the avatar state. An agent that never ran has status 'done' in the
+ *  database; pass its started_at so it shows as idle (no pin), not as finished. */
+export function stateOf(status?: string, startedAt?: string | null): AvatarState | undefined {
+  if (status === 'done' && !startedAt) return undefined
   switch (status) {
     case 'running': case 'starting': return 'working'
     case 'waiting': return 'waiting'

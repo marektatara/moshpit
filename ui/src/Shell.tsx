@@ -152,8 +152,8 @@ export default function Shell() {
               <Icon name="power" />Kill the amps
             </button>
             <div className="seg2" role="group" aria-label="Theme">
-              <button aria-pressed={theme === 'neon'} onClick={() => theme !== 'neon' && toggleTheme()}><Icon name="zap" />Stage</button>
-              <button aria-pressed={theme === 'jacket'} onClick={() => theme !== 'jacket' && toggleTheme()}><Icon name="needle" />Jacket</button>
+              <button aria-pressed={theme === 'neon'} onClick={() => theme !== 'neon' && toggleTheme()} title="Stage theme (dark)" aria-label="Stage theme"><Icon name="zap" /></button>
+              <button aria-pressed={theme === 'jacket'} onClick={() => theme !== 'jacket' && toggleTheme()} title="Jacket theme (denim, light)" aria-label="Jacket theme"><Icon name="needle" /></button>
             </div>
           </header>
           <main className="content"><Outlet /></main>

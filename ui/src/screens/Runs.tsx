@@ -119,7 +119,7 @@ export function RunView() {
             </div>
             <div className="stack">
               <div className="card">
-                <div className="row">{ag && <Avatar spec={specFor(role, ag)} size={56} state={stateOf(ag.status)} />}
+                <div className="row">{ag && <Avatar spec={specFor(role, ag)} size={56} state={stateOf(ag.status, ag.started_at)} />}
                   <div><div className="nm" style={{ font: '700 18px var(--cond)', textTransform: 'uppercase' }}>{ag?.stage_name ?? run.agent_id}</div>{role && <RoleTag role={role} />}</div></div>
                 <dl className="kv" style={{ marginTop: 12 }}>
                   <dt>State</dt><dd>{run.state ?? run.status}</dd>
