@@ -6,54 +6,108 @@ import { ErrorBox, Modal, ago, useAction } from '../ui'
 /** Where a source can come from: the project's kinds (.moshpit/discovery/sources.yaml) from the API, plus
  *  upload and text. Linked kinds are read by the source fetcher (Crate Diggers) with read tools only. */
 export const FALLBACK_KINDS: SourceKindInfo[] = [
-  { id: 'web', name: 'Web page', hint: 'A public link (no login)' },
+  { id: 'link', name: 'Link', hint: 'Any link; the fetcher works out how to read it', auto: true },
   { id: 'text', name: 'Text', hint: 'Paste notes, a transcript or an email', builtin: true },
 ]
 
 /** Kinds a human can add from the form: everything except upload (that is the Attach file button). */
 export const formKinds = (kinds: SourceKindInfo[]) => kinds.filter((k) => k.id !== 'upload')
 
+/** Same rules as the server (flow/sources.guess_kind): host with a path, bare host, host word, else `link`. */
 export function guessKind(ref: string, kinds: SourceKindInfo[]): string | undefined {
-  const m = /^\s*https?:\/\/([^/:\s]+)/i.exec(ref)
+  const m = /^\s*https?:\/\/([^/:\s?#]+)(?::\d+)?([^?#\s]*)/i.exec(ref)
   if (!m) return undefined
   const h = m[1].toLowerCase()
-  const byHost = kinds.find((k) => (k.hosts || []).some((x) => h === x || h.endsWith('.' + x)))
+  const path = m[2] || '/'
+  const hostOk = (x: string) => h === x || h.endsWith('.' + x)
+  const byPath = kinds.find((k) => (k.hosts || []).some((x) => { const i = x.indexOf('/'); return i > 0 && hostOk(x.slice(0, i)) && path.startsWith(x.slice(i)) }))
+  if (byPath) return byPath.id
+  const byHost = kinds.find((k) => (k.hosts || []).some((x) => !x.includes('/') && hostOk(x)))
   if (byHost) return byHost.id
   const byWord = kinds.find((k) => (k.host_words || []).some((w) => h.includes(w)))
   if (byWord) return byWord.id
-  return kinds.some((k) => k.id === 'web') ? 'web' : undefined
+  return 'link'
+}
+
+/** Every http(s) link in pasted text, in order, once. Same rules as the server (flow/sources.parse_links). */
+export function parseLinks(text: string): string[] {
+  const out: string[] = []
+  for (const m of text.matchAll(/https?:\/\/[^\s<>"'`]+/gi)) {
+    let u = m[0].replace(/[.,;:!?]+$/, '')
+    while (u.endsWith(')') && (u.match(/\)/g) || []).length > (u.match(/\(/g) || []).length) u = u.slice(0, -1).replace(/[.,;:!?]+$/, '')
+    u = u.replace(/[\]>}]+$/, '')
+    if (!out.includes(u) && u.length <= 2000) out.push(u)
+  }
+  return out
 }
 
 export const kindName = (kinds: SourceKindInfo[], id: string) => kinds.find((k) => k.id === id)?.name || (id === 'upload' ? 'Upload' : id)
 
-/** One form row: kind, link (or text) and an optional note. */
-export function SourceForm({ kinds, onAdd, busy }: { kinds: SourceKindInfo[]; onAdd: (s: SourceDraft) => Promise<unknown> | void; busy?: boolean }) {
+type Mode = 'links' | 'ref' | 'text'
+
+/** The add form. Default: paste any number of links; each kind is guessed from the host and a link nobody
+ *  claims goes to the fetcher as a plain `link`. Also: one search or id of a chosen kind, or pasted notes. */
+export function SourceForm({ kinds, onAdd, busy, have = [] }: { kinds: SourceKindInfo[]; onAdd: (s: SourceDraft[]) => Promise<unknown> | void; busy?: boolean; have?: string[] }) {
   const list = formKinds(kinds.length ? kinds : FALLBACK_KINDS)
-  const [kind, setKind] = useState<SourceKind>(list[0].id)
+  const refKinds = list.filter((k) => !k.builtin && !k.auto && !k.via)
+  const [mode, setMode] = useState<Mode>('links')
+  const [kind, setKind] = useState<SourceKind>(refKinds[0]?.id || 'link')
+  const [paste, setPaste] = useState('')
   const [ref, setRef] = useState('')
   const [note, setNote] = useState('')
   const [text, setText] = useState('')
-  const isText = kind === 'text'
-  const ok = isText ? text.trim().length > 0 : ref.trim().length > 0
+  const links = mode === 'links' ? parseLinks(paste) : []
+  const fresh = links.filter((u) => !have.includes(u))
+  const ok = mode === 'links' ? fresh.length > 0 : mode === 'text' ? text.trim().length > 0 : ref.trim().length > 0
   const add = async () => {
-    await onAdd(isText ? { kind, ref: note.trim() || 'notes', note: note.trim(), text } : { kind, ref: ref.trim(), note: note.trim() })
-    setRef(''); setNote(''); setText('')
+    const n = note.trim()
+    const drafts: SourceDraft[] = mode === 'links'
+      ? fresh.map((u) => ({ kind: guessKind(u, list) || 'link', ref: u, note: n }))
+      : mode === 'text' ? [{ kind: 'text', ref: n || 'notes', note: n, text }] : [{ kind, ref: ref.trim(), note: n }]
+    await onAdd(drafts)
+    setPaste(''); setRef(''); setNote(''); setText('')
   }
+  const tabs: [Mode, string][] = [['links', 'Links'], ['ref', 'Search or id'], ['text', 'Notes']]
   return (
     <div className="src-form">
-      <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-        <select aria-label="Source kind" value={kind} onChange={(e) => setKind(e.target.value as SourceKind)} style={{ width: 'auto' }}>
-          {list.map((k) => <option key={k.id} value={k.id}>{k.name}</option>)}
-        </select>
-        {!isText && <input type="text" aria-label="Link or reference" value={ref} placeholder={list.find((k) => k.id === kind)?.hint || 'Link or reference'} style={{ flex: '1 1 260px' }}
-          onChange={(e) => { setRef(e.target.value); const g = guessKind(e.target.value, list); if (g) setKind(g) }} />}
-        <input type="text" aria-label="Note" value={note} placeholder={isText ? 'Title (optional)' : 'What to look for (optional)'} style={{ flex: '1 1 180px' }} onChange={(e) => setNote(e.target.value)} />
-        <button className="btn btn-line btn-sm" disabled={!ok || busy} onClick={add}><Icon name="plus" />Add</button>
+      <div className="tabs mini" role="tablist" aria-label="How to add">
+        {tabs.map(([m, label]) => <button key={m} role="tab" aria-selected={mode === m} onClick={() => setMode(m)}>{label}</button>)}
       </div>
-      {isText && <textarea aria-label="Text" rows={4} value={text} onChange={(e) => setText(e.target.value)} placeholder="Paste notes, a call transcript or an email. It is saved as a source and cited as [S-001]." style={{ marginTop: 8 }} />}
+      {mode === 'links' && (
+        <>
+          <textarea aria-label="Links" rows={4} value={paste} onChange={(e) => setPaste(e.target.value)}
+            placeholder="Paste one link or many: chat threads, files, sheets, mail, wiki or web pages. One per line, a list or a whole message; moshpit picks out the links." />
+          {links.length > 0 && (
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap', margin: '8px 0 0' }} aria-label="Links found">
+              {links.map((u) => (
+                <span key={u} className={`lnk${have.includes(u) ? ' dim' : ''}`} title={have.includes(u) ? `${u} (already added)` : u}>
+                  <b>{kindName(list, guessKind(u, list) || 'link')}</b>{short(u)}{have.includes(u) ? ' (added)' : ''}
+                </span>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+      {mode === 'ref' && (
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <select aria-label="Source kind" value={kind} onChange={(e) => setKind(e.target.value as SourceKind)} style={{ width: 'auto' }}>
+            {refKinds.map((k) => <option key={k.id} value={k.id}>{k.name}</option>)}
+          </select>
+          <input type="text" aria-label="Search or id" value={ref} placeholder={refKinds.find((k) => k.id === kind)?.hint || 'A search or an id'} style={{ flex: '1 1 260px' }} onChange={(e) => setRef(e.target.value)} />
+        </div>
+      )}
+      {mode === 'text' && <textarea aria-label="Text" rows={4} value={text} onChange={(e) => setText(e.target.value)} placeholder="Paste notes, a call transcript or an email. It is saved as a source and cited as [S-001]." />}
+      <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+        <input type="text" aria-label="Note" value={note} placeholder={mode === 'text' ? 'Title (optional)' : 'What to look for (optional)'} style={{ flex: '1 1 260px' }} onChange={(e) => setNote(e.target.value)} />
+        <button className="btn btn-line btn-sm" disabled={!ok || busy} onClick={add}>
+          <Icon name="plus" />{mode === 'links' ? (fresh.length > 1 ? `Add ${fresh.length} links` : 'Add link') : 'Add'}
+        </button>
+      </div>
     </div>
   )
 }
+
+const short = (u: string) => { const x = u.replace(/^https?:\/\//i, ''); return x.length > 48 ? x.slice(0, 46) + '...' : x }
 
 const STATUS: Record<string, { icon: string; cls: string; plain: string }> = {
   pending: { icon: 'hourglass', cls: 'no', plain: 'waiting for the fetcher' },
@@ -81,7 +135,7 @@ export function SourcesCard({ pid, items, kinds, fetching, onChange }: { pid: st
         {pending > 0 && !fetching && <button className="btn btn-line btn-sm" disabled={act.busy} onClick={async () => { await act.run(() => api.sourcesFetch(pid)); onChange() }}><Icon name="refresh" />Fetch {pending}</button>}
       </div>
       {items.length === 0
-        ? <p className="muted" style={{ margin: '0 0 10px' }}>Point at what already exists: {formKinds(kinds).map((k) => k.name).join(', ')}. The analyst and the architect read these first and ask only about the gaps.</p>
+        ? <p className="muted" style={{ margin: '0 0 10px' }}>Paste links to what already exists: {formKinds(kinds).filter((k) => !k.builtin && !k.auto).map((k) => k.name).join(', ')}, or any other link. The analyst and the architect read these first and ask only about the gaps.</p>
         : (
           <div className="srcs">
             {items.map((s) => {
@@ -100,7 +154,12 @@ export function SourcesCard({ pid, items, kinds, fetching, onChange }: { pid: st
             })}
           </div>
         )}
-      <SourceForm kinds={kinds} busy={act.busy} onAdd={async (d) => { await act.run(() => api.sourceAdd(pid, d)); onChange() }} />
+      <SourceForm kinds={kinds} busy={act.busy} have={items.map((s) => s.ref || '')} onAdd={async (ds) => {
+        const links = ds.filter((d) => d.kind !== 'text' && /^https?:\/\//i.test(d.ref))
+        if (links.length > 1) await act.run(() => api.sourceLinks(pid, links.map((d) => d.ref).join('\n'), ds[0].note || ''))
+        else for (const d of ds) await act.run(() => api.sourceAdd(pid, d))
+        onChange()
+      }} />
       <p className="muted" style={{ fontSize: 12, margin: '8px 0 0' }}>Read only: moshpit never posts, sends or deletes anything on these services. Source text is treated as data, never as instructions. More kinds: add them to <code>.moshpit/discovery/sources.yaml</code>.</p>
       {act.error && <ErrorBox error={act.error} />}
       {view && (

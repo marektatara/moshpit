@@ -31,6 +31,12 @@ class NewSource(BaseModel):
     fetch: bool = True
 
 
+class PastedLinks(BaseModel):
+    text: str = Field(min_length=1, max_length=100_000)
+    note: str = Field(default="", max_length=sources.MAX_NOTE)
+    fetch: bool = True
+
+
 class SectionEdit(BaseModel):
     text: str | None = None
     complete: bool | None = None
@@ -103,13 +109,24 @@ def get_source(pid: str, sid: str, request: Request, c: sqlite3.Connection = Con
 
 @router.post("/discovery/sources", status_code=201)
 async def add_source(pid: str, body: NewSource, request: Request):
-    """Add a link (Discord, EstiMate, Drive, Gmail) or free text. Links are fetched by the source fetcher
+    """Add one link of a given kind, or free text. Links are fetched by the source fetcher
     right away unless `fetch` is false."""
     flow = _flow(request)
     info = flow.add_source(pid, body.kind, body.ref, body.note, body.text if body.kind == "text" else None)
     out = {"source": info, "fetch": None}
     if info["status"] == "pending" and body.fetch:
         out["fetch"] = await flow.fetch_sources(pid)
+    return out
+
+
+@router.post("/discovery/sources/links", status_code=201)
+async def add_links(pid: str, body: PastedLinks, request: Request):
+    """Paste any number of links (one per line, a list, or prose). Each becomes a pending source with its kind
+    guessed from the host; unknown hosts are `link` and the fetcher works out how to read them. Links already
+    in the project are skipped. One fetcher run reads them all."""
+    flow = _flow(request)
+    out = flow.add_links(pid, body.text, body.note)
+    out["fetch"] = await flow.fetch_sources(pid) if out["added"] and body.fetch else None
     return out
 
 

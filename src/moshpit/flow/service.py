@@ -175,6 +175,19 @@ class FlowService:
             self._spawn(self._tell_discovery(pid, info))
         return info
 
+    def add_links(self, pid: str, text: str, note: str = "") -> dict:
+        """Add every link in a paste as a pending source (kind guessed from the host, else `link`)."""
+        with self.conn() as c:
+            p = self.project(c, pid)
+            out = sources.add_links(p, text, note, added_by=self.actor)
+            for info in out["added"]:
+                audit.record(c, pid, "added discovery source", "source", info["id"],
+                             {"kind": info["kind"], "status": info["status"]}, actor_id=self.actor)
+            c.commit()
+        for info in out["added"]:
+            publish(self.bus, pid, "discovery", event="source", id=info["id"], status=info["status"])
+        return out
+
     def fetch_prompt(self, project: dict, items: list[dict]) -> str:
         lines = [f"Fetch the Discovery sources of project '{project['name']}'. You only read: you never send, post, "
                  "reply, label, move, share, edit or delete anything. Load connector tools with ToolSearch first.",
@@ -188,6 +201,10 @@ class FlowService:
         web = [k for k, v in sources.kinds(project["repo_path"]).items() if v.get("via") == "webfetch"]
         if web:
             lines.append(f"- {', '.join(web)}: read the public page with WebFetch (no login, no forms).")
+        lines.append("- link: a link nobody named the kind of. Work out the service from the host and the path and use "
+                     "that kind's read tools above; a public page you read with WebFetch. A folder, a channel or a "
+                     "listing: read what it holds that matters (at most 20 items) into one snapshot. If no read tool "
+                     "fits or it needs a login you do not have, call moshpit_source_failed and say what is missing.")
         lines += ["", "Sources:"]
         for s_ in items:
             lines.append(f"- {s_['id']} ({s_['kind']}): {s_.get('ref')}" + (f" (note: {s_['note']})" if s_.get("note") else ""))

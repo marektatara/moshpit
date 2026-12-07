@@ -25,7 +25,10 @@ BUILTIN = {  # need no fetch: saved as snapshots when added
     "upload": {"id": "upload", "name": "Upload", "hint": "A file attached in Discovery", "builtin": True},
     "text": {"id": "text", "name": "Text", "hint": "Paste notes, a transcript or an email", "builtin": True},
 }
+LINK = {"id": "link", "name": "Link", "hint": "Any link; the fetcher works out how to read it", "auto": True}
 STATUSES = ("pending", "fetched", "failed")
+MAX_LINKS = 50
+URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.I)
 MAX_REF = 2000
 MAX_NOTE = 500
 MAX_CONTENT = 200_000
@@ -62,7 +65,7 @@ def kinds(repo: Path | str | None = None) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for kid, k in raw.items():
         k = k or {}
-        if not KIND_RE.match(str(kid)) or kid in BUILTIN:
+        if not KIND_RE.match(str(kid)) or kid in BUILTIN or kid == LINK["id"]:
             raise GateError(422, "BAD_SOURCE_KINDS", f"source kind id '{kid}' is not allowed")
         item = {"id": kid, "name": str(k.get("name") or kid), "hint": str(k.get("hint") or ""),
                 "hosts": [str(h).lower() for h in k.get("hosts") or []],
@@ -78,7 +81,7 @@ def kinds(repo: Path | str | None = None) -> dict[str, dict]:
                 raise GateError(422, "BAD_SOURCE_KINDS", str(e))
             item.update(server=r.server, read_tools=sorted(r.tools))
         out[kid] = item
-    return {**out, **BUILTIN}
+    return {**out, LINK["id"]: dict(LINK), **BUILTIN}
 
 
 def fetchable(repo: Path | str | None) -> set[str]:
@@ -91,19 +94,60 @@ def rules(repo: Path | str | None) -> tuple:
 
 
 def guess_kind(ref: str, repo: Path | str | None = None) -> str | None:
-    """A kind from a link host, if the link says it."""
-    m = re.match(r"^\s*https?://([^/:\s]+)", ref or "")
+    """A kind from a link host. Unknown hosts are `link`: the fetcher works out how to read them."""
+    m = re.match(r"^\s*https?://([^/:\s?#]+)(?::\d+)?([^?#\s]*)", ref or "")
     if not m:
         return None
-    host = m.group(1).lower()
+    host, path = m.group(1).lower(), m.group(2) or "/"
     ks = kinds(repo)
+
+    def host_ok(h: str) -> bool:
+        return host == h or host.endswith("." + h)
+
+    for kid, k in ks.items():  # a host with a path (docs.google.com/spreadsheets) wins over a bare host
+        for h in k.get("hosts", []):
+            hh, sep, pp = h.partition("/")
+            if sep and host_ok(hh) and path.startswith("/" + pp):
+                return kid
     for kid, k in ks.items():
-        if any(host == h or host.endswith("." + h) for h in k.get("hosts", [])):
+        if any(host_ok(h) for h in k.get("hosts", []) if "/" not in h):
             return kid
     for kid, k in ks.items():
         if any(w in host for w in k.get("host_words", [])):
             return kid
-    return "web" if "web" in ks else None
+    return LINK["id"]
+
+
+def parse_links(text: str) -> list[str]:
+    """Every http(s) link in pasted text (one per line, in a list, in prose), in order, without duplicates.
+    Trailing punctuation and closing brackets that belong to the prose are dropped."""
+    out: list[str] = []
+    for m in URL_RE.finditer(text or ""):
+        url = m.group(0).rstrip(".,;:!?")
+        while url.endswith(")") and url.count(")") > url.count("("):
+            url = url[:-1].rstrip(".,;:!?")
+        url = url.rstrip("]>}")
+        if url not in out and len(url) <= MAX_REF:
+            out.append(url)
+    return out
+
+
+def add_links(project: dict, text: str, note: str = "", *, added_by: str) -> dict:
+    """Add every link in a paste as a pending source, its kind guessed from the host. Links already in the
+    project are skipped. Returns {added, skipped}."""
+    links = parse_links(text)
+    if not links:
+        raise GateError(422, "NO_LINKS", "no http(s) links found in the text")
+    if len(links) > MAX_LINKS:
+        raise GateError(422, "TOO_MANY_LINKS", f"at most {MAX_LINKS} links at once")
+    have = {s.get("ref") for s in list_sources(project["repo_path"])}
+    added, skipped = [], []
+    for url in links:
+        if url in have:
+            skipped.append(url)
+            continue
+        added.append(add(project, guess_kind(url, project["repo_path"]), url, note, added_by=added_by))
+    return {"added": added, "skipped": skipped}
 
 
 def _parse(text: str) -> tuple[dict, str]:

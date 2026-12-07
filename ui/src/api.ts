@@ -111,7 +111,7 @@ export interface EstimateTask { id: string; title: string; role: string; hours: 
 export interface EstimateEpic { id: string; title: string; conditional?: boolean; tasks: EstimateTask[] }
 export interface Estimate { epics: EstimateEpic[]; totals?: Record<string, any>; problems?: string[] }
 export type SourceKind = string
-export interface SourceKindInfo { id: string; name: string; hint: string; hosts?: string[]; host_words?: string[]; via?: string; server?: string; builtin?: boolean }
+export interface SourceKindInfo { id: string; name: string; hint: string; hosts?: string[]; host_words?: string[]; via?: string; server?: string; builtin?: boolean; auto?: boolean }
 export interface SourceDraft { kind: SourceKind; ref: string; note?: string; text?: string }
 export interface SourceInfo {
   id: string; kind: string; ref?: string | null; note?: string | null; title?: string | null; status: 'pending' | 'fetched' | 'failed'
@@ -184,6 +184,7 @@ export const api = {
   sourceKinds: () => get<SourceKindInfo[]>('/v1/source-kinds'),
   source: (pid: string, sid: string) => get<SourceInfo & { content: string }>(`${P(pid)}/discovery/sources/${encodeURIComponent(sid)}`),
   sourceAdd: (pid: string, b: SourceDraft) => post<{ source: SourceInfo; fetch: unknown }>(`${P(pid)}/discovery/sources`, b),
+  sourceLinks: (pid: string, text: string, note = '') => post<{ added: SourceInfo[]; skipped: string[]; fetch: unknown }>(`${P(pid)}/discovery/sources/links`, { text, note }),
   sourcesFetch: (pid: string) => post<unknown>(`${P(pid)}/discovery/sources/fetch`),
   sourceRetry: (pid: string, sid: string) => post<unknown>(`${P(pid)}/discovery/sources/${encodeURIComponent(sid)}/retry`),
   discoverySection: (pid: string, key: string, b: { text?: string; complete?: boolean }) => put<unknown>(`${P(pid)}/discovery/sections/${key}`, b),

@@ -90,7 +90,7 @@ export default function Wizard() {
         {step === 3 && (
           <div className="field">
             <span className="lbl">What already exists?</span>
-            <span className="help">Point at where this project was already discussed: {(kinds.data ?? []).filter((k) => k.id !== 'upload').map((k) => k.name).join(', ') || 'links or pasted notes'}.
+            <span className="help">Paste links to where this project was already discussed (chat, files, sheets, mail, wiki, web pages), as many as you like, or paste notes.
               The Crate Diggers read each one with read-only tools and save a snapshot in the repo. The analyst and the architect read them first and ask only about the gaps. Optional.</span>
             {srcs.length > 0 && (
               <div className="srcs" style={{ margin: '8px 0' }}>
@@ -104,7 +104,7 @@ export default function Wizard() {
                 ))}
               </div>
             )}
-            <SourceForm kinds={kinds.data ?? []} onAdd={(d) => setSrcs([...srcs, d])} />
+            <SourceForm kinds={kinds.data ?? []} have={srcs.map((x) => x.ref)} onAdd={(ds) => setSrcs([...srcs, ...ds])} />
           </div>
         )}
         {step === 4 && (

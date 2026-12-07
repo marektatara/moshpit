@@ -153,7 +153,7 @@ def test_store_adds_snapshots_fails_and_retries(repo):
     assert "Add discovery source S-001 (text)" in log and "Snapshot discovery source S-002" in log
     assert sources.guess_kind("https://mail.google.com/mail/u/0/#inbox/x") == "gmail"
     assert sources.guess_kind("https://docs.google.com/document/d/x") == "drive"
-    assert sources.guess_kind("https://example.org/notes") == "web"
+    assert sources.guess_kind("https://example.org/notes") == "link"           # unknown host: the fetcher works it out
     w = sources.add(p, "web", "https://example.org/notes", added_by="tester")
     assert w["status"] == "pending"
 
@@ -280,3 +280,65 @@ def test_upload_becomes_a_source(tmp_path, repo, monkeypatch):
         assert r.status_code == 201 and r.json()["source"] == "S-001"
         one = f.get("/discovery/sources/S-001").json()
         assert one["kind"] == "upload" and "Slots are 90 minutes." in one["content"]
+
+
+# pasted links ---------------------------------------------------------------------------------------
+
+def test_parse_links_finds_every_link_once():
+    text = ("Notes from the call:\n"
+            "- https://discord.com/channels/1/2.\n"
+            "* see (https://docs.google.com/document/d/abc) and https://wiki.example.org/page_(a),\n"
+            "https://discord.com/channels/1/2\n"
+            "<https://example.org/x?y=1&z=2>  not a link: example.org/nope ftp://x.example.org\n")
+    assert sources.parse_links(text) == ["https://discord.com/channels/1/2", "https://docs.google.com/document/d/abc",
+                                         "https://wiki.example.org/page_(a)", "https://example.org/x?y=1&z=2"]
+    assert sources.parse_links("no links here") == []
+
+
+def test_link_kind_is_fetchable_and_reserved(repo):
+    ks = sources.kinds(None)
+    assert ks["link"]["auto"] is True and "link" in sources.fetchable(None)
+    d = repo / ".moshpit" / "discovery"
+    d.mkdir(parents=True)
+    (d / "sources.yaml").write_text("kinds:\n  link:\n    via: webfetch\n")
+    with pytest.raises(GateError):
+        sources.kinds(repo)
+
+
+def test_add_links_guesses_kinds_and_skips_known_links(repo):
+    p = {"repo_path": str(repo)}
+    out = sources.add_links(p, "https://discord.com/channels/1/2\nhttps://example.org/brief\n"
+                               "https://docs.google.com/spreadsheets/d/x", "pricing", added_by="tester")
+    assert [(s["id"], s["kind"]) for s in out["added"]] == [("S-001", "discord"), ("S-002", "link"), ("S-003", "sheets")]
+    assert all(s["status"] == "pending" and s["note"] == "pricing" for s in out["added"]) and out["skipped"] == []
+    again = sources.add_links(p, "https://example.org/brief https://example.org/more", added_by="tester")
+    assert [s["ref"] for s in again["added"]] == ["https://example.org/more"]
+    assert again["skipped"] == ["https://example.org/brief"]
+    with pytest.raises(GateError) as e:
+        sources.add_links(p, "nothing to see", added_by="tester")
+    assert e.value.code == "NO_LINKS"
+    with pytest.raises(GateError) as e:
+        sources.add_links(p, " ".join(f"https://example.org/{i}" for i in range(sources.MAX_LINKS + 1)), added_by="t")
+    assert e.value.code == "TOO_MANY_LINKS"
+
+
+def test_pasted_links_are_read_by_one_fetcher_run(tmp_path, repo, monkeypatch):
+    client, f = make_api(tmp_path, repo, monkeypatch)
+    f.script.on.update({"fetcher": _fetcher(content="Invented page text."), "analyst": None})
+    with client:
+        f.ok(client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)}), 201)
+        paste = ("Here is what we have:\nhttps://discord.com/channels/1/2\nhttps://wiki.example.org/club/rules\n"
+                 "https://example.org/pricing.\n")
+        r = f.ok(f.post("/discovery/sources/links", {"text": paste}), 201)
+        assert [s["kind"] for s in r["added"]] == ["discord", "link", "link"] and r["fetch"]["started"] is True
+        f.until(lambda: all(s["status"] == "fetched" for s in f.get("/discovery/sources").json()["items"]), "fetched")
+        prompts = [t for r_, t in f.script.calls if r_ == "fetcher"]
+        assert len(prompts) == 1                                          # one run read all three
+        assert "- link: a link nobody named the kind of" in prompts[0]
+        assert "- S-003 (link): https://example.org/pricing" in prompts[0]
+
+        again = f.ok(f.post("/discovery/sources/links", {"text": "https://example.org/pricing"}), 201)
+        assert again == {"added": [], "skipped": ["https://example.org/pricing"], "fetch": None}
+        assert f.post("/discovery/sources/links", {"text": "no links"}).status_code == 422
+        audit = [e["action"] for e in f.get("/audit").json()["items"]]
+        assert audit.count("added discovery source") == 3

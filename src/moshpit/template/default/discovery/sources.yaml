@@ -10,8 +10,12 @@
 #   uv run python spike/connectors.py status
 # then add a kind with its read tools only.
 #
+# `hosts` guess the kind of a pasted link; an entry may carry a path (docs.google.com/spreadsheets),
+# which wins over a bare host. `host_words` match a word in the host. A link no kind claims is a
+# plain `link`: the fetcher works out how to read it.
+#
 # `via: webfetch` reads public web pages with the built-in WebFetch tool.
-# `upload` and `text` are built in and need no entry.
+# `upload`, `text` and `link` are built in and need no entry.
 
 kinds:
   discord:
@@ -36,7 +40,7 @@ kinds:
   sheets:
     name: Google Sheets
     hint: Spreadsheet link
-    hosts: []
+    hosts: [docs.google.com/spreadsheets]
     server: sheets
     read_tools: [get_spreadsheet, get_values]
   gmail:

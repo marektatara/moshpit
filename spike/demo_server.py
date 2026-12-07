@@ -61,6 +61,8 @@ SNAPSHOTS = {
     "drive": ("Club rules", "Rule 4: boats out of the water by sunset. Rule 7: juniors only with a coach."),
     "meetings": ("Committee call", "Invented transcript. Chair: bookings open 7 days ahead. Treasurer: no payments in phase 1."),
     "web": ("Club page", "Invented public page: the club rows Tuesday, Thursday and Saturday."),
+    "sheets": ("Boat list", "Invented sheet: 6 boats, 2 singles, 2 doubles, 2 fours."),
+    "link": ("Club wiki: safety", "Invented wiki page: life jackets for juniors, a coach boat on the water."),
 }
 
 
