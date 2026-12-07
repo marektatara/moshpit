@@ -46,6 +46,9 @@ class RunSpec:
     mcp_servers: dict[str, Any] = field(default_factory=dict)
     # Cumulative cost already counted for this session (the CLI total is per session).
     cost_baseline_usd: float = 0.0
+    # The source fetcher only: load the seat's claude.ai connectors. The adapter allows their read
+    # tools (workers/connectors.py) and denies every other connector tool and every other MCP server.
+    connectors: bool = False
 
 
 @dataclass

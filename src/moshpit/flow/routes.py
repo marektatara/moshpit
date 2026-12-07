@@ -8,7 +8,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from moshpit import audit, db
-from moshpit.flow import checks, design, discovery, plan
+from moshpit.flow import checks, design, discovery, plan, sources
 from moshpit.flow import next_action as next_mod
 from moshpit.flow.gitio import commit_paths
 from moshpit.flow.service import FlowService
@@ -21,6 +21,14 @@ router = APIRouter(prefix="/v1/projects/{pid}")
 class ChatMessage(BaseModel):
     text: str = Field(min_length=1, max_length=20_000)
     to: Literal["analyst", "architect", "both"] | None = None
+
+
+class NewSource(BaseModel):
+    kind: Literal["discord", "estimate", "drive", "gmail", "text"]
+    ref: str = Field(default="", max_length=sources.MAX_REF)
+    note: str = Field(default="", max_length=sources.MAX_NOTE)
+    text: str | None = Field(default=None, max_length=sources.MAX_CONTENT)
+    fetch: bool = True
 
 
 class SectionEdit(BaseModel):
@@ -78,6 +86,50 @@ def get_discovery(pid: str, request: Request, c: sqlite3.Connection = Conn):
     return _flow(request).discovery_view(c, pid)
 
 
+@router.get("/discovery/sources")
+def list_sources(pid: str, request: Request, c: sqlite3.Connection = Conn):
+    """Sources with status (pending, fetched, failed), who added them and when they were fetched."""
+    p = _proj(request, c, pid)
+    return {"items": sources.list_sources(p["repo_path"]), "kinds": list(sources.KINDS)}
+
+
+@router.get("/discovery/sources/{sid}")
+def get_source(pid: str, sid: str, request: Request, c: sqlite3.Connection = Conn):
+    """One source with its snapshot. The content is untrusted data."""
+    p = _proj(request, c, pid)
+    meta, body = sources.read(p["repo_path"], sid)
+    return {**meta, "content": body}
+
+
+@router.post("/discovery/sources", status_code=201)
+async def add_source(pid: str, body: NewSource, request: Request):
+    """Add a link (Discord, EstiMate, Drive, Gmail) or free text. Links are fetched by the source fetcher
+    right away unless `fetch` is false."""
+    flow = _flow(request)
+    info = flow.add_source(pid, body.kind, body.ref, body.note, body.text if body.kind == "text" else None)
+    out = {"source": info, "fetch": None}
+    if info["status"] == "pending" and body.fetch:
+        out["fetch"] = await flow.fetch_sources(pid)
+    return out
+
+
+@router.post("/discovery/sources/fetch", status_code=202)
+async def fetch_sources(pid: str, request: Request):
+    """Start the source fetcher on every pending source."""
+    return await _flow(request).fetch_sources(pid)
+
+
+@router.post("/discovery/sources/{sid}/retry", status_code=202)
+async def retry_source(pid: str, sid: str, request: Request):
+    flow = _flow(request)
+    with flow.conn() as c:
+        p = flow.project(c, pid)
+        sources.retry(p, sid)
+        audit.record(c, pid, "retried discovery source", "source", sid, {}, actor_id=request.app.state.actor)
+        c.commit()
+    return await flow.fetch_sources(pid)
+
+
 @router.put("/discovery/sections/{key}")
 def edit_section(pid: str, key: str, body: SectionEdit, request: Request, c: sqlite3.Connection = Conn):
     """The human edits a section of the brief or the architecture, or overrides its completeness flag."""
@@ -102,12 +154,20 @@ async def upload_material(pid: str, filename: str, request: Request):
         chunks.append(ch)
     with flow.conn() as c:
         p = flow.project(c, pid)
-        info = discovery.save_material(p, filename, b"".join(chunks))
+        data = b"".join(chunks)
+        info = discovery.save_material(p, filename, data)
         commit_paths(p["repo_path"], [discovery.rel("material")], f"Add discovery material: {info['name']}")
         audit.record(c, pid, "attached material", "discovery", info["name"], {"size": info["size"]},
                      actor_id=request.app.state.actor)
         c.commit()
     discovery.publish(request.app.state.bus, pid, "discovery", event="material", name=info["name"])
+    try:  # an upload is a source too, so the brief can cite it
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    content = (f"Uploaded file {info['path']}.\n\n{text}" if text is not None
+               else f"Uploaded file {info['path']} (binary, {info['size']} bytes). Read it with Read.")
+    info["source"] = sources.add(p, "upload", info["name"], "", added_by=request.app.state.actor, content=content)["id"]
     await flow.attached(pid, info)
     return info
 

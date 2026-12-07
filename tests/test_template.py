@@ -5,7 +5,7 @@ from moshpit.template import TemplateError, slugify, write_template
 from tests.conftest import run_git
 
 ROLES = {"lead", "analyst", "designer", "planner", "backend-dev", "frontend-dev", "reviewer", "qa",
-         "devops", "docs-writer", "agentic-engineer", "architect"}
+         "devops", "docs-writer", "agentic-engineer", "architect", "fetcher"}
 
 
 def test_slugify():
@@ -40,7 +40,7 @@ def test_roles_have_label_band_avatar_and_empty_mcp(repo):
 def test_one_agent_per_role_with_stage_names(repo):
     d = load_definition((write_template(repo, "x"), repo)[1])
     assert sorted(a.role for a in d.agents.values()) == sorted(ROLES)
-    assert len({a.stage_name for a in d.agents.values()}) == 12
+    assert len({a.stage_name for a in d.agents.values()}) == 13
 
 
 def test_new_roles_agents_and_build_phase(repo):
@@ -52,7 +52,7 @@ def test_new_roles_agents_and_build_phase(repo):
     for rid, (label, band, name) in new.items():
         assert (d.roles[rid].label, d.roles[rid].band_name, stage[rid]) == (label, band, name)
     families = [(r.avatar_family.color, r.avatar_family.glyph) for r in d.roles.values()]
-    assert len(set(families)) == 12
+    assert len(set(families)) == 13
     build = next(p for p in d.project.phases if p.id == "build")
     assert {"devops", "docs-writer", "agentic-engineer"} <= set(build.roles)
     assert "eval suite" in d.roles["agentic-engineer"].prompt
@@ -90,7 +90,7 @@ def test_discovery_phase_architect_and_question_bank(repo):
     assert list(phases) == ["discovery", "design", "build"]
     assert phases["discovery"].roles == ["analyst", "architect", "lead"] and phases["discovery"].outputs == ["brief", "architecture"]
     assert phases["discovery"].exit_gate == "phase" and "architect" in phases["design"].roles
-    assert len(d.roles) == 12 and d.agents["A-12"].stage_name == "Monolith Mayhem" and d.agents["A-12"].role == "architect"
+    assert len(d.roles) == 13 and d.agents["A-12"].stage_name == "Monolith Mayhem" and d.agents["A-12"].role == "architect"
     a, b = d.roles["analyst"], d.roles["architect"]
     assert (a.name, a.label, a.band_name, a.model, a.mode) == ("Business analyst", "ANALYST", "Talent scout", "sonnet", "plan")
     assert (a.avatar_family.base, a.avatar_family.color, a.avatar_family.glyph, a.avatar_family.prop) == ("ticket", "teal", "chat", "mic")

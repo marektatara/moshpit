@@ -39,7 +39,7 @@ def tools_of(client):
 def role_of(client) -> str:
     m = re.search(r"You are the (.+?) on this project", client.options.system_prompt["append"])
     name = m.group(1).replace(" ", "-") if m else "?"
-    return {"backend-developer": "backend-dev", "frontend-developer": "frontend-dev"}.get(name, name)
+    return {"backend-developer": "backend-dev", "frontend-developer": "frontend-dev", "source-fetcher": "fetcher"}.get(name, name)
 
 
 class Script:

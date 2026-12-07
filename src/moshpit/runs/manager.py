@@ -41,7 +41,8 @@ HANDOFF_PROMPT = (
     "Keep it under 1,000 words. Do not do other work."
 )
 # Roles that work on the project, not on a task: they run in the project repo, in plan mode.
-TASKLESS_ROLES = ("analyst", "architect", "designer", "planner")
+TASKLESS_ROLES = ("analyst", "architect", "designer", "planner", "fetcher")
+CONNECTOR_ROLES = ("fetcher",)  # runs that load the seat's claude.ai connectors (read tools only)
 RESUME_PROMPT = "The rate limit has reset. Continue where you left off."
 IDLE_PROMPT = ("You ended your turn without calling moshpit_done. If the task is finished, call moshpit_done "
                "now. If you are blocked, call moshpit_ask with your question. Do not stop without one of them.")
@@ -507,7 +508,7 @@ class RunManager:
             allowed_tools=list(setup["tools"].get("allow", [])), disallowed_tools=list(setup["tools"].get("deny", [])),
             max_turns=budget.get("max_turns"), budget=Budget(max_usd=budget.get("usd_per_task")),
             resume_session_id=e.resume_session_id, seat=seat, moshpit_server=build_server(tools, e.lead, role["id"]),
-            mcp_servers=extra, cost_baseline_usd=baseline)
+            mcp_servers=extra, cost_baseline_usd=baseline, connectors=role["id"] in CONNECTOR_ROLES)
         with self._db() as c:
             n_def = c.execute("SELECT synced_commit FROM project WHERE id = ?", (e.project_id,)).fetchone()[0]
             c.execute(
@@ -1031,6 +1032,22 @@ class _Tools:
 
     async def challenge_write(self, text: str, verdict: str) -> str:
         return await self._flow().challenge_write(self.lv.project_id, self.lv.agent_id, self.lv.role_id, text, verdict)
+
+    async def source_save(self, source_id: str, title: str, content: str) -> str:
+        self._fetcher_only()
+        reply, self.lv.done = await self._flow().source_saved(self.lv.project_id, self.lv.agent_id, self.lv.run_id,
+                                                          source_id, title, content)
+        return reply
+
+    async def source_failed(self, source_id: str, reason: str) -> str:
+        self._fetcher_only()
+        reply, self.lv.done = await self._flow().source_failed(self.lv.project_id, self.lv.agent_id, self.lv.run_id,
+                                                           source_id, reason)
+        return reply
+
+    def _fetcher_only(self) -> None:
+        if self.lv.role_id != "fetcher":
+            raise PermissionError("only the source fetcher saves sources")
 
     async def verdict_write(self, best: bool, summary: str, tradeoffs: list[str]) -> str:
         self._lead_only()

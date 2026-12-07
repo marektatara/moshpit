@@ -453,6 +453,21 @@ def run_checks(conn: sqlite3.Connection, project: dict) -> dict:
     add("existing_system", bool(EXISTING_RE.search(cs)),
         "the existing-system check is written" if EXISTING_RE.search(cs) else "current_state does not mention the existing-system check")
 
+    from moshpit.flow import sources  # sources imports this module
+    srcs = sources.list_sources(repo)
+    if srcs:
+        open_ = [x["id"] for x in srcs if x.get("status") != "fetched"]
+        add("sources_fetched", not open_, "every source has a snapshot" if not open_
+            else f"no snapshot yet: {', '.join(open_)}", warning=True)
+        text = "\n".join(x["text"] or "" for x in sec.values())
+        refs, known = sources.cited(text), {x["id"] for x in srcs}
+        unknown = sorted(refs - known)
+        uncited = sorted({x["id"] for x in srcs if x.get("status") == "fetched"} - refs)
+        add("sources_cited", not unknown and not uncited,
+            f"cites unknown sources: {', '.join(unknown)}" if unknown else
+            f"not cited: {', '.join(uncited)}" if uncited else "every fetched source is cited",
+            warning=not unknown)
+
     both = st["ba_challenged"] and st["architect_challenged"]
     add("challenge_done", both, "both challenges are written" if both else "waiting for a challenge")
     add("verdict", st["verdict"] is not None, "the lead wrote a verdict" if st["verdict"] else "no verdict yet")

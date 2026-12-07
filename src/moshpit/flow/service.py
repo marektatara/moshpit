@@ -16,13 +16,14 @@ import anyio
 
 from moshpit import audit, db
 from moshpit.events import append_run_event
-from moshpit.flow import checks, design, discovery, merge, plan
+from moshpit.flow import checks, design, discovery, merge, plan, sources
 from moshpit.flow.discovery import publish
 from moshpit.flow.gitio import commit_paths, git
 from moshpit.digest import lead_prompt
 from moshpit.gates import approvals, tasks
 from moshpit.gates.errors import GateError
 from moshpit.runs.manager import RunError
+from moshpit.workers import connectors
 
 MAX_TEST_FAILURES = 3
 DEFAULT_ROLE = plan.DEFAULT_ROLE
@@ -32,12 +33,13 @@ class FlowService:
     def __init__(self, db_path: Path | str, bus, get_mgr: Callable, actor: str = "local", *,
                  auto_review: bool = True, max_test_failures: int = MAX_TEST_FAILURES, check_timeout: int = checks.TIMEOUT_S,
                  wait_run_s: float = 60.0, poll_s: float = 0.05, max_tries: int = 1200,
-                 feasibility_delay_s: float = 10.0):
+                 feasibility_delay_s: float = 10.0, fetch_wait_s: float = 900.0):
         """auto_review: when a builder reports done, run the checks and start the reviewer by itself."""
         self.db_path, self.bus, self.get_mgr, self.actor = Path(db_path), bus, get_mgr, actor
         self.auto_review, self.max_test_failures, self.check_timeout = auto_review, max_test_failures, check_timeout
         self.wait_run_s, self.poll_s, self.max_tries = wait_run_s, poll_s, max_tries
         self.feasibility_delay_s = feasibility_delay_s  # wait after the last saved screen before the architect checks it
+        self.fetch_wait_s = fetch_wait_s  # Discovery waits this long at most for the source fetcher
         self._feas: dict[tuple[str, int], asyncio.Task] = {}
         self.background: set[asyncio.Task] = set()
 
@@ -147,6 +149,9 @@ class FlowService:
         est = discovery.estimate_view(c, project)
         if est:
             lines += ["", f"Estimate so far: {est['totals']['tasks']} tasks, {est['totals']['hours']} h."]
+        src = sources.prompt_block(project["repo_path"])
+        if src:
+            lines += ["", src]
         material = discovery.list_material(project["repo_path"])
         if material:
             lines += ["", "Material the human attached (read it with Read):"] + [
@@ -154,6 +159,103 @@ class FlowService:
         if text:
             lines += ["", f"The human says: {text}"]
         return "\n".join(lines)
+
+    # sources ---------------------------------------------------------------------------------
+
+    def add_source(self, pid: str, kind: str, ref: str, note: str = "", content: str | None = None) -> dict:
+        """Add a source for Discovery. Connector sources are fetched by `fetch_sources`."""
+        with self.conn() as c:
+            p = self.project(c, pid)
+            info = sources.add(p, kind, ref, note, added_by=self.actor, content=content)
+            audit.record(c, pid, "added discovery source", "source", info["id"],
+                         {"kind": kind, "status": info["status"]}, actor_id=self.actor)
+            c.commit()
+        publish(self.bus, pid, "discovery", event="source", id=info["id"], status=info["status"])
+        if info["status"] == "fetched":
+            self._spawn(self._tell_discovery(pid, info))
+        return info
+
+    def fetch_prompt(self, project: dict, items: list[dict]) -> str:
+        lines = [f"Fetch the Discovery sources of project '{project['name']}'. You only read: you never send, post, "
+                 "reply, label, move, share, edit or delete anything. Load connector tools with ToolSearch first.",
+                 "", sources.UNTRUSTED, "",
+                 "For every source below: read it with the connector read tools, then call moshpit_source_save with its "
+                 "id, a short title and the content as plain text (keep who said what and the dates; drop signatures, "
+                 "banners and quoted repeats). If you cannot find or read it, call moshpit_source_failed with the id and "
+                 "the reason. Do not summarize away facts, numbers or decisions. When every source is saved or failed, "
+                 "call moshpit_done.", "", "Read tools you may use:", connectors.describe(), "", "Sources:"]
+        for s_ in items:
+            lines.append(f"- {s_['id']} ({s_['kind']}): {s_.get('ref')}" + (f" (note: {s_['note']})" if s_.get("note") else ""))
+        return "\n".join(lines)
+
+    async def fetch_sources(self, pid: str) -> dict:
+        """Start the source fetcher on the pending sources, or tell the live one about new ones."""
+        with self.conn() as c:
+            p = self.project(c, pid)
+        items = sources.pending(p["repo_path"])
+        if not items:
+            return {"started": False, "run_id": self.live_run(pid, "fetcher"), "pending": []}
+        live = self.live_run(pid, "fetcher")
+        if live:
+            await self._deliver(pid, "fetcher", self.fetch_prompt(p, items), fresh=False)
+            return {"started": False, "run_id": live, "pending": [s_["id"] for s_ in items]}
+        run = await self._start(pid, "fetcher", self.fetch_prompt(p, items))
+        return {"started": True, "run_id": run["id"], "pending": [s_["id"] for s_ in items]}
+
+    async def start_discovery(self, pid: str, text: str) -> dict:
+        """The wizard's first message: fetch the pending sources first, then start the analyst and the architect,
+        so they read the sources before they ask. Without pending sources, Discovery starts at once."""
+        with self.conn() as c:
+            p = self.project(c, pid)
+        if not sources.pending(p["repo_path"]):
+            return await self.discovery_message(pid, text)
+        fetch = await self.fetch_sources(pid)
+
+        async def later():
+            if fetch.get("run_id"):
+                loop = asyncio.get_running_loop()
+                end = loop.time() + self.fetch_wait_s
+                while (pid, fetch["run_id"]) in self.get_mgr().live and loop.time() < end:
+                    await asyncio.sleep(self.poll_s)
+            await self.discovery_message(pid, text)
+
+        self._bg(later(), "start discovery after fetching sources", pid)
+        return {"started": [], "fetching": fetch, "run_ids": {}}
+
+    async def source_saved(self, pid: str, agent_id: str, run_id: str, sid: str, title: str, content: str) -> tuple[str, bool]:
+        """moshpit_source_save. Returns (reply, nothing left pending)."""
+        with self.conn() as c:
+            p = self.project(c, pid)
+            info = sources.save_snapshot(p, sid, title, content, fetched_by=f"{agent_id} ({run_id})")
+            audit.record(c, pid, "fetched discovery source", "source", sid, {"chars": info["chars"], "sha256": info["sha256"]},
+                         actor_type="agent", actor_id=agent_id)
+            c.commit()
+        publish(self.bus, pid, "discovery", event="source", id=sid, status="fetched")
+        self._spawn(self._tell_discovery(pid, {**info, "path": discovery.rel("sources", f"{sid}.md")}))
+        left = sources.pending(p["repo_path"])
+        return (f"saved {sid} ({info['chars']} characters). " + (f"Still pending: {', '.join(s_['id'] for s_ in left)}."
+                if left else "Nothing is pending. Call moshpit_done."), not left)
+
+    async def source_failed(self, pid: str, agent_id: str, run_id: str, sid: str, reason: str) -> tuple[str, bool]:
+        with self.conn() as c:
+            p = self.project(c, pid)
+            sources.mark_failed(p, sid, reason, fetched_by=f"{agent_id} ({run_id})")
+            audit.record(c, pid, "could not fetch discovery source", "source", sid, {"reason": reason[:200]},
+                         actor_type="agent", actor_id=agent_id)
+            c.commit()
+        publish(self.bus, pid, "discovery", event="source", id=sid, status="failed")
+        left = sources.pending(p["repo_path"])
+        return (f"marked {sid} as failed. " + (f"Still pending: {', '.join(s_['id'] for s_ in left)}."
+                if left else "Nothing is pending. Call moshpit_done."), not left)
+
+    async def _tell_discovery(self, pid: str, info: dict) -> None:
+        """A new snapshot: tell the live analyst and architect (best effort; a fresh run reads it in its prompt)."""
+        text = (f"New source [{info['id']}] is ready: {info.get('path')}. Read it and cite it where you use it. "
+                + sources.UNTRUSTED)
+        for role in discovery.DOC_OF_ROLE:
+            if self.live_run(pid, role):
+                with contextlib.suppress(GateError, RunError):
+                    await self._deliver(pid, role, text, fresh=False)
 
     def _human_event(self, c, pid: str, run_id: str, **payload) -> None:
         append_run_event(c, self.bus, pid, run_id, "system", {"event": "human_message", **payload})
@@ -258,9 +360,11 @@ class FlowService:
             "brief": discovery.get_doc(c, p, "brief"), "architecture": discovery.get_doc(c, p, "architecture"),
             "estimate": discovery.estimate_view(c, p), "challenge": discovery.read_challenge(p["repo_path"]),
             "verdict": st["verdict"], "material": discovery.list_material(p["repo_path"]),
+            "sources": sources.list_sources(p["repo_path"]),
             "ready": {"analyst": st["ba_ready"], "architect": st["architect_ready"]},
             "challenged": {"analyst": st["ba_challenged"], "architect": st["architect_challenged"]},
             "runs": {"analyst": self.live_run(pid, "analyst"), "architect": self.live_run(pid, "architect"),
+                     "fetcher": self.live_run(pid, "fetcher"),
                      "lead": lead[0][1] if lead else None}}
 
     # tools of the Discovery agents ---

@@ -6,7 +6,7 @@ import os
 import sqlite3
 import subprocess
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Literal
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -62,6 +62,17 @@ class CreateProject(BaseModel):
     project_type: str | None = None
     share: float | None = Field(None, gt=0, le=100)
     first_message: str | None = None
+    sources: list["WizardSource"] = Field(default_factory=list, max_length=50)
+
+
+class WizardSource(BaseModel):
+    kind: Literal["discord", "estimate", "drive", "gmail", "text"]
+    ref: str = Field(default="", max_length=2000)
+    note: str = Field(default="", max_length=500)
+    text: str | None = Field(default=None, max_length=200_000)
+
+
+CreateProject.model_rebuild()
 
 
 class CreateTask(BaseModel):
@@ -158,11 +169,20 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
             raise ApiError(422, "INVALID_DEFINITION", "the .moshpit files are invalid", e.problems)
         except (TemplateError, ProjectExists) as e:
             raise ApiError(409, "PROJECT_CONFLICT", str(e))
+        added, failed = [], []
+        for src in body.sources:  # links are fetched with the first message, or on the Discovery page
+            try:
+                added.append(app.state.flow.add_source(pid, src.kind, src.ref, src.note,
+                                                       src.text if src.kind == "text" else None)["id"])
+            except GateError as e:
+                failed.append({"ref": src.ref[:200], "code": e.code, "message": e.message})
         detail = _detail(conn, pid)
+        if body.sources:
+            detail["sources"] = {"added": added, "failed": failed}
         if body.first_message and body.first_message.strip():
             # The wizard's "what do you want to build?" starts Discovery right away.
             try:
-                detail["discovery"] = await app.state.flow.discovery_message(pid, body.first_message.strip())
+                detail["discovery"] = await app.state.flow.start_discovery(pid, body.first_message.strip())
             except (GateError, RunError) as e:
                 detail["first_message_error"] = {"code": e.code, "message": e.message}
         return detail

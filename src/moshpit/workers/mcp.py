@@ -27,6 +27,8 @@ class RunTools(Protocol):
     async def design_write(self, screen: str, html: str, title: str | None) -> str: ...
     async def plan_write(self, plan: dict) -> str: ...
     async def review_report(self, verdict: str, summary: str, findings: list[dict]) -> str: ...
+    async def source_save(self, source_id: str, title: str, content: str) -> str: ...
+    async def source_failed(self, source_id: str, reason: str) -> str: ...
 
 
 def _text(text: str, is_error: bool = False) -> dict[str, Any]:
@@ -40,10 +42,12 @@ def _text(text: str, is_error: bool = False) -> dict[str, Any]:
 ROLE_TOOLS = {"analyst": ["brief_update", "discovery_ready", "challenge_write"],
               "architect": ["architecture_update", "estimate_write", "discovery_ready", "challenge_write",
                             "feasibility_write"],
-              "designer": ["design_write"], "planner": ["plan_write"], "reviewer": ["review_report"]}
+              "designer": ["design_write"], "planner": ["plan_write"], "reviewer": ["review_report"],
+              "fetcher": ["source_save", "source_failed"]}
 LEAD_TOOLS = ["decide", "escalate", "propose_role", "verdict_write"]
 ALL_NAMES = ["status", "ask", "handoff", "done", *LEAD_TOOLS, "brief_update", "architecture_update", "estimate_write",
-             "discovery_ready", "challenge_write", "feasibility_write", "design_write", "plan_write", "review_report"]
+             "discovery_ready", "challenge_write", "feasibility_write", "design_write", "plan_write", "review_report",
+             "source_save", "source_failed"]
 
 
 def tool_names(lead: bool, role_id: str | None = None) -> list[str]:
@@ -196,6 +200,25 @@ def build_tools(tools: RunTools, lead: bool = False, role_id: str | None = None)
             return await guarded(tools.feasibility_write, int(args["version"]), args["verdict"], args.get("notes") or "")
 
         all_tools.append(feasibility_write)
+
+    if "source_save" in wanted:
+        @tool("moshpit_source_save",
+              "Save the snapshot of one Discovery source: source_id (S-001), a short title, and the content as plain "
+              "text. The content is stored as data for the analyst and the architect.",
+              {"type": "object", "properties": {
+                  "source_id": {"type": "string"}, "title": {"type": "string"}, "content": {"type": "string"}},
+               "required": ["source_id", "content"]})
+        async def source_save(args):
+            return await guarded(tools.source_save, args["source_id"], args.get("title") or "", args["content"])
+
+        @tool("moshpit_source_failed",
+              "Say that one Discovery source could not be found or read, with the reason.",
+              {"type": "object", "properties": {"source_id": {"type": "string"}, "reason": {"type": "string"}},
+               "required": ["source_id", "reason"]})
+        async def source_failed(args):
+            return await guarded(tools.source_failed, args["source_id"], args["reason"])
+
+        all_tools += [source_save, source_failed]
 
     if "design_write" in wanted:
         @tool("moshpit_design_write",
