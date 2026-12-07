@@ -202,7 +202,7 @@ export default function Inbox() {
           ? <div className="note">Answers you give are written down here as D-1, D-2 and so on. You can replace an answer later.</div>
           : <div className="stack">{decisions.map((x) => <DecisionRow key={x.id} x={x} pid={pid} onDone={q.reload} />)}</div>}
         <details style={{ marginTop: 8 }}>
-          <summary className="sec" style={{ cursor: 'pointer', margin: '24px 0 10px', fontSize: 26 }}>Decided <small>{doneAll.length}</small></summary>
+          <summary style={{ cursor: "pointer" }}><h2 className="sec" style={{ display: "inline-flex", margin: "24px 0 10px" }}>Decided <small>{doneAll.length}</small></h2></summary>
           {doneAll.length === 0
             ? <div className="note">Decided questions and proposals show here.</div>
             : <div className="stack">{doneAll.map((a) => a.gate === 'proposal'
