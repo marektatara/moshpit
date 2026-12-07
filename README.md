@@ -18,7 +18,12 @@ Done in M1:
 - REST API under `/v1`, server-sent events for run events, an audit event for every change.
 - CLI: `moshpit serve`, `moshpit init <repo>`.
 
-Not in M1: Claude workers, gate engine logic, lead agent, UI.
+Not in M1: Claude workers, lead agent, UI.
+
+M2 part A (`src/moshpit/gates/`): pure gate engine (`engine.py`), approvals with audit and bus
+events plus `wait_for_decision` for workers (`approvals.py`), task transitions (`tasks.py`),
+phase exit (`phases.py`), autonomy switch (`autonomy.py`), routes (`routes.py`). Approval, task
+and autonomy changes are sent on the project event stream as `approval`, `task` and `project` events.
 
 ## Run
 
@@ -47,6 +52,15 @@ curl localhost:8765/v1/projects/demo
 | `GET`, `POST /v1/projects/{id}/tasks` | List, create tasks |
 | `POST /v1/projects/{id}/tasks/{tid}/worktree` | Create the task worktree |
 | `GET /v1/projects/{id}/approvals` | List approvals (`?status=open`) |
+| `POST /v1/projects/{id}/approvals` | Raise a gate (body: `gate`, `title`, `role`/`agent_id`, `action`, `task_id`, `payload`). Returns `outcome` pending, approved (auto) or denied (no approval) |
+| `GET /v1/projects/{id}/approvals/{aid}` | One approval |
+| `POST /v1/projects/{id}/approvals/{aid}/decide` | `outcome` approve, reject or answer; `decider_kind` human (default) or lead (needs `decider_id` and `note`) |
+| `POST /v1/projects/{id}/approvals/{aid}/reverse` | Human reverses a lead, reviewer or auto decision |
+| `POST /v1/projects/{id}/approvals/{aid}/take-over` | Human takes an open lead approval |
+| `POST /v1/projects/{id}/approvals/{aid}/escalate` | Lead agent hands an open approval to the human, with a note |
+| `GET /v1/projects/{id}/gates/preview` | Who decides: `?gate=risky&role=backend-dev&action=Bash(git push*)` (optional `autonomy`) |
+| `GET`, `PUT /v1/projects/{id}/autonomy` | Read or set `supervised` / `autonomous` (audited, written to `gates.yaml` and committed) |
+| `POST /v1/projects/{id}/tasks/{tid}/transition` | Move a task (`{"to": "spec"}`); `spec -> ready` and `review -> done` need an approved spec or merge gate |
 | `GET /v1/projects/{id}/audit` | Audit log, newest first, cursor paging |
 | `GET /v1/projects/{id}/events` | Server-sent run events (`?run_id=`) |
 

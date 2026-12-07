@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from moshpit import audit, db
 from moshpit.events import EventBus, event_stream
+from moshpit.gates.routes import install as install_gate_routes
 from moshpit.loader import LoadError
 from moshpit.sync import ProjectExists, sync_project
 from moshpit.template import TemplateError, slugify, write_template
@@ -62,6 +63,8 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     app = FastAPI(title="moshpit", version="0.1.0")
     app.state.bus = EventBus()
     app.state.actor = getpass.getuser()
+    app.state.db_path = path
+    install_gate_routes(app)
 
     def get_conn() -> Iterator[sqlite3.Connection]:
         conn = db.connect(path)
