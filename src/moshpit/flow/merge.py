@@ -1,4 +1,4 @@
-"""Merge a reviewed task branch into main, locally (no push). Conflicts park the task as stuck."""
+"""Merge a reviewed task branch into main, then a guarded push if configured. Conflicts park the task as stuck."""
 
 import sqlite3
 
@@ -7,6 +7,7 @@ from moshpit.flow.discovery import publish
 from moshpit.flow.gitio import REPO_LOCK, git, head
 from moshpit.gates import tasks
 from moshpit.gates.errors import GateError
+from moshpit.integrations import push
 from moshpit.worktree import WorktreeError, WorktreeManager
 
 
@@ -64,4 +65,5 @@ def _merge_task(conn, bus, project: dict, task: dict, *, actor_type: str, actor_
     conn.commit()
     tasks.publish_task(bus, pid, out)
     publish(bus, pid, "merge", task_id=tid, outcome="merged", commit=merge_commit)
-    return {"task": tasks.get(conn, pid, tid), "merge_commit": merge_commit, "worktree_removed": removed}
+    pushed = push.push_after_merge(conn, bus, project, merge_commit, actor_type=actor_type, actor_id=actor_id)
+    return {"task": tasks.get(conn, pid, tid), "merge_commit": merge_commit, "worktree_removed": removed, "push": pushed}

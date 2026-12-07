@@ -130,6 +130,55 @@ for it). When it is on, `decide` needs a `reason`, and the audit event has your 
 `draft_answer`: it stores a suggested answer on the approval (`approval.draft_answer`, with the caller and time) and
 leaves the approval open for the human.
 
+## Integrations (push and Plane)
+
+Settings live in `<data dir>/integrations.yaml` (the folder of the database file, `~/.moshpit` by default),
+not in the project repo. Agents can change repo files through merged work, so they must not control where
+code goes. The file is read each time it is used, so no restart is needed. A missing file, project or key
+means the feature is off.
+
+```yaml
+mockingbird:
+  push:
+    remote: git@github.com:marektatara/mockingbird.git
+    key: ~/.ssh/mockingbird_deploy      # moshpit gives this path to ssh; it never reads the key
+    branches: [main]
+  plane:
+    mcp_config: ~/.claude.json          # where the "plane" MCP server is defined
+    server: plane
+    project_id: 3d32f4f9-84a6-4e56-9424-06fd9a66da38
+    stuck_label_id: <optional label id>  # added to stuck tasks
+```
+
+**Push.** After a successful merge (the merge gate is already enforced), moshpit runs
+`git push origin refs/heads/<branch>:refs/heads/<branch>` with
+`GIT_SSH_COMMAND="ssh -i <key> -o IdentitiesOnly=yes"`. Guards, all in code and tested:
+
+- the `origin` URL must equal `remote`, else the push is refused;
+- the branch must be in `branches`, else refused;
+- the command never has `--force`, `-f`, `--force-with-lease` or a `+` refspec;
+- a rejected push (for example not a fast-forward) is not retried. The task stays done.
+
+Every attempt is audited as `pushed`, `push refused` or `push failed`, with remote, ref, `old..new` commits
+and the person who approved the merge. A refusal or failure also sends a `push` event on the project
+stream so the UI can show it, and the merge response has a `push` field.
+
+**Plane.** A one-way sync (moshpit to Plane, never back). moshpit's own process, never an agent, starts the
+stdio MCP server `plane` from `mcp_config` when it syncs, and calls only these tools: `state` list;
+`module` list, create, update, manage_workitems; `workitem` list, create, update, manage_label. Each call
+must carry the configured `project_id`. Anything else is refused and audited as `plane write refused`.
+The server's env values (the token) are passed to the child process and never copied or logged.
+`~/.claude.json` is on the deny list for agent runs.
+
+- Milestone is a module, roadmap item is a work item, task is a sub work item (external source `moshpit`).
+- Status: ready and backlog are Todo, building is In Progress, review is In Review (or In Progress if that
+  state does not exist), done is Done, cancelled is Cancelled, stuck is In Progress (plus the label if set).
+- The sync runs when a plan is written and when a task changes (debounced per task). Failures are retried
+  with backoff in the background and never block the flow. Each write is audited as `plane write`.
+- No `plane` server in the config, or it cannot start: sync is off and moshpit logs
+  `plane sync disabled: no plane MCP server` once.
+- Table `plane_link` (schema 6) keeps the link between local and Plane ids, so a second run creates nothing new.
+
 ## API
 
 ```

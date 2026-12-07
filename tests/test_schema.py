@@ -168,4 +168,4 @@ def test_v4_database_gets_mcp_decider_draft_answer_and_the_setting(tmp_path):
         c.execute("UPDATE audit_event SET action = 'x'")
     with pytest.raises(sqlite3.DatabaseError):
         c.execute("DELETE FROM audit_event")
-    assert c.execute("SELECT MAX(version) v FROM schema_version").fetchone()["v"] == 5
+    assert c.execute("SELECT MAX(version) v FROM schema_version").fetchone()["v"] == db.SCHEMA_VERSION
