@@ -92,6 +92,12 @@ export interface ProjectDetail {
   max_parallel_agents: number; phases: { id: string; name: string; position: number; roles: string[]; outputs: string[]; exit_gate?: string }[]
   roles: Role[]; agents: Agent[]; gate_rules: GateRule[]; rule_sets: { id: string }[]; lead_role?: string; default_gate_mode?: string
 }
+export interface CompareRow {
+  agent: { id: string; stage_name: string; avatar: { seed?: number } }
+  runs: number; tasks_done: number; tasks_open: number; first_pass: number | null; test_fail_rate: number | null
+  stuck: number; cost_usd: number; cost_per_done_usd: number | null; median_run_min: number | null
+}
+export interface Compare { role: string; roles: string[]; agents: CompareRow[] }
 export interface Task { id: string; title: string; status: string; agent_id?: string | null; role_id?: string | null; phase_id: string }
 
 export interface Approval {
@@ -164,6 +170,7 @@ export const api = {
   setAutonomy: (pid: string, autonomy: Autonomy) => put<unknown>(`${P(pid)}/autonomy`, { autonomy }),
   audit: (pid: string, cursor?: number | null, limit = 100) =>
     get<{ items: AuditEvent[]; nextCursor: number | null }>(`${P(pid)}/audit${q({ cursor, limit })}`),
+  compare: (pid: string, role?: string) => get<Compare>(`${P(pid)}/compare${q({ role })}`),
   tasks: (pid: string, status?: string) => get<{ items: Task[] }>(`${P(pid)}/tasks${q({ status })}`),
 
   runs: (pid: string, status?: string) => get<{ items: RunSummary[] }>(`${P(pid)}/runs${q({ status })}`),
