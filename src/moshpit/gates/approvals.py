@@ -1,0 +1,331 @@
+"""Approvals: raise at a gate, decide, reverse, take over, escalate, expire, wait.
+
+Every change writes an audit event in the same transaction and publishes an `approval` event on
+the bus (after commit), so the UI and waiting workers can react.
+"""
+
+import asyncio
+import json
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Callable
+
+from moshpit import audit, db
+from moshpit.gates import phases, tasks
+from moshpit.gates.engine import Decision, decide_mode, load_policy
+from moshpit.gates.errors import GateError
+
+GATES = ("phase", "spec", "risky", "merge", "budget", "stuck", "role")
+TERMINAL = ("approved", "rejected", "answered", "expired")
+OUTCOMES = {"approve": "approved", "reject": "rejected", "answer": "answered"}
+
+
+@dataclass
+class GateResult:
+    outcome: str  # pending (waits for a decision), approved (automatic) or denied (no approval)
+    approval: dict | None
+    decision: Decision
+
+
+def _approval(row: sqlite3.Row) -> dict:
+    d = dict(row)
+    d["payload"] = json.loads(d["payload"])
+    d["answer"] = json.loads(d["answer"]) if d["answer"] else None
+    return d
+
+
+def get(conn: sqlite3.Connection, project_id: str, approval_id: str) -> dict:
+    row = conn.execute("SELECT * FROM approval WHERE project_id = ? AND id = ?",
+                       (project_id, approval_id)).fetchone()
+    if not row:
+        raise GateError(404, "APPROVAL_NOT_FOUND", f"approval '{approval_id}' not found")
+    return _approval(row)
+
+
+def _publish(bus, event: str, a: dict) -> None:
+    if bus:
+        bus.publish({"project_id": a["project_id"], "run_id": a["run_id"], "kind": "approval",
+                     "event": event, "approval_id": a["id"], "gate": a["gate"], "status": a["status"],
+                     "mode": a["mode"], "approval": a})
+
+
+def _agent_role(conn, project_id: str, agent_id: str | None) -> str | None:
+    if not agent_id:
+        return None
+    row = conn.execute("SELECT role_id FROM agent WHERE project_id = ? AND id = ?",
+                       (project_id, agent_id)).fetchone()
+    return row["role_id"] if row else None
+
+
+def _actor(kind: str, actor_id: str) -> dict:
+    return {"actor_type": "agent" if kind == "lead" else "human", "actor_id": actor_id}
+
+
+def _update(conn, project_id: str, approval_id: str, **fields) -> None:
+    cols = ", ".join(f"{k} = ?" for k in fields)
+    conn.execute(f"UPDATE approval SET {cols} WHERE project_id = ? AND id = ?",
+                 (*fields.values(), project_id, approval_id))
+
+
+# ---- raise ----
+
+def raise_gate(conn: sqlite3.Connection, bus, project_id: str, gate: str, title: str, *,
+               role: str | None = None, action: str | None = None, task_id: str | None = None,
+               agent_id: str | None = None, run_id: str | None = None, request_id: str | None = None,
+               payload: dict | None = None, expires_at: str | None = None) -> GateResult:
+    """A gate fires. The engine picks who decides; deny creates no approval, auto approves at once."""
+    if gate not in GATES:
+        raise GateError(422, "UNKNOWN_GATE", f"unknown gate '{gate}'")
+    payload = dict(payload or {})
+    role = role or _agent_role(conn, project_id, agent_id)
+    policy, autonomy = load_policy(conn, project_id)
+    decision = decide_mode(policy, gate, role=role, action=action, autonomy=autonomy,
+                           amount=payload.get("requested") if gate == "budget" else None)
+    if task_id:
+        tasks.get(conn, project_id, task_id)
+    who = {"actor_type": "agent", "actor_id": agent_id} if agent_id else {"actor_type": "moshpit", "actor_id": "moshpit"}
+    if decision.mode == "deny":
+        audit.record(conn, project_id, "denied gate request", "gate", gate,
+                     {"title": title, "action": action, "role": role, "task_id": task_id,
+                      "refused": decision.refused, "reason": decision.reason}, **who)
+        conn.commit()
+        return GateResult("denied", None, decision)
+    phase_id = None
+    if gate == "phase":
+        phase_id = phases.prepare_exit(conn, project_id, payload)
+        payload["phase_id"] = phase_id
+    aid = f"AP-{db.next_id(conn, project_id, 'approval')}"
+    auto = decision.mode == "auto"
+    ts = db.now()
+    conn.execute(
+        "INSERT INTO approval (project_id, id, uid, gate, title, task_id, agent_id, run_id, request_id,"
+        " payload, configured_mode, mode, status, decided_by, decider_kind, decision_note, created_at,"
+        " decided_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (project_id, aid, db.new_uid(), gate, title, task_id, agent_id, run_id, request_id, db.dumps(payload),
+         decision.configured_mode, "human" if decision.mode == "human" else decision.mode,
+         "approved" if auto else "open", "moshpit" if auto else None, "auto" if auto else None,
+         "automatic by gate policy" if auto else None, ts, ts if auto else None, expires_at))
+    audit.record(conn, project_id, "raised approval", "approval", aid,
+                 {"gate": gate, "title": title, "configured_mode": decision.configured_mode,
+                  "mode": decision.mode, "level": decision.level, "action": action}, **who)
+    if phase_id:
+        phases.mark_at_gate(conn, project_id, phase_id, aid)
+    a = get(conn, project_id, aid)
+    if auto:
+        audit.record(conn, project_id, "approved approval", "approval", aid,
+                     {"decider_kind": "auto"}, actor_type="moshpit", actor_id="moshpit")
+        _side_effects_approved(conn, bus, a, "moshpit", "moshpit")
+    conn.commit()
+    _publish(bus, "created", a)
+    if auto:
+        _publish(bus, "decided", get(conn, project_id, aid))
+    return GateResult("approved" if auto else "pending", get(conn, project_id, aid), decision)
+
+
+# ---- side effects of a decision ----
+
+def _side_effects_approved(conn, bus, a: dict, actor_type: str, actor_id: str) -> None:
+    if a["gate"] == "phase":
+        phases.on_approved(conn, a, actor_type, actor_id)
+    elif a["gate"] == "spec" and a["task_id"]:
+        t = tasks.get(conn, a["project_id"], a["task_id"])
+        if t["status"] == "spec":
+            out = tasks.apply_transition(conn, a["project_id"], a["task_id"], "ready", actor_type=actor_type,
+                                         actor_id=actor_id, note=f"spec approved in {a['id']}", via="gate")
+            tasks.publish_task(bus, a["project_id"], out)
+
+
+def _side_effects_rejected(conn, a: dict, actor_type: str, actor_id: str) -> None:
+    if a["gate"] == "phase":
+        phases.on_rejected(conn, a, actor_type, actor_id)
+
+
+# ---- decide ----
+
+def _check_open(conn, bus, a: dict) -> None:
+    if a["status"] != "open":
+        raise GateError(409, "APPROVAL_NOT_OPEN", f"approval {a['id']} is {a['status']}, not open")
+    if a["expires_at"] and a["expires_at"] <= db.now():
+        expire_due(conn, bus, a["project_id"])
+        raise GateError(409, "APPROVAL_NOT_OPEN", f"approval {a['id']} has expired")
+
+
+def _check_lead(conn, a: dict, lead_agent_id: str) -> None:
+    pid = a["project_id"]
+    policy, _ = load_policy(conn, pid)
+    if _agent_role(conn, pid, lead_agent_id) != policy.lead_role:
+        raise GateError(403, "NOT_LEAD", f"agent '{lead_agent_id}' is not the lead agent")
+    if a["agent_id"] == lead_agent_id or _agent_role(conn, pid, a["agent_id"]) == policy.lead_role:
+        raise GateError(403, "SELF_APPROVAL", "the lead agent cannot decide its own request")
+    if a["mode"] != "lead":
+        raise GateError(403, "NOT_LEAD_MODE", f"approval {a['id']} is not set to be decided by the lead agent")
+
+
+def decide(conn: sqlite3.Connection, bus, project_id: str, approval_id: str, outcome: str, *,
+           decider_kind: str, decider_id: str, note: str | None = None, answer=None) -> dict:
+    """outcome: approve, reject or answer. decider_kind: human or lead (a reviewer counts as human in v0)."""
+    if outcome not in OUTCOMES:
+        raise GateError(422, "UNKNOWN_OUTCOME", f"outcome must be one of {', '.join(OUTCOMES)}")
+    if decider_kind not in ("human", "lead"):
+        raise GateError(422, "UNKNOWN_DECIDER", "decider_kind must be human or lead")
+    a = get(conn, project_id, approval_id)
+    _check_open(conn, bus, a)
+    if outcome == "answer" and a["gate"] != "stuck":
+        raise GateError(422, "NOT_A_QUESTION", "only stuck gate approvals (questions) can be answered")
+    if outcome == "answer" and answer is None:
+        raise GateError(422, "ANSWER_REQUIRED", "an answer is required")
+    if decider_kind == "lead":
+        _check_lead(conn, a, decider_id)
+        if not (note or "").strip():
+            raise GateError(422, "NOTE_REQUIRED", "a lead decision needs a reason")
+        if outcome == "approve" and a["gate"] == "budget":
+            policy, _ = load_policy(conn, project_id)
+            over = decide_mode(policy, "budget", amount=a["payload"].get("requested"), autonomy="supervised")
+            if over.configured_mode == "lead" and over.mode == "human":
+                raise GateError(403, "OVER_CAP", "the raise is above the budget cap; a human must decide")
+    status = OUTCOMES[outcome]
+    _update(conn, project_id, approval_id, status=status, decided_by=decider_id, decider_kind=decider_kind,
+            decision_note=note, answer=db.dumps(answer) if outcome == "answer" else None, decided_at=db.now())
+    actor = _actor(decider_kind, decider_id)
+    audit.record(conn, project_id, f"{status} approval", "approval", approval_id,
+                 {"decider_kind": decider_kind, "note": note}, **actor)
+    a = get(conn, project_id, approval_id)
+    if status == "approved":
+        _side_effects_approved(conn, bus, a, **actor)
+    elif status == "rejected":
+        _side_effects_rejected(conn, a, **actor)
+    conn.commit()
+    _publish(bus, "decided", a)
+    return a
+
+
+# ---- reverse, take over, escalate, expire ----
+
+def reverse(conn, bus, project_id: str, approval_id: str, *, decider_id: str, note: str | None = None) -> dict:
+    """A human overturns a lead, reviewer or auto decision. The original decider stays on the record."""
+    a = get(conn, project_id, approval_id)
+    if a["status"] not in ("approved", "rejected") or a["decider_kind"] not in ("lead", "reviewer", "auto"):
+        raise GateError(409, "NOT_REVERSIBLE", "only approved or rejected lead, reviewer or auto decisions can be reversed")
+    _update(conn, project_id, approval_id, status="reversed")
+    audit.record(conn, project_id, "reversed approval", "approval", approval_id,
+                 {"previous_status": a["status"], "decider_kind": a["decider_kind"],
+                  "decided_by": a["decided_by"], "note": note}, actor_type="human", actor_id=decider_id)
+    new = get(conn, project_id, approval_id)
+    if a["status"] == "approved":
+        if a["gate"] == "phase":
+            phases.on_reversed(conn, a, "human", decider_id)
+        elif a["gate"] == "spec" and a["task_id"]:
+            t = tasks.get(conn, project_id, a["task_id"])
+            if t["status"] == "ready":  # work has not started: back to spec
+                conn.execute("UPDATE task SET status = 'spec' WHERE project_id = ? AND id = ?",
+                             (project_id, a["task_id"]))
+                audit.record(conn, project_id, "changed task status", "task", a["task_id"],
+                             {"from": "ready", "to": "spec", "note": "spec approval reversed", "via": "gate"},
+                             actor_type="human", actor_id=decider_id)
+                tasks.publish_task(bus, project_id, tasks.get(conn, project_id, a["task_id"]))
+    elif a["status"] == "rejected" and a["gate"] == "phase":
+        pass  # the phase is already back to active
+    conn.commit()
+    _publish(bus, "reversed", new)
+    return new
+
+
+def take_over(conn, bus, project_id: str, approval_id: str, *, decider_id: str) -> dict:
+    """A human takes an open lead-mode approval; from now on only a human can decide it."""
+    a = get(conn, project_id, approval_id)
+    _check_open(conn, bus, a)
+    if a["mode"] != "lead":
+        raise GateError(409, "NOT_LEAD_MODE", f"approval {approval_id} is not waiting for the lead agent")
+    _update(conn, project_id, approval_id, mode="human")
+    audit.record(conn, project_id, "took over approval", "approval", approval_id, {},
+                 actor_type="human", actor_id=decider_id)
+    conn.commit()
+    new = get(conn, project_id, approval_id)
+    _publish(bus, "taken_over", new)
+    return new
+
+
+def escalate(conn, bus, project_id: str, approval_id: str, *, decider_id: str, note: str) -> dict:
+    """The lead agent declines to decide. In autonomous mode the task is parked as stuck."""
+    a = get(conn, project_id, approval_id)
+    _check_open(conn, bus, a)
+    _check_lead(conn, a, decider_id)
+    if not (note or "").strip():
+        raise GateError(422, "NOTE_REQUIRED", "an escalation needs the lead's recommendation")
+    _update(conn, project_id, approval_id, mode="human", escalated=1, decision_note=note)
+    audit.record(conn, project_id, "escalated approval", "approval", approval_id, {"note": note},
+                 actor_type="agent", actor_id=decider_id)
+    _, autonomy = load_policy(conn, project_id)
+    parked = None
+    if autonomy == "autonomous" and a["task_id"]:
+        t = tasks.get(conn, project_id, a["task_id"])
+        if t["status"] in ("building", "review"):
+            parked = tasks.apply_transition(conn, project_id, a["task_id"], "stuck", actor_type="agent",
+                                            actor_id=decider_id, note=f"escalated {approval_id}", via="gate")
+            audit.record(conn, project_id, "parked task", "task", a["task_id"], {"approval": approval_id},
+                         actor_type="agent", actor_id=decider_id)
+    conn.commit()
+    new = get(conn, project_id, approval_id)
+    _publish(bus, "escalated", new)
+    if parked:
+        tasks.publish_task(bus, project_id, parked)
+    return new
+
+
+def expire_due(conn, bus, project_id: str) -> list[str]:
+    """Expire open approvals past `expires_at`. The waiting agent gets a refusal."""
+    rows = conn.execute("SELECT id FROM approval WHERE project_id = ? AND status = 'open'"
+                        " AND expires_at IS NOT NULL AND expires_at <= ?", (project_id, db.now())).fetchall()
+    ids = [r["id"] for r in rows]
+    for aid in ids:
+        _update(conn, project_id, aid, status="expired", decided_at=db.now(), decided_by="moshpit")
+        audit.record(conn, project_id, "expired approval", "approval", aid, {},
+                     actor_type="moshpit", actor_id="moshpit")
+        _side_effects_rejected(conn, get(conn, project_id, aid), "moshpit", "moshpit")
+    conn.commit()
+    for aid in ids:
+        _publish(bus, "expired", get(conn, project_id, aid))
+    return ids
+
+
+# ---- waiting ----
+
+async def wait_for_decision(bus, connect: Callable[[], sqlite3.Connection], project_id: str,
+                            approval_id: str, timeout: float | None = None) -> dict:
+    """Wait until the approval is no longer open and return it (status approved, rejected, answered or
+    expired). Raises asyncio.TimeoutError after `timeout` seconds. `connect` returns a new connection.
+    Workers call this from the permission callback."""
+    loop = asyncio.get_running_loop()
+    deadline = None if timeout is None else loop.time() + timeout
+    q = bus.subscribe()  # subscribe first, then read, so no event is missed
+
+    def read() -> dict:
+        conn = connect()
+        try:
+            a = get(conn, project_id, approval_id)
+            if a["status"] == "open" and a["expires_at"] and a["expires_at"] <= db.now():
+                expire_due(conn, bus, project_id)
+                a = get(conn, project_id, approval_id)
+            return a
+        finally:
+            conn.close()
+
+    try:
+        a = read()
+        while a["status"] == "open":
+            wait = None if deadline is None else deadline - loop.time()
+            if wait is not None and wait <= 0:
+                raise asyncio.TimeoutError()
+            if a["expires_at"]:
+                left = (datetime.fromisoformat(a["expires_at"]) - datetime.now(timezone.utc)).total_seconds()
+                wait = left + 0.05 if wait is None else min(wait, left + 0.05)
+            try:
+                await asyncio.wait_for(q.get(), timeout=max(wait, 0) if wait is not None else None)
+            except asyncio.TimeoutError:
+                if deadline is not None and loop.time() >= deadline:
+                    raise
+            a = read()
+        return a
+    finally:
+        bus.unsubscribe(q)

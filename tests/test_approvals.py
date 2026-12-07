@@ -1,0 +1,455 @@
+import asyncio
+import json
+
+import pytest
+
+from moshpit import db
+from moshpit.events import EventBus
+from moshpit.gates import approvals, phases, tasks
+from moshpit.gates.errors import GateError
+from moshpit.sync import sync_project
+from moshpit.template import write_template
+
+LEAD = "A-01"  # template: the lead agent
+DEV = "A-05"
+
+
+@pytest.fixture
+def pid(conn, repo):
+    write_template(repo, "Demo", "demo")
+    sync_project(conn, repo)
+    return "demo"
+
+
+@pytest.fixture
+def bus():
+    return EventBus()
+
+
+def set_rules(conn, pid, *rules, autonomy="supervised", default="human", cap=None):
+    """rules: (gate, mode, role_id, pattern)"""
+    conn.execute("DELETE FROM gate_rule WHERE project_id = ?", (pid,))
+    for gate, mode, role, pattern in rules:
+        conn.execute(
+            "INSERT INTO gate_rule (project_id, uid, gate, role_id, action_pattern, mode, level, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?)", (pid, db.new_uid(), gate, role, pattern, mode, 4, db.now()))
+    conn.execute("UPDATE project SET autonomy=?, default_gate_mode=?, budget_cap=? WHERE id=?",
+                 (autonomy, default, json.dumps(cap) if cap else None, pid))
+    conn.commit()
+
+
+def audit_actions(conn):
+    return [r["action"] for r in conn.execute("SELECT action FROM audit_event ORDER BY id")]
+
+
+def raise_(conn, bus, pid, gate="spec", **kw):
+    return approvals.raise_gate(conn, bus, pid, gate, kw.pop("title", "t"), **kw)
+
+
+def agent_role(conn, pid, agent_id):
+    return conn.execute("SELECT role_id FROM agent WHERE project_id=? AND id=?", (pid, agent_id)).fetchone()[0]
+
+
+def test_raise_human_gate_opens_approval(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "human", None, None))
+    res = raise_(conn, bus, pid, task_id=None, agent_id=DEV, payload={"x": 1})
+    a = res.approval
+    assert res.outcome == "pending" and a["id"] == "AP-1" and a["status"] == "open"
+    assert a["mode"] == "human" and a["configured_mode"] == "human" and a["payload"] == {"x": 1}
+    assert audit_actions(conn)[-1] == "raised approval"
+
+
+def test_role_is_taken_from_agent(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "lead", None, None), ("spec", "auto", "backend-dev", None))
+    assert agent_role(conn, pid, DEV) == "backend-dev"
+    res = raise_(conn, bus, pid, agent_id=DEV)
+    assert res.outcome == "approved" and res.approval["decider_kind"] == "auto"
+    assert res.approval["decided_by"] == "moshpit"
+
+
+def test_deny_creates_no_approval_only_audit(conn, bus, pid):
+    set_rules(conn, pid, ("risky", "deny", None, "Bash(rm -rf*)"), ("risky", "human", None, None))
+    res = raise_(conn, bus, pid, "risky", agent_id=DEV, action="Bash(rm -rf /)")
+    assert res.outcome == "denied" and res.approval is None
+    assert conn.execute("SELECT COUNT(*) FROM approval").fetchone()[0] == 0
+    assert audit_actions(conn)[-1] == "denied gate request"
+
+
+def test_reviewer_configured_but_human_effective(conn, bus, pid):
+    set_rules(conn, pid, ("merge", "reviewer", None, None))
+    a = raise_(conn, bus, pid, "merge").approval
+    assert a["configured_mode"] == "reviewer" and a["mode"] == "human"
+
+
+def test_autonomy_records_both_modes(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "human", None, None), autonomy="autonomous")
+    a = raise_(conn, bus, pid, agent_id=DEV).approval
+    assert a["configured_mode"] == "human" and a["mode"] == "lead"
+
+
+def test_lead_own_request_supervised_goes_to_human_autonomous_refused(conn, bus, pid):
+    set_rules(conn, pid, ("risky", "lead", None, None))
+    a = raise_(conn, bus, pid, "risky", agent_id=LEAD, action="Bash(x)").approval
+    assert a["mode"] == "human" and a["configured_mode"] == "lead"
+    set_rules(conn, pid, ("risky", "lead", None, None), autonomy="autonomous")
+    res = raise_(conn, bus, pid, "risky", agent_id=LEAD, action="Bash(x)")
+    assert res.outcome == "denied" and res.decision.refused
+
+
+def test_human_approves_and_rejects(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "human", None, None))
+    a1 = raise_(conn, bus, pid).approval["id"]
+    a2 = raise_(conn, bus, pid).approval["id"]
+    r1 = approvals.decide(conn, bus, pid, a1, "approve", decider_kind="human", decider_id="marek")
+    r2 = approvals.decide(conn, bus, pid, a2, "reject", decider_kind="human", decider_id="marek", note="no")
+    assert (r1["status"], r1["decider_kind"], r1["decided_by"]) == ("approved", "human", "marek")
+    assert r2["status"] == "rejected" and r2["decision_note"] == "no" and r2["decided_at"]
+    assert audit_actions(conn)[-2:] == ["approved approval", "rejected approval"]
+    with pytest.raises(GateError) as e:
+        approvals.decide(conn, bus, pid, a1, "reject", decider_kind="human", decider_id="marek")
+    assert e.value.code == "APPROVAL_NOT_OPEN"
+
+
+def test_answer_only_for_stuck_gate(conn, bus, pid):
+    set_rules(conn, pid, ("stuck", "human", None, None), ("spec", "human", None, None))
+    q = raise_(conn, bus, pid, "stuck", payload={"question": "which db?"}).approval["id"]
+    out = approvals.decide(conn, bus, pid, q, "answer", decider_kind="human", decider_id="marek",
+                           answer={"text": "sqlite"})
+    assert out["status"] == "answered" and out["answer"] == {"text": "sqlite"}
+    s = raise_(conn, bus, pid, "spec").approval["id"]
+    with pytest.raises(GateError) as e:
+        approvals.decide(conn, bus, pid, s, "answer", decider_kind="human", decider_id="m", answer={"a": 1})
+    assert e.value.code == "NOT_A_QUESTION"
+
+
+def test_lead_decides_with_reason(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "lead", None, None))
+    a = raise_(conn, bus, pid, agent_id=DEV).approval["id"]
+    with pytest.raises(GateError) as e:
+        approvals.decide(conn, bus, pid, a, "approve", decider_kind="lead", decider_id=LEAD)
+    assert e.value.code == "NOTE_REQUIRED"
+    out = approvals.decide(conn, bus, pid, a, "approve", decider_kind="lead", decider_id=LEAD, note="fine")
+    assert out["status"] == "approved" and out["decider_kind"] == "lead"
+    actor = conn.execute("SELECT actor_type, actor_id FROM audit_event ORDER BY id DESC LIMIT 1").fetchone()
+    assert tuple(actor) == ("agent", LEAD)
+
+
+def test_lead_cannot_decide_human_mode_or_non_lead_agent(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "human", None, None))
+    a = raise_(conn, bus, pid, agent_id=DEV).approval["id"]
+    with pytest.raises(GateError) as e:
+        approvals.decide(conn, bus, pid, a, "approve", decider_kind="lead", decider_id=LEAD, note="x")
+    assert e.value.code == "NOT_LEAD_MODE"
+    set_rules(conn, pid, ("spec", "lead", None, None))
+    b = raise_(conn, bus, pid, agent_id=LEAD).approval["id"]  # mode human by guard
+    with pytest.raises(GateError):
+        approvals.decide(conn, bus, pid, b, "approve", decider_kind="lead", decider_id=LEAD, note="x")
+    c = raise_(conn, bus, pid, agent_id=DEV).approval["id"]
+    with pytest.raises(GateError) as e:
+        approvals.decide(conn, bus, pid, c, "approve", decider_kind="lead", decider_id=DEV, note="x")
+    assert e.value.code == "NOT_LEAD"
+
+
+def test_lead_self_approval_blocked_even_if_mode_flipped(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "lead", None, None))
+    a = raise_(conn, bus, pid, agent_id=DEV).approval["id"]
+    conn.execute("UPDATE approval SET agent_id = ? WHERE id = ?", (LEAD, a))  # request by the lead
+    conn.commit()
+    with pytest.raises(GateError) as e:
+        approvals.decide(conn, bus, pid, a, "approve", decider_kind="lead", decider_id=LEAD, note="x")
+    assert e.value.code == "SELF_APPROVAL"
+
+
+def test_budget_cap_blocks_lead_decision(conn, bus, pid):
+    set_rules(conn, pid, ("budget", "lead", None, None), cap={"usd_per_task": 20})
+    ok = raise_(conn, bus, pid, "budget", agent_id=DEV, payload={"requested": {"usd_per_task": 15}}).approval
+    assert ok["mode"] == "lead"
+    big = raise_(conn, bus, pid, "budget", agent_id=DEV, payload={"requested": {"usd_per_task": 50}}).approval
+    assert big["mode"] == "human"  # above the cap, supervised
+    conn.execute("UPDATE approval SET mode='lead' WHERE id=?", (big["id"],))
+    conn.commit()
+    with pytest.raises(GateError) as e:
+        approvals.decide(conn, bus, pid, big["id"], "approve", decider_kind="lead", decider_id=LEAD, note="x")
+    assert e.value.code == "OVER_CAP"
+
+
+def test_reverse_lead_decision_by_human(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "lead", None, None))
+    a = raise_(conn, bus, pid, agent_id=DEV).approval["id"]
+    approvals.decide(conn, bus, pid, a, "approve", decider_kind="lead", decider_id=LEAD, note="ok")
+    out = approvals.reverse(conn, bus, pid, a, decider_id="marek", note="wrong call")
+    assert out["status"] == "reversed" and out["decider_kind"] == "lead"
+    last = conn.execute("SELECT detail FROM audit_event WHERE action='reversed approval'").fetchone()
+    d = json.loads(last[0])
+    assert d["previous_status"] == "approved" and d["note"] == "wrong call"
+
+
+def test_reverse_rules(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "human", None, None), ("merge", "auto", None, None))
+    h = raise_(conn, bus, pid).approval["id"]
+    with pytest.raises(GateError) as e:  # still open
+        approvals.reverse(conn, bus, pid, h, decider_id="m")
+    assert e.value.code == "NOT_REVERSIBLE"
+    approvals.decide(conn, bus, pid, h, "approve", decider_kind="human", decider_id="m")
+    with pytest.raises(GateError) as e:  # a human decision is final
+        approvals.reverse(conn, bus, pid, h, decider_id="m")
+    assert e.value.code == "NOT_REVERSIBLE"
+    auto = raise_(conn, bus, pid, "merge").approval["id"]
+    assert approvals.reverse(conn, bus, pid, auto, decider_id="m")["status"] == "reversed"
+
+
+def test_take_over(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "lead", None, None))
+    a = raise_(conn, bus, pid, agent_id=DEV).approval["id"]
+    out = approvals.take_over(conn, bus, pid, a, decider_id="marek")
+    assert out["mode"] == "human" and out["status"] == "open" and out["configured_mode"] == "lead"
+    with pytest.raises(GateError):
+        approvals.decide(conn, bus, pid, a, "approve", decider_kind="lead", decider_id=LEAD, note="x")
+    assert approvals.decide(conn, bus, pid, a, "approve", decider_kind="human", decider_id="m")["status"] == "approved"
+    with pytest.raises(GateError) as e:
+        approvals.take_over(conn, bus, pid, a, decider_id="m")
+    assert e.value.code == "APPROVAL_NOT_OPEN"
+
+
+def test_escalate_supervised(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "lead", None, None))
+    a = raise_(conn, bus, pid, agent_id=DEV).approval["id"]
+    out = approvals.escalate(conn, bus, pid, a, decider_id=LEAD, note="needs a human, I recommend yes")
+    assert out["escalated"] == 1 and out["mode"] == "human" and out["status"] == "open"
+    assert out["decision_note"].startswith("needs a human")
+    assert audit_actions(conn)[-1] == "escalated approval"
+
+
+def test_escalate_autonomous_parks_task(conn, bus, pid):
+    set_rules(conn, pid, ("stuck", "lead", None, None), autonomy="autonomous")
+    t = tasks.create_task(conn, pid, "t", actor_id="m")
+    for to in ("spec", "ready", "building"):
+        tasks.transition(conn, bus, pid, t, to, actor_id="m", via_gate=True)
+    a = raise_(conn, bus, pid, "stuck", agent_id=DEV, task_id=t).approval["id"]
+    approvals.escalate(conn, bus, pid, a, decider_id=LEAD, note="cannot decide")
+    row = conn.execute("SELECT status, status_before_stuck FROM task WHERE id=?", (t,)).fetchone()
+    assert tuple(row) == ("stuck", "building")
+    assert "parked task" in audit_actions(conn)
+
+
+def test_events_published(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "human", None, None))
+
+    async def run():
+        q = bus.subscribe()
+        a = raise_(conn, bus, pid).approval["id"]
+        approvals.decide(conn, bus, pid, a, "approve", decider_kind="human", decider_id="m")
+        await asyncio.sleep(0.01)
+        return [q.get_nowait() for _ in range(q.qsize())]
+
+    evs = asyncio.run(run())
+    assert [e["event"] for e in evs] == ["created", "decided"]
+    assert evs[0]["kind"] == "approval" and evs[1]["status"] == "approved" and evs[1]["project_id"] == pid
+
+
+def test_wait_for_decision(conn, bus, pid, tmp_path):
+    set_rules(conn, pid, ("spec", "human", None, None))
+    a = raise_(conn, bus, pid).approval["id"]
+    path = conn.execute("PRAGMA database_list").fetchone()["file"]
+
+    async def run():
+        waiter = asyncio.create_task(approvals.wait_for_decision(bus, lambda: db.connect(path), pid, a, timeout=5))
+        await asyncio.sleep(0.05)
+        assert not waiter.done()
+        approvals.decide(conn, bus, pid, a, "reject", decider_kind="human", decider_id="m", note="no")
+        return await waiter
+
+    out = asyncio.run(run())
+    assert out["status"] == "rejected"
+
+    async def already():  # already decided: returns at once
+        return await approvals.wait_for_decision(bus, lambda: db.connect(path), pid, a, timeout=1)
+
+    assert asyncio.run(already())["status"] == "rejected"
+
+
+def test_wait_for_decision_timeout(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "human", None, None))
+    a = raise_(conn, bus, pid).approval["id"]
+    path = conn.execute("PRAGMA database_list").fetchone()["file"]
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(approvals.wait_for_decision(bus, lambda: db.connect(path), pid, a, timeout=0.05))
+
+
+def test_expiry(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "human", None, None))
+    a = raise_(conn, bus, pid, expires_at="2000-01-01T00:00:00+00:00").approval["id"]
+    assert approvals.expire_due(conn, bus, pid) == [a]
+    assert approvals.get(conn, pid, a)["status"] == "expired"
+    with pytest.raises(GateError):
+        approvals.decide(conn, bus, pid, a, "approve", decider_kind="human", decider_id="m")
+
+
+# ---- task transitions ----
+
+def mk_task(conn, pid):
+    return tasks.create_task(conn, pid, "task", actor_id="m")
+
+
+def test_task_happy_path_with_gates(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "human", None, None), ("merge", "human", None, None))
+    t = mk_task(conn, pid)
+    tasks.transition(conn, bus, pid, t, "spec", actor_id="m")
+    with pytest.raises(GateError) as e:
+        tasks.transition(conn, bus, pid, t, "ready", actor_id="m")
+    assert e.value.code == "GATE_REQUIRED"
+    a = raise_(conn, bus, pid, "spec", task_id=t).approval["id"]
+    approvals.decide(conn, bus, pid, a, "approve", decider_kind="human", decider_id="m")
+    assert tasks.get(conn, pid, t)["status"] == "ready"  # spec approval moves the task
+    for to in ("building", "review"):
+        tasks.transition(conn, bus, pid, t, to, actor_id="m")
+    with pytest.raises(GateError) as e:
+        tasks.transition(conn, bus, pid, t, "done", actor_id="m")
+    assert e.value.code == "GATE_REQUIRED"
+    m = raise_(conn, bus, pid, "merge", task_id=t).approval["id"]
+    approvals.decide(conn, bus, pid, m, "approve", decider_kind="human", decider_id="m")
+    assert tasks.transition(conn, bus, pid, t, "done", actor_id="m")["status"] == "done"
+    assert "changed task status" in audit_actions(conn)
+
+
+def test_invalid_transitions(conn, bus, pid):
+    t = mk_task(conn, pid)
+    for bad in ("ready", "building", "review", "done", "stuck", "backlog"):
+        with pytest.raises(GateError) as e:
+            tasks.transition(conn, bus, pid, t, bad, actor_id="m")
+        assert e.value.code == "BAD_TRANSITION"
+    with pytest.raises(GateError) as e:
+        tasks.transition(conn, bus, pid, t, "nonsense", actor_id="m")
+    assert e.value.code == "UNKNOWN_STATUS"
+
+
+def test_stuck_and_resume_reassign(conn, bus, pid):
+    t = mk_task(conn, pid)
+    for to in ("spec", "ready", "building"):
+        tasks.transition(conn, bus, pid, t, to, actor_id="m", via_gate=True)
+    conn.execute("UPDATE task SET agent_id = ? WHERE id = ?", (DEV, t))
+    conn.commit()
+    s = tasks.transition(conn, bus, pid, t, "stuck", actor_id="m")
+    assert s["status"] == "stuck" and s["status_before_stuck"] == "building"
+    assert tasks.transition(conn, bus, pid, t, "building", actor_id="m")["status_before_stuck"] is None
+    tasks.transition(conn, bus, pid, t, "stuck", actor_id="m")
+    r = tasks.transition(conn, bus, pid, t, "ready", actor_id="m")
+    assert r["status"] == "ready" and r["agent_id"] is None
+
+
+def test_review_back_to_building_and_cancel(conn, bus, pid):
+    t = mk_task(conn, pid)
+    for to in ("spec", "ready", "building", "review", "building"):
+        tasks.transition(conn, bus, pid, t, to, actor_id="m", via_gate=True)
+    assert tasks.transition(conn, bus, pid, t, "cancelled", actor_id="m")["status"] == "cancelled"
+    for to in ("building", "backlog", "cancelled"):  # final
+        with pytest.raises(GateError):
+            tasks.transition(conn, bus, pid, t, to, actor_id="m")
+    d = mk_task(conn, pid)
+    for to in ("spec", "ready", "building", "review"):
+        tasks.transition(conn, bus, pid, d, to, actor_id="m", via_gate=True)
+    tasks.transition(conn, bus, pid, d, "done", actor_id="m", via_gate=True)
+    with pytest.raises(GateError):  # done cannot be cancelled
+        tasks.transition(conn, bus, pid, d, "cancelled", actor_id="m")
+
+
+def test_task_not_found(conn, bus, pid):
+    with pytest.raises(GateError) as e:
+        tasks.transition(conn, bus, pid, "T-99", "spec", actor_id="m")
+    assert e.value.code == "TASK_NOT_FOUND"
+
+
+def test_reverse_spec_approval_returns_task_to_spec(conn, bus, pid):
+    set_rules(conn, pid, ("spec", "lead", None, None))
+    t = mk_task(conn, pid)
+    tasks.transition(conn, bus, pid, t, "spec", actor_id="m")
+    a = raise_(conn, bus, pid, "spec", agent_id=DEV, task_id=t).approval["id"]
+    approvals.decide(conn, bus, pid, a, "approve", decider_kind="lead", decider_id=LEAD, note="ok")
+    assert tasks.get(conn, pid, t)["status"] == "ready"
+    approvals.reverse(conn, bus, pid, a, decider_id="m")
+    assert tasks.get(conn, pid, t)["status"] == "spec"
+
+
+# ---- phase exit ----
+
+def phase_status(conn, pid):
+    return {r["id"]: r["status"] for r in conn.execute("SELECT id, status FROM phase WHERE project_id=?", (pid,))}
+
+
+def test_phase_exit_on_approval(conn, bus, pid):
+    set_rules(conn, pid, ("phase", "human", None, None))
+    res = raise_(conn, bus, pid, "phase", title="Approve the brief")
+    a = res.approval
+    assert a["payload"]["phase_id"] == "intake"
+    assert phase_status(conn, pid) == {"intake": "at_gate", "design": "pending", "build": "pending"}
+    row = conn.execute("SELECT exit_approval_id FROM phase WHERE id='intake'").fetchone()
+    assert row[0] == a["id"]
+    approvals.decide(conn, bus, pid, a["id"], "approve", decider_kind="human", decider_id="m")
+    assert phase_status(conn, pid) == {"intake": "done", "design": "active", "build": "pending"}
+    p = conn.execute("SELECT current_phase FROM project WHERE id=?", (pid,)).fetchone()
+    assert p[0] == "design"
+    row = conn.execute("SELECT ended_at FROM phase WHERE id='intake'").fetchone()
+    assert row[0]
+    assert conn.execute("SELECT started_at FROM phase WHERE id='design'").fetchone()[0]
+    assert "advanced phase" in audit_actions(conn)
+
+
+def test_phase_reject_returns_to_active(conn, bus, pid):
+    set_rules(conn, pid, ("phase", "human", None, None))
+    a = raise_(conn, bus, pid, "phase").approval["id"]
+    approvals.decide(conn, bus, pid, a, "reject", decider_kind="human", decider_id="m", note="more")
+    assert phase_status(conn, pid)["intake"] == "active"
+    # can be raised again
+    assert raise_(conn, bus, pid, "phase").approval["id"] == "AP-2"
+
+
+def test_phase_auto_approved_exits_at_once(conn, bus, pid):
+    set_rules(conn, pid, ("phase", "auto", None, None))
+    raise_(conn, bus, pid, "phase")
+    assert phase_status(conn, pid)["design"] == "active"
+
+
+def test_phase_lead_decides_in_autonomous(conn, bus, pid):
+    set_rules(conn, pid, ("phase", "human", None, None), autonomy="autonomous")
+    a = raise_(conn, bus, pid, "phase", agent_id=agent_for_role(conn, pid, "analyst")).approval
+    assert a["mode"] == "lead"
+    approvals.decide(conn, bus, pid, a["id"], "approve", decider_kind="lead", decider_id=LEAD, note="brief ok")
+    assert phase_status(conn, pid)["design"] == "active"
+
+
+def agent_for_role(conn, pid, role):
+    return conn.execute("SELECT id FROM agent WHERE project_id=? AND role_id=?", (pid, role)).fetchone()[0]
+
+
+def test_phase_gate_rules(conn, bus, pid):
+    set_rules(conn, pid, ("phase", "human", None, None))
+    with pytest.raises(GateError) as e:
+        raise_(conn, bus, pid, "phase", payload={"phase_id": "design"})  # not active
+    assert e.value.code == "PHASE_NOT_ACTIVE"
+    with pytest.raises(GateError) as e:
+        raise_(conn, bus, pid, "phase", payload={"phase_id": "nope"})
+    assert e.value.code == "UNKNOWN_PHASE"
+    conn.execute("UPDATE phase SET exit_gate='none' WHERE id='intake'")
+    conn.commit()
+    with pytest.raises(GateError) as e:
+        raise_(conn, bus, pid, "phase")
+    assert e.value.code == "PHASE_NO_GATE"
+
+
+def test_phase_reversal_reopens(conn, bus, pid):
+    set_rules(conn, pid, ("phase", "auto", None, None))
+    a = raise_(conn, bus, pid, "phase").approval["id"]
+    approvals.reverse(conn, bus, pid, a, decider_id="m", note="too early")
+    assert phase_status(conn, pid) == {"intake": "reopened", "design": "pending", "build": "pending"}
+    assert conn.execute("SELECT current_phase FROM project").fetchone()[0] == "intake"
+
+
+def test_last_phase_gate_just_finishes(conn, bus, pid):
+    set_rules(conn, pid, ("phase", "auto", None, None))
+    conn.execute("UPDATE phase SET exit_gate='phase' WHERE id='build'")
+    for ph in ("intake", "design"):
+        raise_(conn, bus, pid, "phase", payload={"phase_id": ph})
+    raise_(conn, bus, pid, "phase", payload={"phase_id": "build"})
+    assert phase_status(conn, pid)["build"] == "done"
+    assert conn.execute("SELECT current_phase FROM project").fetchone()[0] == "build"
+    assert phases  # module imported

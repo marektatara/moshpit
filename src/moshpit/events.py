@@ -68,6 +68,8 @@ def append_run_event(conn: sqlite3.Connection, bus: EventBus | None, project_id:
 
 
 def sse_format(event: dict) -> str:
+    if event.get("kind") in ("approval", "task"):  # project events, not run events
+        return f"event: {event['kind']}\ndata: {json.dumps(event)}\n\n"
     return f"id: {event['run_id']}:{event['seq']}\nevent: run_event\ndata: {json.dumps(event)}\n\n"
 
 
@@ -83,7 +85,7 @@ async def event_stream(bus: EventBus, project_id: str, run_id: str | None = None
             except asyncio.TimeoutError:
                 yield ": keepalive\n\n"
                 continue
-            if ev["project_id"] == project_id and (run_id is None or ev["run_id"] == run_id):
+            if ev["project_id"] == project_id and (run_id is None or ev.get("run_id") == run_id):
                 yield sse_format(ev)
     finally:
         bus.unsubscribe(q)
