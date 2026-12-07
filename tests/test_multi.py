@@ -136,12 +136,20 @@ def git_out(path, *args):
 
 
 def test_create_repo_on_missing_folder(client, tmp_path):
+    sent = []
+
+    async def fake_message(pid, text, to=None):
+        sent.append((pid, text))
+        return {"started": ["analyst", "architect"], "run_ids": {}}
+
+    client.app.state.flow.discovery_message = fake_message
     path = tmp_path / "new" / "shop"
     r = client.post("/v1/projects", json={"name": "Shop", "repo_path": str(path), "create_repo": True,
                                           "project_type": "llm", "share": 2.5, "first_message": "A tiny shop"})
     assert r.status_code == 201, r.text
     body = r.json()
-    assert body["pending_first_message"] == "A tiny shop" and body["share"] == 2.5
+    assert sent == [(body["id"], "A tiny shop")] and body["share"] == 2.5
+    assert body["discovery"]["started"] == ["analyst", "architect"]
     assert (path / ".git").exists() and (path / ".moshpit" / "project.yaml").exists()
     yaml_text = (path / ".moshpit" / "project.yaml").read_text()
     assert "discovery:\n  type: llm" in yaml_text and "share: 2.5" in yaml_text
@@ -156,7 +164,7 @@ def test_create_repo_in_empty_folder(client, tmp_path):
     path.mkdir()
     r = client.post("/v1/projects", json={"name": "Empty", "repo_path": str(path), "create_repo": True})
     assert r.status_code == 201 and (path / ".git").exists()
-    assert "pending_first_message" not in r.json()
+    assert "discovery" not in r.json()
 
 
 def test_create_repo_refusals(client, tmp_path):
@@ -183,3 +191,16 @@ def test_type_and_share_on_existing_repo(client, repo):
                                           "share": 3})
     assert r.status_code == 201 and r.json()["share"] == 3.0
     assert "type: mobile" in (repo / ".moshpit" / "project.yaml").read_text()
+
+
+def test_overview_lists_every_project_with_phase_and_next_action(client, tmp_path):
+    for name in ("Alpha", "Beta"):
+        r = client.post("/v1/projects", json={"name": name, "repo_path": str(tmp_path / name.lower()),
+                                              "create_repo": True})
+        assert r.status_code == 201, r.text
+    body = client.get("/v1/overview").json()
+    assert [p["name"] for p in body["projects"]] == ["Alpha", "Beta"]
+    for p in body["projects"]:
+        assert p["phase"] == "discovery" and p["pending_approvals"] == 0 and p["agents_running"] == 0
+        assert p["agents_total"] > 0 and p["next"] and p["progress"]["total"] >= 1
+    assert body["queue"]["running"] == 0 and body["queue"]["cap"] >= 1 and "meter" in body

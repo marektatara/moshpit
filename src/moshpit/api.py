@@ -17,10 +17,13 @@ from pydantic import BaseModel, Field
 
 from moshpit import audit, db
 from moshpit.events import EventBus, event_stream
+from moshpit.flow import next_action
 from moshpit.flow.routes import install as install_flow_routes
+from moshpit.gates.errors import GateError
 from moshpit.gates.client import EngineGate
 from moshpit.gates.routes import install as install_gate_routes
 from moshpit.loader import LoadError
+from moshpit.runs.manager import RunError
 from moshpit.runs.routes import install as install_run_routes
 from moshpit.sync import ProjectExists, sync_project
 from moshpit.project_types import PROJECT_TYPE_IDS, PROJECT_TYPES
@@ -125,7 +128,7 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
         return {"status": "ok"}
 
     @app.post("/v1/projects", status_code=201)
-    def create_project(body: CreateProject, conn: sqlite3.Connection = Conn):
+    async def create_project(body: CreateProject, conn: sqlite3.Connection = Conn):
         repo = Path(body.repo_path).expanduser()
         if body.project_type is not None and body.project_type not in PROJECT_TYPE_IDS:
             raise ApiError(422, "VALIDATION_ERROR", "invalid request",
@@ -156,9 +159,32 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
         except (TemplateError, ProjectExists) as e:
             raise ApiError(409, "PROJECT_CONFLICT", str(e))
         detail = _detail(conn, pid)
-        if body.first_message:
-            detail["pending_first_message"] = body.first_message
+        if body.first_message and body.first_message.strip():
+            # The wizard's "what do you want to build?" starts Discovery right away.
+            try:
+                detail["discovery"] = await app.state.flow.discovery_message(pid, body.first_message.strip())
+            except (GateError, RunError) as e:
+                detail["first_message_error"] = {"code": e.code, "message": e.message}
         return detail
+
+    @app.get("/v1/overview")
+    def overview(conn: sqlite3.Connection = Conn):
+        """All projects: phase, progress, waiting approvals, agents and the next action of each."""
+        mgr = app.state.runs
+        out = []
+        for p in conn.execute("SELECT id, name, autonomy FROM project ORDER BY id").fetchall():
+            nxt = next_action.compute(conn, p["id"], mgr)
+            pending = conn.execute("SELECT COUNT(*) FROM approval WHERE project_id = ? AND status = 'open'"
+                                   " AND mode = 'human'", (p["id"],)).fetchone()[0]
+            total = conn.execute("SELECT COUNT(*) FROM agent WHERE project_id = ? AND def_status = 'active'",
+                                 (p["id"],)).fetchone()[0]
+            out.append({"id": p["id"], "name": p["name"], "autonomy": p["autonomy"], "phase": nxt["phase"],
+                        "phases": nxt["phases"], "progress": nxt["progress"], "pending_approvals": pending,
+                        "agents_running": sum(1 for (pid, _) in mgr.live if pid == p["id"]),
+                        "agents_total": total, "next": nxt["action"], "waiting_on": nxt.get("waiting_on")})
+        q = mgr.overview_queue()
+        return {"projects": out, "meter": mgr.meter(), "queue": {"cap": q["cap"], "running": q["running"],
+                                                                "queued": len(q["queued"])}}
 
     @app.get("/v1/project-types")
     def project_types():

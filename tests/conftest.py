@@ -31,3 +31,28 @@ def conn(tmp_path):
     c = db.connect(path)
     yield c
     c.close()
+
+
+class _NoLiveSDK:
+    """Stands in for ClaudeSDKClient in tests: a real session costs money and needs a seat."""
+
+    def __init__(self, *a, **kw):
+        raise RuntimeError("real Claude SDK session in a test; use a fake adapter or set MOSHPIT_LIVE=1")
+
+
+@pytest.fixture(autouse=True)
+def _no_live_sdk(monkeypatch):
+    import os
+
+    if os.environ.get("MOSHPIT_LIVE") == "1":
+        return
+    from moshpit.workers import claude
+
+    real_init = claude.ClaudeAdapter.__init__
+
+    def guarded(self, client_factory=None, *a, **kw):
+        if client_factory is None or client_factory is claude.ClaudeSDKClient:
+            client_factory = _NoLiveSDK
+        real_init(self, client_factory, *a, **kw)
+
+    monkeypatch.setattr(claude.ClaudeAdapter, "__init__", guarded)
