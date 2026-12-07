@@ -56,6 +56,7 @@ const P = (pid: string) => `/v1/projects/${encodeURIComponent(pid)}`
 
 // ---- types ---------------------------------------------------------------------------------
 
+export type Challenge = { verdict?: 'ok' | 'concerns' | string; text?: string }
 export type Autonomy = 'supervised' | 'autonomous'
 
 export interface PhaseInfo { id: string; name: string; fun?: string; status?: 'done' | 'active' | 'todo' | string }
@@ -137,7 +138,7 @@ export interface SourceInfo {
 }
 export interface Discovery {
   stage: string; project_type?: string; brief: DocBlock; architecture: DocBlock; estimate: Estimate | null
-  challenge?: { ba_on_architecture?: string; architect_on_brief?: string } | null
+  challenge?: { ba_on_architecture?: Challenge | string; architect_on_brief?: Challenge | string } | null
   verdict?: { best?: boolean; summary?: string; tradeoffs?: string[] } | null
   material?: { name: string; size: number }[]; runs?: Record<string, string | null>; sources?: SourceInfo[]
 }
