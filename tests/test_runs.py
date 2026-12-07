@@ -176,7 +176,7 @@ def test_lead_gets_lead_tools_and_plan_mode(env):
 
     run(go())
     o = env.client().options
-    assert o.mcp_servers["moshpit"]["lead"] is True and o.permission_mode == "plan"
+    assert o.mcp_servers["moshpit"]["lead"] is True and o.permission_mode == "default" and "Write" in o.disallowed_tools
     assert env.run("A-01.1")["mode"] == "plan"
 
 
@@ -324,6 +324,38 @@ def test_ask_times_out_then_returns_the_answer(env):
     run(go())
     assert results[0].startswith("Still waiting") and results[1] == "because"
     assert len(env.gate.calls) == 1
+
+
+def test_a_late_answer_goes_to_the_agent_as_a_message(env):
+    """The agent asked, the ask timed out and it did not ask again: the answer comes as a message."""
+    env.mgr.ask_wait_s = 0.05
+    results, sent = [], []
+
+    async def deliver(pid, run_id, text, **kw):
+        sent.append((run_id, text))
+        return True
+
+    env.mgr.deliver = deliver
+
+    async def behavior(client, text):
+        yield init_msg()
+        results.append(await tools_of(client).ask("which db?", [], None))
+        env.gate.hold.set()
+        await asyncio.sleep(0.05)
+        yield result_msg()
+
+    env.sdk.behavior = behavior
+    env.gate.hold = asyncio.Event()
+    env.gate.decisions = {"stuck": Decision(True, updated_input={"answer": "sqlite"})}
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: sent)
+
+    run(go())
+    assert results[0].startswith("Still waiting")
+    assert sent == [("A-05.1", 'Answer to your question "which db?": sqlite')]
 
 
 def test_lead_decide_and_propose_role(env):

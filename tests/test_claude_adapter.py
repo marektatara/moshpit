@@ -90,7 +90,8 @@ def test_plan_mode_and_resume_options(tmp_path):
 
     asyncio.run(go())
     o = sdk.clients[0].options
-    assert o.permission_mode == "plan" and o.resume == "sess-9" and o.session_id is None
+    assert o.permission_mode == "default" and o.resume == "sess-9" and o.session_id is None
+    assert {"Write", "Edit", "ExitPlanMode", "EnterPlanMode"} <= set(o.disallowed_tools)  # read-only role
     assert sdk.clients[0].prompts == []
 
 

@@ -50,6 +50,7 @@ from moshpit.workers.base import (
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 READ_TOOLS = ("Read", "Grep", "Glob", "LS", "NotebookRead")  # held to the workdir by the permission callback
 GATED_TOOLS = EDIT_TOOLS + READ_TOOLS
+READ_ONLY_DENY = (*EDIT_TOOLS, "EnterPlanMode", "ExitPlanMode")  # roles with mode "plan": read and use moshpit tools
 # Bash runs in the CLI sandbox (bubblewrap on Linux) unless MOSHPIT_BASH_SANDBOX=0. Package registries stay
 # reachable so builds can install dependencies.
 SANDBOX_DOMAINS = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "github.com",
@@ -305,11 +306,15 @@ class ClaudeAdapter:
             mcp_servers=servers,
             strict_mcp_config=spec.connectors is None,  # the connectors come from the account, not from mcp_servers
             setting_sources=[],
-            permission_mode="plan" if spec.mode == "plan" else "default",  # not acceptEdits: it auto-allows some Bash and skips the gate
+            # Never the CLI plan mode, and not acceptEdits (it auto-allows some Bash and skips the gate). In plan
+            # mode the CLI tells the agent not to change anything, so it would not call moshpit's own write tools
+            # (brief, architecture, plan), and it saves plan files to ~/.claude/plans, a folder shared by every
+            # project. A read-only role ("plan") instead gets no file edit tools and no plan mode tools.
+            permission_mode="default",
             # Edit tools stay out: the SDK would approve them before can_use_tool checks the path.
             # The callback applies the role's allow list for them instead.
             allowed_tools=[*(t for t in spec.allowed_tools if t.split("(")[0] not in GATED_TOOLS), *moshpit_tools],
-            disallowed_tools=list(spec.disallowed_tools),
+            disallowed_tools=[*spec.disallowed_tools, *(READ_ONLY_DENY if spec.mode == "plan" else ())],
             can_use_tool=lambda tool, tool_input, ctx: self._can_use_tool(sess, tool, tool_input),
             hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[keepalive])]},
             env={**clean_env({}, spec.seat), **spec.env,

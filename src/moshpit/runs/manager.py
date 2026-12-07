@@ -40,7 +40,7 @@ HANDOFF_PROMPT = (
     "decisions taken and why, open problems, next steps, files touched, commands to run. "
     "Keep it under 1,000 words. Do not do other work."
 )
-# Roles that work on the project, not on a task: they run in the project repo, in plan mode.
+# Roles that work on the project, not on a task: they run in the project repo, read only (mode "plan": no edit tools).
 TASKLESS_ROLES = ("analyst", "architect", "designer", "planner", "fetcher", "advisor")
 CONNECTOR_ROLES = ("fetcher",)  # runs that load the seat's claude.ai connectors (read tools only)
 
@@ -142,6 +142,13 @@ def deny_read(c, project: dict, data_dir) -> tuple[str, ...]:
             continue
         out.append(str(p))
     return tuple(out)
+
+
+def ask_reply(d: Decision) -> str:
+    if not d.allow:
+        return f"The question was refused: {d.message or 'no reason given'}"
+    answer = (d.updated_input or {}).get("answer")
+    return str(answer if answer is not None else d.message or "approved")
 
 
 def build_prompt(task: dict, note: str | None = None, decisions: str = "") -> str:
@@ -921,6 +928,20 @@ class RunManager:
             raise RunError(409, "RUN_NOT_ACTIVE", f"run '{run_id}' is not active")
         return lv
 
+    async def deliver(self, pid: str, run_id: str, text: str, tries: int = 120, wait_s: float = 5.0) -> bool:
+        """Send a message to a live run, waiting while a turn runs or the seat is paused. False if the run ended."""
+        for _ in range(tries):
+            if (pid, run_id) not in self.live:
+                return False
+            try:
+                await self.send_message(pid, run_id, text)
+                return True
+            except RunError as e:
+                if e.code not in ("TURN_RUNNING", "SEAT_PAUSED", "RUN_NOT_ACTIVE"):
+                    raise
+                await self._sleep(wait_s)
+        return False
+
     async def send_message(self, pid: str, run_id: str, text: str) -> None:
         lv = self._live(pid, run_id)
         if lv.paused or self.seat_paused(lv.seat_key):
@@ -1011,21 +1032,39 @@ class _Tools:
 
     async def ask(self, question: str, options: list[str], recommendation: str | None) -> str:
         lv = self.lv
+        late = getattr(self, "late_answers", {})
+        if question in late:  # answered after a timeout (and sent as a message too): no second gate
+            return late.pop(question)
         task = lv.asks.get(question)
         if task is None:
             self.m._event(lv, None, "question", {"via": "moshpit_ask", "question": question, "options": options})
             task = asyncio.create_task(self.m._ask_gate(
                 lv, "stuck", {"question": question, "options": options, "recommendation": recommendation}))
             lv.asks[question] = task
+        task.waiting = getattr(task, "waiting", 0) + 1  # a caller collects the answer: no late message
         try:
             d: Decision = await asyncio.wait_for(asyncio.shield(task), self.m.ask_wait_s)
         except asyncio.TimeoutError:
-            return "Still waiting for an answer. Continue with other work, or call moshpit_ask again with the same question."
+            if not getattr(task, "late_hook", False):  # an answer after this goes to the agent as a message
+                task.late_hook = True
+                task.add_done_callback(lambda t, q=question: self._late_answer(q, t))
+            return ("Still waiting for an answer. Continue with other work; the answer comes to you as a message "
+                    "when the human gives it. Do not ask the same question again.")
+        finally:
+            task.waiting -= 1
         lv.asks.pop(question, None)
-        if not d.allow:
-            return f"The question was refused: {d.message or 'no reason given'}"
-        answer = (d.updated_input or {}).get("answer")
-        return str(answer if answer is not None else d.message or "approved")
+        return ask_reply(d)
+
+    def _late_answer(self, question: str, task: asyncio.Task) -> None:
+        """The ask timed out and the agent did not collect the answer with a second call: send it."""
+        lv = self.lv
+        if lv.asks.get(question) is not task or getattr(task, "waiting", 0) or task.cancelled() or task.exception():
+            return
+        lv.asks.pop(question, None)
+        reply = ask_reply(task.result())
+        self.late_answers = {**getattr(self, "late_answers", {}), question: reply}
+        text = f"Answer to your question \"{question[:300]}\": {reply}"
+        asyncio.get_running_loop().create_task(self.m.deliver(lv.project_id, lv.run_id, text))
 
     async def ask_po(self, question: str, context: str, options: list[str], recommendation: str | None,
                      blocking: bool) -> str:
