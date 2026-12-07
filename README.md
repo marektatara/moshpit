@@ -1,7 +1,7 @@
 # moshpit
 
 A local control room that runs Claude Code worker sessions through a project flow
-(Intake, Design, Build) with gates. Python 3.12, FastAPI, SQLite, uv.
+(Discovery, Design, Build) with gates. Python 3.12, FastAPI, SQLite, uv.
 
 Design docs live in the docs repo (`docs/concept.md`, `docs/plan-v0.md`, `docs/spec/`).
 
@@ -12,7 +12,7 @@ Done in M1:
 - SQLite schema (`src/moshpit/schema.sql`), applied at startup, with a schema version table.
 - Loader for a project's `.moshpit/` folder (`project.yaml`, `roles/`, `agents/`, `rules/`,
   `gates.yaml`) with clear per-file errors, synced into the DB cache (`synced_commit`).
-- Default project template (phases intake, design, build; 11 roles, one agent each; rule sets
+- Default project template (phases discovery, design, build; 12 roles, one agent each; rule sets
   `process` and `security`; gates with human defaults and deny rules for `rm -rf`).
 - Worktree manager: one git worktree per task on branch `task/<T-id>`, optional setup command.
 - REST API under `/v1`, server-sent events for run events, an audit event for every change.
@@ -50,13 +50,21 @@ M2 part C: the real gate engine behind the workers and the lead agent.
   does not. The lead is handed to a fresh session (new digest plus its note) at `handoff_at` and once a day.
   `GET /v1/projects/{id}/lead/digest` shows the digest.
 
-M3 (`src/moshpit/flow/`): the project flow Intake, Design, Build, driven from the API.
+M3 (`src/moshpit/flow/`): the project flow Discovery (was Intake), Design, Build, driven from the API.
 
-- Intake: `POST /intake/messages` starts or messages the analyst (its answers and questions stream on `/events`,
-  history on `GET /intake/messages`). The analyst writes sections with `moshpit_brief_update` into
-  `.moshpit/brief/brief.md` and table `brief_section` (complete flag; the human can edit and override).
-  Attachments go to `.moshpit/brief/material/` (base name only, safe characters, 10 MB limit, never overwrites).
-  `POST /brief/sign` raises the Intake phase gate.
+- Discovery (M4): `POST /discovery/messages` (`to`: analyst, architect or both) starts the business analyst and the
+  architect in parallel; one chat (`GET /discovery/messages`) shows both, tagged with role and agent. They write the
+  brief and the architecture with `moshpit_brief_update` and `moshpit_architecture_update` into
+  `.moshpit/discovery/brief.md` and `architecture.md` (table `brief_section`, column `doc`), the architect writes
+  `estimate.yaml` with `moshpit_estimate_write` (totals per role and priority, overhead from `discovery:` in
+  project.yaml). Each calls `moshpit_discovery_ready`; when both are ready they challenge each other
+  (`moshpit_challenge_write`, `challenge.md`), the lead writes a verdict (`moshpit_verdict_write`, `verdict.md`) and
+  the stage is `ready`. `GET /discovery/checks` lists the ten checks; `POST /discovery/sign` raises the gate
+  "Sign the brief and architecture" (payload: checks, verdict, skipped steps). Rejecting sends the note to both agents.
+  The question bank per project type is `.moshpit/discovery/question-bank.yaml`. Attachments go to
+  `.moshpit/discovery/material/` (base name only, safe characters, 10 MB limit, never overwrites).
+  After a design version is saved the architect writes a feasibility note (`moshpit_feasibility_write`, shown in
+  `GET /design`). `GET /next` returns the one next action ("your move") with the phase bar.
 - Design: the designer saves screens with `moshpit_design_write` into `.moshpit/design/v<n>/<screen>.html`
   (no external resources). moshpit renders `<screen>.png` (1440x900) and `<screen>.phone.png` (390x844) with
   headless Chrome (file only, network blocked; set `MOSHPIT_CHROME` to pick a binary). Pins are stored in
@@ -71,10 +79,10 @@ M3 (`src/moshpit/flow/`): the project flow Intake, Design, Build, driven from th
   (needs passing tests and eval on the current commit). When it is approved, moshpit runs a local
   `git merge --no-ff task/<id>` in the project repo (no push), marks the task done and removes the worktree.
   A conflict aborts the merge, moves the task to stuck and lists the files.
-- Analyst, designer and planner run without a task, in plan mode, in the project repo; they change files only through
+- Analyst, architect, designer and planner run without a task, in plan mode, in the project repo; they change files only through
   the moshpit tools, which commit to `main`.
 
-M3 exit check: `uv run pytest tests/test_flow_e2e.py -s` (toy project, intake to one merged task, fake SDK).
+M3 exit check: `uv run pytest tests/test_flow_e2e.py -s` (toy project, Discovery to one merged task, fake SDK).
 
 Run endpoints: `POST /v1/projects/{id}/runs`, `GET .../runs/{rid}` (with events, `?after_seq=`),
 `POST .../runs/{rid}/messages|interrupt|stop|resume`, `GET .../queue`, `GET /v1/usage/meter`.
@@ -124,10 +132,12 @@ Flow endpoints, all under `/v1/projects/{id}`:
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /brief`, `PUT /brief/sections/{section}` | Sections with text and complete flags; human edit or override |
-| `POST /brief/material?filename=` | Attach a file (raw body) |
-| `GET`, `POST /intake/messages` | Intake chat history; send a message to the analyst |
-| `POST /brief/sign` | Raise the Intake exit gate |
+| `GET /discovery` | Stage, brief and architecture sections, estimate, challenge, verdict, material, live runs |
+| `PUT /discovery/sections/{key}` | Human edit or override of a section of either document |
+| `POST /discovery/material?filename=` | Attach a file (raw body) |
+| `GET`, `POST /discovery/messages` | Discovery chat history; send a message (`to`: analyst, architect, both) |
+| `GET /discovery/checks`, `POST /discovery/sign` | The check list; raise the Discovery exit gate |
+| `GET /next` | Your move: phase bar, progress and one next action |
 | `POST /design/start`, `GET /design` | Start the designer; versions, screens, comment counts, accepted version |
 | `GET /design/v{n}/{file}`, `POST /design/v{n}/render` | Serve a mockup (sandboxed) or PNG; render again |
 | `GET`, `POST /design/comments`, `PATCH /design/comments/{uid}` | Pins; set `open`, `done`, `wontfix` |

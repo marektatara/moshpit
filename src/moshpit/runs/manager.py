@@ -974,9 +974,12 @@ class _Tools:
         return self.m.flow
 
     async def brief_update(self, section: str, text: str | None, complete: bool | None) -> str:
+        if self.lv.role_id != "analyst":
+            raise PermissionError("only the analyst writes the brief")
         return await self._flow().doc_update(self.lv.project_id, self.lv.agent_id, "brief", section, text, complete)
 
     async def architecture_update(self, section: str, text: str | None, complete: bool | None) -> str:
+        self._architect_only()
         return await self._flow().doc_update(self.lv.project_id, self.lv.agent_id, "architecture", section, text, complete)
 
     def _architect_only(self) -> None:

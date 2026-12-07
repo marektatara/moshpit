@@ -1,0 +1,431 @@
+"""Discovery (spec M4 4.1, 4.2, 4.4): two agents, challenge round, lead verdict, checks, gate, feasibility, next action.
+
+Real app, fake SDK client, scripted agents. No network.
+"""
+
+import asyncio
+import copy
+
+import pytest
+
+from moshpit.flow import discovery
+from moshpit.gates.errors import GateError
+from tests.flow_env import (ARCH, BRIEF, ESTIMATE, MOCKUP, _analyst_script, _architect_script, _lead_script, make_api)
+
+
+@pytest.fixture
+def flow(tmp_path, repo, monkeypatch):
+    client, f = make_api(tmp_path, repo, monkeypatch)
+    with client:
+        f.ok(client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)}), 201)
+        yield f
+
+
+def scripted(f, analyst=_analyst_script, architect=_architect_script, lead=_lead_script):
+    f.script.on.update({"analyst": analyst, "architect": architect, "lead": lead})
+
+
+def stage(f):
+    return f.get("/discovery").json()["stage"]
+
+
+def live_roles(f):
+    return sorted(v.role_id for v in f.c.app.state.runs.live.values())
+
+
+# acceptance 2 -------------------------------------------------------------------------------
+
+def test_one_message_runs_discovery_to_a_signed_gate(flow):
+    f = flow
+    scripted(f)
+    r = f.ok(f.post("/discovery/messages", {"text": "A tiny add function."}), 202)
+    assert sorted(r["started"]) == ["analyst", "architect"] and set(r["run_ids"]) == {"analyst", "architect"}
+    d = f.until(lambda: (x := f.get("/discovery").json())["stage"] == "ready" and x, "stage ready")
+
+    assert (d["brief"]["required_complete"], d["architecture"]["required_complete"]) == (8, 4)
+    assert d["ready"] == {"analyst": True, "architect": True} and d["challenged"] == {"analyst": True, "architect": True}
+    assert d["estimate"]["totals"]["hours"] == 8 and d["estimate"]["problems"] == []
+    assert d["challenge"]["ba_on_architecture"] == {"verdict": "ok", "text": "The architecture serves the goal."}
+    assert d["challenge"]["architect_on_brief"]["text"] == "The brief is testable."
+    assert d["verdict"] == {"best": True, "summary": "Small and clear.", "tradeoffs": ["Floats later"]}
+    assert d["runs"]["lead"] and d["runs"]["analyst"] and d["runs"]["architect"]
+
+    # the order of the steps: each agent got the other document, then the other challenge once, then the lead was asked
+    calls = f.script.calls
+    ch = [(role, t) for role, t in calls if t.startswith("Challenge round")]
+    assert sorted(role for role, _ in ch) == ["analyst", "architect"]
+    assert "Architecture" in next(t for role, t in ch if role == "analyst") and "ADR-01" in next(t for role, t in ch if role == "analyst")
+    assert "# Brief" in next(t for role, t in ch if role == "architect")
+    assert "E1-T1" in next(t for role, t in ch if role == "analyst")                # the analyst sees the estimate
+    cross = [(role, t) for role, t in calls if "challenged your document" in t]
+    assert sorted(role for role, _ in cross) == ["analyst", "architect"] and all("only round" in t for _, t in cross)
+    lead = [t for role, t in calls if role == "lead"]
+    assert len(lead) == 1 and "Discovery verdict" in lead[0] and "The brief is testable." in lead[0] \
+        and "goal_metric_owner" in lead[0] and "Estimate totals" in lead[0]
+
+    # documents are in the project repo and committed
+    for name in ("brief.md", "architecture.md", "estimate.yaml", "challenge.md", "verdict.md"):
+        assert (f.repo / ".moshpit/discovery" / name).is_file(), name
+    log = f.git("log", "--format=%s")
+    for msg in ("Update brief: Goal", "Update architecture: Decisions", "Update estimate", "Write challenge: BA on architecture",
+                "Write challenge: Architect on brief", "Write verdict"):
+        assert msg in log, msg
+    assert f.git("status", "--porcelain") == ""
+    assert "## best_we_can_ship\n\nyes: Small and clear." in (f.repo / ".moshpit/discovery/verdict.md").read_text()
+
+    # signing raises one phase gate with the checks and the verdict; approving moves to design
+    res = f.ok(f.post("/discovery/sign"), 201)
+    gates = f.approvals("phase")
+    assert len(gates) == 1 and gates[0]["id"] == res["approval"]["id"]
+    pl = gates[0]["payload"]
+    assert pl["phase_id"] == "discovery" and pl["skipped"] == [] and pl["verdict"]["best"] is True
+    assert {c["id"] for c in pl["checks"]} == {"goal_metric_owner", "must_tasks_complete", "task_size", "unknowns_handled",
+                                              "out_of_scope", "extras_listed", "owners_dates", "existing_system",
+                                              "challenge_done", "verdict"}
+    assert all(c["ok"] for c in pl["checks"]), [c for c in pl["checks"] if not c["ok"]]
+    f.ok(f.decide(res["approval"]["id"]))
+    assert f.phase() == {"discovery": "done", "design": "active", "build": "pending"}
+    f.until(lambda: "analyst" not in live_roles(f) and "architect" not in live_roles(f), "discovery runs stopped")
+    assert f.get("/discovery/checks").json()["ok"] is True
+
+
+def test_the_challenge_round_waits_for_both_agents(flow):
+    f = flow
+
+    async def silent_architect(client, text, tools):
+        if text.startswith("Challenge round"):
+            return                                                   # does not challenge
+        await _architect_script(client, text, tools)
+
+    scripted(f, architect=silent_architect)
+    f.ok(f.post("/discovery/messages", {"text": "go"}), 202)
+    f.until(lambda: f.get("/discovery").json()["challenged"]["analyst"], "analyst challenged")
+    assert stage(f) == "challenge"                                   # waits for the architect
+    assert not [1 for role, _ in f.script.calls if role == "lead"]
+    assert not [1 for _, t in f.script.calls if "challenged your document" in t]
+
+
+def test_ready_before_the_other_agent_does_not_start_the_challenge(flow):
+    f = flow
+
+    async def slow_architect(client, text, tools):
+        return None
+
+    scripted(f, architect=slow_architect)
+    f.ok(f.post("/discovery/messages", {"text": "go"}), 202)
+    f.until(lambda: f.get("/discovery").json()["ready"]["analyst"], "analyst ready")
+    assert stage(f) == "working" and not [1 for _, t in f.script.calls if t.startswith("Challenge round")]
+
+
+def test_reject_sends_the_note_to_both_agents_and_goes_back_to_working(flow):
+    f = flow
+    scripted(f)
+    f.ok(f.post("/discovery/messages", {"text": "go"}), 202)
+    f.until(lambda: stage(f) == "ready", "ready")
+    a = f.ok(f.post("/discovery/sign"), 201)["approval"]
+    f.ok(f.decide(a["id"], "reject", note="Phase 1 is too big"))
+    assert f.phase()["discovery"] == "active" and stage(f) == "working"
+    d = f.get("/discovery").json()
+    assert d["ready"] == {"analyst": False, "architect": False} and d["challenged"] == {"analyst": False, "architect": False}
+    assert d["verdict"] is None
+    f.until(lambda: len([1 for _, t in f.script.calls if "Phase 1 is too big" in t]) == 2, "note to both agents")
+    assert {role for role, t in f.script.calls if "Phase 1 is too big" in t} == {"analyst", "architect"}
+    assert not f.approvals("phase")
+
+
+def test_autonomous_mode_raises_the_gate_for_the_lead_after_the_verdict(flow):
+    f = flow
+    assert f.c.put(f.p + "/autonomy", json={"autonomy": "autonomous"}).status_code == 200
+    scripted(f)
+    f.ok(f.post("/discovery/messages", {"text": "go"}), 202)
+    f.until(lambda: stage(f) == "ready", "ready")
+    gate = f.until(lambda: f.approvals("phase"), "gate raised by moshpit")[0]
+    assert gate["mode"] == "lead" and gate["payload"]["verdict"]["best"] is True
+
+
+def test_human_can_sign_early_and_the_gate_lists_skipped_steps(flow):
+    f = flow
+    scripted(f, analyst=lambda *a: asyncio.sleep(0), architect=lambda *a: asyncio.sleep(0))
+    for k, v in {**BRIEF}.items():
+        f.c.put(f.p + f"/discovery/sections/{k}", json={"text": v, "complete": True})
+    for k, v in ARCH.items():
+        f.c.put(f.p + f"/discovery/sections/{k}", json={"text": v, "complete": True})
+    a = f.ok(f.post("/discovery/sign"), 201)["approval"]
+    assert a["payload"]["skipped"] == ["challenge", "verdict"]
+    chk = {c["id"]: c["ok"] for c in a["payload"]["checks"]}
+    assert chk["challenge_done"] is False and chk["verdict"] is False and chk["must_tasks_complete"] is False  # no estimate yet
+
+
+# acceptance 3: checks ------------------------------------------------------------------------
+
+def put_estimate(f, estimate):
+    out = {}
+
+    async def architect(client, text, tools):
+        if text.startswith("Discovery for project") and "result" not in out:
+            out["result"] = await tools.estimate_write(estimate)
+
+    f.script.on["architect"] = architect
+    f.script.on["analyst"] = lambda *a: asyncio.sleep(0)
+    f.ok(f.post("/discovery/messages", {"text": "go", "to": "architect"}), 202)
+    f.until(lambda: "result" in out, "estimate written")
+    return out["result"]
+
+
+def checks(f):
+    return {c["id"]: c for c in f.get("/discovery/checks").json()["checks"]}
+
+
+def test_must_task_without_input_and_a_48_hour_task_fail_their_checks(flow):
+    f = flow
+    est = copy.deepcopy(ESTIMATE)
+    est["epics"][0]["tasks"] += [
+        {"id": "E1-T2", "title": "No input", "role": "backend-dev", "hours": 8, "priority": "must", "output": "x"},
+        {"id": "E1-T3", "title": "Too big", "role": "backend-dev", "hours": 48, "priority": "should", "input": "a", "output": "b"}]
+    out = put_estimate(f, est)
+    assert "E1-T2: a must task needs input" in out and "E1-T3: 48 h is over the limit of 40 h" in out
+    c = checks(f)
+    assert c["must_tasks_complete"]["ok"] is False and "E1-T2" in c["must_tasks_complete"]["detail"]
+    assert c["task_size"]["ok"] is False and "E1-T3" in c["task_size"]["detail"]
+    assert f.get("/discovery/checks").json()["ok"] is False
+    # fixing the estimate fixes the checks
+    est["epics"][0]["tasks"] = est["epics"][0]["tasks"][:1]
+    flow_svc = f.c.app.state.flow
+    with flow_svc.conn() as conn:
+        discovery.write_estimate(conn, None, flow_svc.project(conn, "demo"), est, actor_type="human", actor_id="t")
+    c = checks(f)
+    assert c["must_tasks_complete"]["ok"] and c["task_size"]["ok"]
+
+
+def test_estimate_totals_overhead_and_bad_shapes(flow):
+    f = flow
+    est = copy.deepcopy(ESTIMATE)
+    est["epics"][0]["tasks"] += [
+        {"id": "E1-T2", "title": "UI", "role": "frontend-dev", "hours": 12, "priority": "should", "input": "a", "output": "b"},
+        {"id": "E1-T3", "title": "Docs", "role": "docs-writer", "hours": 20, "priority": "could", "input": "a", "output": "b"},
+        {"id": "E1-T4", "title": "Spike", "role": "ghost", "hours": 10, "priority": "must", "input": "a", "output": "b",
+         "blocker": "PoC E0-T1"}]
+    out = put_estimate(f, est)
+    assert "unknown role 'ghost'" in out and "blocker names task E0-T1, which does not exist" in out
+    e = f.get("/discovery").json()["estimate"]
+    t = e["totals"]
+    assert t["hours"] == 50 and t["by_role"] == {"backend-dev": 8, "frontend-dev": 12, "docs-writer": 20, "ghost": 10}
+    assert t["by_priority"] == {"must": 18, "should": 12, "could": 20}
+    assert t["overhead"]["pm"] == 10 and t["overhead"]["qa"] == 7.5 and t["overhead"]["risk"] == 7.5 and t["overhead"]["total"] == 25
+    assert t["total_hours"] == 75 and t["tasks"] == 4 and t["epics"] == 1
+    assert checks(f)["unknowns_handled"]["ok"] is False                        # risks not complete, and a missing blocker task
+    with pytest.raises(GateError):
+        discovery.normalize_estimate({"epics": []})
+    with pytest.raises(GateError, match="used twice"):
+        discovery.normalize_estimate({"epics": [{"id": "E", "title": "t", "tasks": [
+            {"id": "T1", "title": "a"}, {"id": "T1", "title": "b"}]}]})
+    with pytest.raises(GateError, match="needs an id"):
+        discovery.normalize_estimate({"epics": [{"id": "E", "title": "t", "tasks": [{"title": "a"}]}]})
+
+
+def test_text_checks_owners_dates_existing_system_out_of_scope(flow):
+    f = flow
+    scripted(f, analyst=lambda *a: asyncio.sleep(0), architect=lambda *a: asyncio.sleep(0))
+
+    def put(key, text, complete=True):
+        assert f.c.put(f.p + f"/discovery/sections/{key}", json={"text": text, "complete": complete}).status_code == 200
+
+    c = checks(f)
+    assert not c["out_of_scope"]["ok"] and not c["existing_system"]["ok"] and c["owners_dates"]["ok"]   # nothing listed yet
+    assert c["extras_listed"]["ok"] is False and c["extras_listed"]["warning"] is True
+    put("out_of_scope", "- Billing")
+    put("current_state", "There is an existing system: the old exporter. We generalise it.")
+    put("open_decisions", "- OD-01 Pick the mail provider. owner: Sam Example, date: 2026-02-01\n- OD-02 Pick a name")
+    c = checks(f)
+    assert c["out_of_scope"]["ok"] and c["existing_system"]["ok"]
+    assert not c["owners_dates"]["ok"] and "OD-02" in c["owners_dates"]["detail"]
+    put("open_decisions", "- OD-01 Pick the mail provider. owner: Sam Example, date: 2026-02-01")
+    put("prework", "- Export of last year's data, owner: Pat Placeholder, date: 2026-02-10")
+    assert checks(f)["owners_dates"]["ok"]
+    put("current_state", "Greenfield, nothing to reuse.")
+    assert checks(f)["existing_system"]["ok"]
+    put("current_state", "Python 3.")
+    assert not checks(f)["existing_system"]["ok"]
+    # an estimate can stay valid while the extras are missing: a warning does not fail the overall result
+    put("extras", "- Dark mode")
+    assert checks(f)["extras_listed"]["ok"]
+
+
+# acceptance 4: feasibility -------------------------------------------------------------------
+
+def test_new_design_version_asks_the_architect_for_a_feasibility_note(flow):
+    f = flow
+    scripted(f)
+    f.sign_discovery()
+    seen = []
+
+    async def designer(client, text, tools):
+        await tools.design_write("home", MOCKUP if "asks for changes" not in text else MOCKUP + "<!-- 2 -->", "Home")
+
+    async def architect(client, text, tools):
+        if text.startswith("Design feasibility"):
+            seen.append(text)
+            v = int(text.split("version v")[1].split(".")[0])
+            await tools.feasibility_write(v, "concerns" if v == 1 else "ok", f"Notes for v{v}.")
+            with pytest.raises(GateError, match="verdict must be"):
+                await tools.feasibility_write(v, "maybe", "x")
+            with pytest.raises(GateError, match="does not exist"):
+                await tools.feasibility_write(9, "ok", "x")
+
+    f.script.on["designer"], f.script.on["architect"] = designer, architect
+    f.ok(f.post("/design/start"), 201)
+    d = f.until(lambda: (x := f.get("/design").json())["versions"] and x["versions"][0]["feasibility"] and x, "feasibility v1")
+    fe = d["versions"][0]["feasibility"]
+    assert fe["verdict"] == "concerns" and fe["notes"] == "Notes for v1." and fe["agent_id"] == "A-12"
+    assert "Design feasibility for project" in seen[0] and "home: Home (.moshpit/design/v1/home.html)" in seen[0]
+    assert "ADR-01" in seen[0]                                                  # the architecture travels with the request
+    assert json_of(f, "SELECT feasibility FROM design_version WHERE version = 1")["verdict"] == "concerns"
+    # v2 asks again; the gate payload carries the note of the approved version
+    f.ok(f.post("/design/comments", {"screen": "home", "x": 1, "y": 1, "text": "tweak"}), 201)
+    f.ok(f.post("/design/request-changes"), 201)
+    d = f.until(lambda: (x := f.get("/design").json())["versions"][1:] and x["versions"][1]["feasibility"] and x, "feasibility v2")
+    assert d["versions"][1]["feasibility"]["verdict"] == "ok" and len(seen) == 2
+    a = f.ok(f.post("/design/approve", {"version": 2}), 201)["approval"]
+    assert a["payload"]["feasibility"]["verdict"] == "ok" and a["payload"]["feasibility"]["notes"] == "Notes for v2."
+
+
+def json_of(f, query):
+    import json
+    return json.loads(f.sql(query)[0]["feasibility"])
+
+
+# acceptance 6: your move ---------------------------------------------------------------------
+
+def next_of(f):
+    return f.get("/next").json()
+
+
+def test_next_start_then_answer_then_sign_then_wait(flow):
+    f = flow
+    n = next_of(f)
+    assert n["phase"] == "discovery" and n["action"]["kind"] == "start" and n["waiting_on"] == "you"
+    assert [(p["id"], p["fun"], p["status"]) for p in n["phases"]] == [
+        ("discovery", "Soundcheck", "active"), ("design", "Album art", "pending"), ("build", "The tour", "pending")]
+    assert n["progress"] == {"done": 0, "total": 12, "label": "0 of 12 brief and architecture sections"}
+
+    # two open analyst questions -> answer, with the count
+    async def asker(client, text, tools):
+        asyncio.create_task(tools.ask("Who decides?", [], None))
+        asyncio.create_task(tools.ask("Which phase first?", ["A", "B"], "A"))
+
+    f.script.on["analyst"] = asker
+    f.script.on["architect"] = lambda *a: asyncio.sleep(0)
+    f.ok(f.post("/discovery/messages", {"text": "go"}), 202)
+    f.until(lambda: len(f.approvals("stuck")) == 2, "two stuck questions")
+    n = f.until(lambda: (x := next_of(f))["action"]["kind"] == "answer" and x, "answer card")
+    a = n["action"]
+    assert a["count"] == 2 and a["title"] == "Answer 2 analyst questions" and a["screen"] == "discovery"
+    assert a["primary"] == "Answer" and n["waiting_on"] == "you"
+    assert len(f.get("/discovery/messages").json()["pending_questions"]) == 2
+
+    # answering one leaves one
+    first = f.approvals("stuck")[-1]
+    f.ok(f.decide(first["id"], "answer", answer="Sam"))
+    n = f.until(lambda: (x := next_of(f))["action"].get("count") == 1 and x, "one question left")
+    assert n["action"]["title"] == "Answer 1 analyst question"
+
+
+def test_next_sign_when_the_phase_gate_is_open_and_wait_when_agents_run(flow):
+    f = flow
+    scripted(f)
+    f.ok(f.post("/discovery/messages", {"text": "go"}), 202)
+    f.until(lambda: stage(f) == "ready", "ready")
+    n = f.until(lambda: next_of(f)["action"]["kind"] == "sign" and next_of(f), "sign card before the gate")
+    assert n["action"]["title"] == "Sign the brief and architecture" and n["progress"]["done"] == 12
+    f.ok(f.post("/discovery/sign"), 201)
+    n = next_of(f)
+    assert n["action"]["kind"] == "sign" and n["action"]["count"] == 1 and n["action"]["screen"] == "discovery"
+    assert n["action"]["title"] == "Sign the brief and architecture" and n["waiting_on"] == "you"
+
+
+def test_next_wait_while_agents_work(tmp_path, repo, monkeypatch):
+    client, f = make_api(tmp_path, repo, monkeypatch)
+    with client:
+        f.ok(client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)}), 201)
+
+        async def busy(client, text, tools):
+            await asyncio.sleep(3)
+
+        f.script.on["analyst"] = f.script.on["architect"] = busy
+        f.ok(f.post("/discovery/messages", {"text": "go"}), 202)
+        n = f.until(lambda: (x := next_of(f))["action"]["kind"] == "wait" and x, "wait card")
+        assert n["waiting_on"] == "agents" and n["action"]["count"] == 2
+        assert n["action"]["title"] == "Nothing for you. 2 agents are on it."
+
+
+def test_next_design_review_and_planning(flow):
+    f = flow
+    scripted(f)
+    f.sign_discovery()
+    n = f.until(lambda: next_of(f)["action"]["kind"] == "start_design" and next_of(f), "start_design")
+    assert n["phase"] == "design" and n["action"]["title"] == "Start the design"
+    assert [p["status"] for p in n["phases"]] == ["done", "active", "pending"]
+
+    async def designer(client, text, tools):
+        await tools.design_write("home", MOCKUP, "Home")
+
+    f.script.on["designer"] = designer
+    f.script.on["architect"] = lambda *a: asyncio.sleep(0)
+    f.ok(f.post("/design/start"), 201)
+    n = f.until(lambda: next_of(f)["action"]["kind"] == "review_design" and next_of(f), "review_design")
+    assert n["action"]["title"] == "Review design v1"
+    f.until(lambda: not [r for r in f.sql("SELECT status FROM agent WHERE status IN ('starting', 'running')")], "agents idle")
+    f.ok(f.decide(f.ok(f.post("/design/approve"), 201)["approval"]["id"]))
+    n = next_of(f)
+    assert n["phase"] == "build" and n["action"]["kind"] == "plan" and n["action"]["title"] == "Start planning"
+
+
+def test_unknown_project_is_404(flow):
+    assert flow.c.get("/v1/projects/nope/next").status_code == 404
+    assert flow.c.get("/v1/projects/nope/discovery").status_code == 404
+
+
+def test_question_bank_prompt_follows_the_project_type(tmp_path, repo, monkeypatch):
+    client, f = make_api(tmp_path, repo, monkeypatch)
+    p = repo / ".moshpit" / "project.yaml"
+    p.write_text(p.read_text().replace("type: generic", "type: ai"))
+    from tests.conftest import run_git
+    run_git(repo, "add", ".")
+    run_git(repo, "commit", "-q", "-m", "ai type")
+    with client:
+        f.ok(client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)}), 201)
+        f.script.on["analyst"] = f.script.on["architect"] = lambda *a: asyncio.sleep(0)
+        assert f.get("/discovery").json()["project_type"] == "ai"
+        f.ok(f.post("/discovery/messages", {"text": "go"}), 202)
+        f.until(lambda: len(f.script.calls) == 2, "both prompts")
+        by = dict(f.script.calls)
+        assert "frozen test set" in by["analyst"] and "labelled" in by["architect"] and "project type 'ai'" in by["analyst"]
+    types = discovery.project_types()
+    assert [t["id"] for t in types] == ["generic", "ai", "llm", "integration", "mobile", "small"]
+
+
+def test_tools_refuse_the_wrong_role_and_the_wrong_stage(flow):
+    f = flow
+    out = {}
+
+    async def analyst(client, text, tools):
+        for name, call in (("verdict", tools.verdict_write(True, "x", [])), ("estimate", tools.estimate_write(ESTIMATE)),
+                           ("feasibility", tools.feasibility_write(1, "ok", "x")),
+                           ("architecture", tools.architecture_update("decisions", "x", True)),
+                           ("challenge", tools.challenge_write("too early", "ok"))):
+            try:
+                await call
+            except (PermissionError, GateError) as e:
+                out[name] = type(e).__name__
+
+    async def architect(client, text, tools):
+        try:
+            await tools.brief_update("goal", "x", True)
+        except PermissionError:
+            out["brief"] = "PermissionError"
+
+    f.script.on["analyst"], f.script.on["architect"] = analyst, architect
+    f.ok(f.post("/discovery/messages", {"text": "go"}), 202)
+    f.until(lambda: len(out) == 6, "refusals")
+    assert out == {"verdict": "PermissionError", "estimate": "PermissionError", "feasibility": "PermissionError",
+                   "architecture": "PermissionError", "challenge": "GateError", "brief": "PermissionError"}
