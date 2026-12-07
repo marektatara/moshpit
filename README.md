@@ -5,7 +5,7 @@ A local control room that runs Claude Code worker sessions through a project flo
 
 Design docs live in the docs repo (`docs/concept.md`, `docs/plan-v0.md`, `docs/spec/`).
 
-## Status: M1 (core)
+## Status: M2 (workers, gates, lead agent)
 
 Done in M1:
 
@@ -18,7 +18,7 @@ Done in M1:
 - REST API under `/v1`, server-sent events for run events, an audit event for every change.
 - CLI: `moshpit serve`, `moshpit init <repo>`.
 
-Not in M1: Claude workers, lead agent, UI (workers came in M2 part B).
+Not yet: UI, the project flow (M3).
 
 M2 part A (`src/moshpit/gates/`): pure gate engine (`engine.py`), approvals with audit and bus
 events plus `wait_for_decision` for workers (`approvals.py`), task transitions (`tasks.py`),
@@ -30,10 +30,25 @@ M2 part B (`src/moshpit/workers/`, `src/moshpit/runs/`): the worker adapter inte
 strict MCP config, permission callback to gate requests, cost delta, rate limits), the moshpit
 MCP server for workers (`workers/mcp.py`) and the run manager (`runs/manager.py`): queue
 (`max_parallel_agents`, `queue_at`), rate-limit pause with backoff and jitter, context meter and
-handoff to a fresh session, interrupt, stop, resume. Gate wiring: pass a `GateClient`
-(`workers/base.py`) to `install_run_routes(app, gate=...)` in `api.py`; until then every gate
-request is refused. Extra MCP servers of a role are read by name from `.moshpit/mcp.json`
+handoff to a fresh session, interrupt, stop, resume. Extra MCP servers of a role are read by name from `.moshpit/mcp.json`
 (`{"servers": {"name": {...}}}`); a role with none gets only the moshpit server.
+
+M2 part C: the real gate engine behind the workers and the lead agent.
+
+- `gates/client.py` (`EngineGate`) is the `GateClient` the app installs by default. A risky tool call,
+  `ExitPlanMode` (spec gate), a question (stuck gate) or a role proposal raises the gate with the
+  agent's role and action, then waits for the decision. Approve allows, reject denies with the note,
+  an answer goes in `updated_input["answer"]`, auto allows at once, a deny rule refuses with no approval.
+  `UnwiredGate` (refuses everything) is only a fallback for tests.
+- Lead identity: the lead decides only through `moshpit_decide` and `moshpit_escalate` in its own
+  running session (the run knows its agent). The HTTP API decides as the human only: `decider_kind: lead`
+  and `/escalate` return 403 `LEAD_SESSION_ONLY`. A human uses take-over.
+- Lead agent (`lead.py`, `digest.py`): `POST /v1/projects/{id}/lead` starts a long-lived run with no task whose
+  first prompt is the project digest (`build_digest`: phase, approvals waiting for the lead, tasks by
+  state, stuck runs, recent decisions and audit). When an approval goes to mode `lead`, the running lead
+  gets a short message with its context. `moshpit serve` also starts the lead on demand; the library default
+  does not. The lead is handed to a fresh session (new digest plus its note) at `handoff_at` and once a day.
+  `GET /v1/projects/{id}/lead/digest` shows the digest.
 
 Run endpoints: `POST /v1/projects/{id}/runs`, `GET .../runs/{rid}` (with events, `?after_seq=`),
 `POST .../runs/{rid}/messages|interrupt|stop|resume`, `GET .../queue`, `GET /v1/usage/meter`.
@@ -69,10 +84,10 @@ curl localhost:8765/v1/projects/demo
 | `GET /v1/projects/{id}/approvals` | List approvals (`?status=open`) |
 | `POST /v1/projects/{id}/approvals` | Raise a gate (body: `gate`, `title`, `role`/`agent_id`, `action`, `task_id`, `payload`). Returns `outcome` pending, approved (auto) or denied (no approval) |
 | `GET /v1/projects/{id}/approvals/{aid}` | One approval |
-| `POST /v1/projects/{id}/approvals/{aid}/decide` | `outcome` approve, reject or answer; `decider_kind` human (default) or lead (needs `decider_id` and `note`) |
+| `POST /v1/projects/{id}/approvals/{aid}/decide` | `outcome` approve, reject or answer, as the human. `decider_kind: lead` is refused (403) |
 | `POST /v1/projects/{id}/approvals/{aid}/reverse` | Human reverses a lead, reviewer or auto decision |
 | `POST /v1/projects/{id}/approvals/{aid}/take-over` | Human takes an open lead approval |
-| `POST /v1/projects/{id}/approvals/{aid}/escalate` | Lead agent hands an open approval to the human, with a note |
+| `POST /v1/projects/{id}/approvals/{aid}/escalate` | Always 403: the lead escalates with `moshpit_escalate` in its own session |
 | `GET /v1/projects/{id}/gates/preview` | Who decides: `?gate=risky&role=backend-dev&action=Bash(git push*)` (optional `autonomy`) |
 | `GET`, `PUT /v1/projects/{id}/autonomy` | Read or set `supervised` / `autonomous` (audited, written to `gates.yaml` and committed) |
 | `POST /v1/projects/{id}/tasks/{tid}/transition` | Move a task (`{"to": "spec"}`); `spec -> ready` and `review -> done` need an approved spec or merge gate |
