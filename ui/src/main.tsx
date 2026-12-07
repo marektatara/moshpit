@@ -13,6 +13,7 @@ import Runs, { RunView } from './screens/Runs'
 import Gates from './screens/Gates'
 import Audit from './screens/Audit'
 import Crew from './screens/Crew'
+import Compare from './screens/Compare'
 import './base.css'
 import './app.css'
 
@@ -29,6 +30,7 @@ createRoot(document.getElementById('root')!).render(
             <Route path="/p/:pid/discovery" element={<Discovery />} />
             <Route path="/p/:pid/design" element={<DesignReview />} />
             <Route path="/p/:pid/crew" element={<Crew />} />
+            <Route path="/p/:pid/compare" element={<Compare />} />
             <Route path="/p/:pid/runs" element={<Runs />} />
             <Route path="/p/:pid/runs/:rid" element={<RunView />} />
             <Route path="/p/:pid/gates" element={<Gates />} />
