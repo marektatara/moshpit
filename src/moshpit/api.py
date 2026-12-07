@@ -3,6 +3,7 @@
 import getpass
 import json
 import sqlite3
+import subprocess
 from pathlib import Path
 from typing import Iterator
 
@@ -19,7 +20,8 @@ from moshpit.gates.routes import install as install_gate_routes
 from moshpit.loader import LoadError
 from moshpit.runs.routes import install as install_run_routes
 from moshpit.sync import ProjectExists, sync_project
-from moshpit.template import TemplateError, slugify, write_template
+from moshpit.project_types import PROJECT_TYPE_IDS, PROJECT_TYPES
+from moshpit.template import TemplateError, git_init, slugify, write_template
 from moshpit.worktree import WorktreeError, WorktreeManager
 
 
@@ -32,6 +34,10 @@ class CreateProject(BaseModel):
     name: str = Field(min_length=1)
     repo_path: str = Field(min_length=1)
     id: str | None = None
+    create_repo: bool = False
+    project_type: str | None = None
+    share: float | None = Field(None, gt=0, le=100)
+    first_message: str | None = None
 
 
 class CreateTask(BaseModel):
@@ -100,7 +106,11 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
     @app.post("/v1/projects", status_code=201)
     def create_project(body: CreateProject, conn: sqlite3.Connection = Conn):
         repo = Path(body.repo_path).expanduser()
-        if not repo.is_dir() or not (repo / ".git").exists():
+        if body.project_type is not None and body.project_type not in PROJECT_TYPE_IDS:
+            raise ApiError(422, "VALIDATION_ERROR", "invalid request",
+                           [f"project_type: must be one of {', '.join(PROJECT_TYPE_IDS)}"])
+        is_repo = repo.is_dir() and (repo / ".git").exists()
+        if not is_repo and not body.create_repo:
             raise ApiError(400, "REPO_NOT_FOUND", f"{body.repo_path} is not a git repository")
         try:
             pid = body.id or slugify(body.name)
@@ -108,15 +118,30 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
             raise ApiError(422, "VALIDATION_ERROR", str(e))
         if conn.execute("SELECT 1 FROM project WHERE id = ?", (pid,)).fetchone():
             raise ApiError(409, "PROJECT_EXISTS", f"project '{pid}' already exists")
+        if not is_repo:
+            if repo.exists() and (not repo.is_dir() or any(repo.iterdir())):
+                raise ApiError(409, "REPO_NOT_EMPTY",
+                               f"{body.repo_path} exists, is not empty and is not a git repository")
+            try:
+                git_init(repo)
+            except (OSError, subprocess.CalledProcessError) as e:
+                raise ApiError(409, "REPO_INIT_FAILED", f"cannot create the repository: {e}")
         try:
             if not (repo / ".moshpit").exists():
-                write_template(repo, body.name, pid)
+                write_template(repo, body.name, pid, project_type=body.project_type, share=body.share)
             sync_project(conn, repo, actor_id=app.state.actor)
         except LoadError as e:
             raise ApiError(422, "INVALID_DEFINITION", "the .moshpit files are invalid", e.problems)
         except (TemplateError, ProjectExists) as e:
             raise ApiError(409, "PROJECT_CONFLICT", str(e))
-        return _detail(conn, pid)
+        detail = _detail(conn, pid)
+        if body.first_message:
+            detail["pending_first_message"] = body.first_message
+        return detail
+
+    @app.get("/v1/project-types")
+    def project_types():
+        return PROJECT_TYPES
 
     @app.get("/v1/projects")
     def list_projects(conn: sqlite3.Connection = Conn):

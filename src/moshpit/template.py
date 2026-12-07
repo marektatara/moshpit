@@ -39,7 +39,38 @@ def _copy(src, dest: Path, subst: dict[str, str]) -> None:
         dest.write_text(text)
 
 
-def write_template(repo: Path | str, name: str, project_id: str | None = None, commit: bool = True) -> str:
+def _set_options(project_yaml: Path, project_type: str | None, share: float | None) -> None:
+    """Minimal text edit of project.yaml: `discovery.type` and `limits.share`."""
+    text = project_yaml.read_text()
+    if project_type:
+        if re.search(r"^discovery:", text, re.M):
+            if re.search(r"^  type:", text, re.M):
+                text = re.sub(r"^(  type:).*$", rf"\1 {project_type}", text, count=1, flags=re.M)
+            else:
+                text = re.sub(r"^discovery:.*$", f"discovery:\n  type: {project_type}", text, count=1, flags=re.M)
+        else:
+            text = text.rstrip("\n") + f"\ndiscovery:\n  type: {project_type}\n"
+    if share is not None:
+        if re.search(r"^  share:", text, re.M):
+            text = re.sub(r"^(  share:).*$", rf"\1 {share}", text, count=1, flags=re.M)
+        elif re.search(r"^limits:", text, re.M):
+            text = re.sub(r"^limits:.*$", f"limits:\n  share: {share}", text, count=1, flags=re.M)
+        else:
+            text = text.rstrip("\n") + f"\nlimits:\n  share: {share}\n"
+    project_yaml.write_text(text)
+
+
+def git_init(repo: Path) -> None:
+    """Make `repo` a git repository on main with an empty first commit (local identity only if none is set)."""
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], capture_output=True, text=True, check=True)
+    msg = ["commit", "-q", "--allow-empty", "-m", "Initial commit"]
+    if git(repo, *msg, check=False).returncode != 0:
+        git(repo, "-c", "user.name=moshpit", "-c", "user.email=moshpit@localhost", *msg)
+
+
+def write_template(repo: Path | str, name: str, project_id: str | None = None, commit: bool = True,
+                   project_type: str | None = None, share: float | None = None) -> str:
     """Write the default template into <repo>/.moshpit. Returns the project id.
 
     Refuses to overwrite an existing .moshpit folder. Commits the files when asked.
@@ -53,6 +84,8 @@ def write_template(repo: Path | str, name: str, project_id: str | None = None, c
     pid = project_id or slugify(name)
     src = resources.files("moshpit").joinpath("template", "default")
     _copy(src, target, {"__PROJECT_ID__": pid, "__PROJECT_NAME__": json.dumps(name)})
+    if project_type or share is not None:
+        _set_options(target / "project.yaml", project_type, share)
     if commit:
         git(repo, "add", ".moshpit")
         msg = "Add moshpit project definition"
