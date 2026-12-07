@@ -469,6 +469,35 @@ def test_merge_gate_then_local_merge(build_flow):
     assert "merged task" in acts
 
 
+def test_lead_merge_decision_merges_too(build_flow):
+    """In autonomous mode the lead approves merges; that must merge like a human approval."""
+    import asyncio
+
+    from moshpit import db
+
+    f = build_flow
+
+    async def reviewer(client, text, tools):
+        await tools.review_report("approve", "ok", [])
+
+    f.script.on["reviewer"] = reviewer
+    tid = build_one(f)[0]
+    f.until(lambda: f.get(f"/tasks/{tid}/checks").json()["reviews"], "review")
+    res = f.ok(f.post(f"/tasks/{tid}/merge-request"), 201)
+    aid = res["approval"]["id"]
+    app = f.c.app
+    conn = db.connect(app.state.db_path)
+    conn.execute("UPDATE approval SET mode = 'lead' WHERE project_id = 'demo' AND id = ?", (aid,))
+    conn.commit()
+    conn.close()
+    a = asyncio.run(app.state.gate_client.decide(aid, "approve", "tests and review pass", "A-01",
+                                                 project_id="demo"))
+    assert a["decider_kind"] == "lead"
+    assert a["effects"]["merge"]["outcome"] == "merged"
+    assert f.task(tid)["status"] == "done"
+    assert (f.repo / "add.py").read_text() == GOOD_ADD
+
+
 def test_merge_request_needs_passing_checks_and_eval(tmp_path, repo, monkeypatch):
     client, f = make_api(tmp_path, repo, monkeypatch, eval_command="python3 evalcheck.py", auto_review=False)
     with client:

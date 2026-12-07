@@ -43,6 +43,7 @@ class EngineGate:
 
     def __init__(self, db_path: Path | str, bus: EventBus, wait_timeout: float | None = None):
         self.db_path, self.bus, self.wait_timeout = Path(db_path), bus, wait_timeout
+        self.flow = None  # FlowService, set by flow.routes.install; runs effects after a decision
 
     def _connect(self):
         return db.connect(self.db_path)
@@ -84,8 +85,13 @@ class EngineGate:
         """The lead agent's decision (moshpit_decide). Only the lead's own session calls this."""
         conn = self._connect()
         try:
-            return approvals.decide(conn, self.bus, project_id, approval_id, decision, decider_kind="lead",
-                                    decider_id=decided_by, note=reason)
+            a = approvals.decide(conn, self.bus, project_id, approval_id, decision, decider_kind="lead",
+                                 decider_id=decided_by, note=reason)
+            if self.flow is not None:  # same effects as a human decision: accept design, merge, ...
+                fx = self.flow.after_decision(conn, a)
+                if fx:
+                    a = {**a, "effects": fx}
+            return a
         finally:
             conn.close()
 

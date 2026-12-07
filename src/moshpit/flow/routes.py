@@ -257,5 +257,8 @@ def install(app: FastAPI, **flow_kw) -> FlowService:
     flow = FlowService(app.state.db_path, app.state.bus, lambda: app.state.runs, app.state.actor, **flow_kw)
     app.state.flow = flow
     app.state.runs.flow = flow
+    gate = getattr(app.state, "gate_client", None)
+    if gate is not None and hasattr(gate, "flow"):
+        gate.flow = flow  # lead decisions trigger the same flow effects as human ones
     app.include_router(router)
     return flow
