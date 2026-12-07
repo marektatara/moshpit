@@ -1,4 +1,4 @@
--- moshpit schema v1. Times are UTC ISO 8601 text. Money is integer micro-USD.
+-- moshpit schema v3. Times are UTC ISO 8601 text. Money is integer micro-USD.
 -- Short ids are unique per project, so keys are (project_id, id).
 
 CREATE TABLE IF NOT EXISTS user (
@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS project (
   default_gate_mode TEXT NOT NULL DEFAULT 'human' CHECK (default_gate_mode IN ('human','reviewer','auto')),
   current_phase TEXT,
   max_parallel_agents INTEGER NOT NULL DEFAULT 30,
+  share REAL NOT NULL DEFAULT 1,
   queue_at REAL NOT NULL DEFAULT 0.85,
   autonomy TEXT NOT NULL DEFAULT 'supervised' CHECK (autonomy IN ('supervised','autonomous')),
   lead_role TEXT,
@@ -229,7 +230,8 @@ CREATE TABLE IF NOT EXISTS usage_record (
 
 CREATE TABLE IF NOT EXISTS brief_section (
   project_id TEXT NOT NULL REFERENCES project(id),
-  section TEXT NOT NULL CHECK (section IN ('vision','users','scope','non_goals','constraints','acceptance','open_questions')),
+  section TEXT NOT NULL,
+  doc TEXT NOT NULL DEFAULT 'brief' CHECK (doc IN ('brief','architecture')),
   uid TEXT NOT NULL UNIQUE,
   complete INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
@@ -276,8 +278,22 @@ CREATE TABLE IF NOT EXISTS design_version (
   project_id TEXT NOT NULL REFERENCES project(id),
   version INTEGER NOT NULL,
   accepted INTEGER NOT NULL DEFAULT 0,
+  feasibility TEXT,
   created_at TEXT NOT NULL,
   PRIMARY KEY (project_id, version)
+);
+
+-- Discovery progress, one row per project (schema 3).
+CREATE TABLE IF NOT EXISTS discovery (
+  project_id TEXT PRIMARY KEY REFERENCES project(id),
+  stage TEXT NOT NULL DEFAULT 'not_started' CHECK (stage IN ('not_started','working','challenge','verdict','ready')),
+  project_type TEXT NOT NULL DEFAULT 'generic',
+  ba_ready INTEGER NOT NULL DEFAULT 0,
+  architect_ready INTEGER NOT NULL DEFAULT 0,
+  ba_challenged INTEGER NOT NULL DEFAULT 0,
+  architect_challenged INTEGER NOT NULL DEFAULT 0,
+  verdict TEXT,
+  updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS milestone (

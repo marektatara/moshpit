@@ -52,6 +52,7 @@ class Phase(Strict):
 class Limits(Strict):
     max_parallel_agents: int = Field(30, ge=1)
     queue_at: float = Field(0.85, gt=0, le=1)
+    share: float = Field(1.0, gt=0, le=100)  # weight in the fair share across projects
 
 
 class ProjectDef(Strict):

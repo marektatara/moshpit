@@ -30,19 +30,19 @@ def sync_project(conn: sqlite3.Connection, repo_path: Path | str, actor_id: str 
         raise ProjectExists(f"project '{p.id}' already exists for {row['repo_path']}")
     cap = d.gates.gates["budget"].cap if "budget" in d.gates.gates else None
     values = (p.name, str(repo), p.main_branch, p.worktree_dir, p.setup_command, p.test_command, d.gates.default,
-              p.limits.max_parallel_agents, p.limits.queue_at, d.gates.autonomy, d.gates.lead_role,
+              p.limits.max_parallel_agents, p.limits.queue_at, p.limits.share, d.gates.autonomy, d.gates.lead_role,
               dumps(cap) if cap else None, commit)
     if created:
         conn.execute(
             "INSERT INTO project (name, repo_path, main_branch, worktree_dir, setup_command, test_command,"
-            " default_gate_mode, max_parallel_agents, queue_at, autonomy, lead_role, budget_cap,"
-            " synced_commit, id, uid, created_at, current_phase) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " default_gate_mode, max_parallel_agents, queue_at, share, autonomy, lead_role, budget_cap,"
+            " synced_commit, id, uid, created_at, current_phase) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (*values, p.id, new_uid(), ts, p.current_phase or p.phases[0].id),
         )
     else:
         conn.execute(
             "UPDATE project SET name=?, repo_path=?, main_branch=?, worktree_dir=?, setup_command=?, test_command=?,"
-            " default_gate_mode=?, max_parallel_agents=?, queue_at=?, autonomy=?, lead_role=?,"
+            " default_gate_mode=?, max_parallel_agents=?, queue_at=?, share=?, autonomy=?, lead_role=?,"
             " budget_cap=?, synced_commit=? WHERE id=?",
             (*values, p.id),
         )

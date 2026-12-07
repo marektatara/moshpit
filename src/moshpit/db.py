@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _ULID_CHARS = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 
@@ -54,11 +54,31 @@ def init_db(path: Path | str) -> None:
 
 
 def _add_columns(conn: sqlite3.Connection) -> None:
-    """Version 1 databases lack three columns that version 2 added to existing tables."""
-    for table, column in (("project", "test_command"), ("role", "eval_command"), ("task", "role_id")):
-        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
-        if column not in cols:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+    """Bring older databases up to the current tables. v2 added three columns; v3 adds project.share,
+    design_version.feasibility, and brief_section.doc (the section check is gone, so it is rebuilt)."""
+    cols = lambda t: {r["name"] for r in conn.execute(f"PRAGMA table_info({t})")}  # noqa: E731
+    for table, column, decl in (("project", "test_command", "TEXT"), ("role", "eval_command", "TEXT"),
+                                ("task", "role_id", "TEXT"), ("project", "share", "REAL NOT NULL DEFAULT 1"),
+                                ("design_version", "feasibility", "TEXT")):
+        if column not in cols(table):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+    if "doc" not in cols("brief_section"):
+        conn.executescript("""
+            ALTER TABLE brief_section RENAME TO brief_section_v2;
+            CREATE TABLE brief_section (
+              project_id TEXT NOT NULL REFERENCES project(id),
+              section TEXT NOT NULL,
+              doc TEXT NOT NULL DEFAULT 'brief' CHECK (doc IN ('brief','architecture')),
+              uid TEXT NOT NULL UNIQUE,
+              complete INTEGER NOT NULL DEFAULT 0,
+              updated_at TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              PRIMARY KEY (project_id, section)
+            );
+            INSERT INTO brief_section (project_id, section, uid, complete, updated_at, created_at)
+              SELECT project_id, section, uid, complete, updated_at, created_at FROM brief_section_v2;
+            DROP TABLE brief_section_v2;
+        """)
 
 
 def dumps(value) -> str:
