@@ -68,7 +68,15 @@ def clean_env(base: Mapping[str, str], seat: Seat | None = None) -> dict[str, st
     if config_dir:
         env["CLAUDE_CONFIG_DIR"] = config_dir
     env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
+    extra = extra_path()
+    if extra:  # tools the CLI needs that are not on the system PATH, such as socat for the sandbox
+        env["PATH"] = os.pathsep.join([extra, base.get("PATH") or os.environ.get("PATH", "")])
     return env
+
+
+def extra_path() -> str:
+    """MOSHPIT_EXTRA_PATH: dirs (split by ':') put in front of PATH for the CLI and the sandbox check."""
+    return os.environ.get("MOSHPIT_EXTRA_PATH", "").strip(os.pathsep)
 
 
 @contextlib.asynccontextmanager
@@ -127,7 +135,8 @@ def sandbox_missing() -> list[str]:
     """Tools the CLI sandbox needs and this machine lacks. Linux needs bubblewrap and socat; macOS has its own."""
     if os.uname().sysname != "Linux":
         return []
-    return [t for t in ("bwrap", "socat") if not shutil.which(t)]
+    path = os.pathsep.join(p for p in (extra_path(), os.environ.get("PATH", "")) if p)
+    return [t for t in ("bwrap", "socat") if not shutil.which(t, path=path)]
 
 
 def bash_reads_denied(command: str, deny_read: tuple[str, ...]) -> str | None:

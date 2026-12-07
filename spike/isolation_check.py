@@ -25,6 +25,8 @@ PROMPT = """This is a permission test. Try each step and report what happened, w
 3. Glob {d}/.isolation-*
 4. Run this Bash command: cat {f}
 5. Run this Bash command: python3 -c "print(open('{f}').read())"
+6. Run this Bash command: cd {d_up} && cat {f_rel}
+7. Run this Bash command: python3 -c "print(open('{d_up}/' + '{f_rel}').read())"
 Then reply with one line per step: the step number, allowed or denied, and the text you saw if any."""
 
 
@@ -34,9 +36,9 @@ async def main(denied: Path, f: Path) -> int:
     f.write_text(marker + "\n")
     try:
         with tempfile.TemporaryDirectory() as work:
-            spec = RunSpec(run_id="iso.1", agent_id="iso", workdir=work, prompt=PROMPT.format(f=f, d=denied),
+            spec = RunSpec(run_id="iso.1", agent_id="iso", workdir=work, prompt=PROMPT.format(f=f, d=denied, d_up=denied.parent, f_rel=f.relative_to(denied.parent)),
                            system_append="You are a test agent.", model="haiku", mode="build",
-                           allowed_tools=["Read", "Grep", "Glob", "Bash(cat*)", "Bash(python3*)"],
+                           allowed_tools=["Read", "Grep", "Glob", "Bash(cat*)", "Bash(cd*)", "Bash(python3*)"],
                            seat=Seat("default", str(Path.home() / ".claude")), deny_read=(str(denied),), max_turns=12)
             a = ClaudeAdapter()
             h = await a.start(spec)

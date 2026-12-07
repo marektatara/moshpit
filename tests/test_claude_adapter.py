@@ -385,3 +385,11 @@ def test_no_run_starts_when_the_bash_sandbox_cannot_run(tmp_path, monkeypatch):
         asyncio.run(a.start(spec(tmp_path, allowed_tools=["Bash(pytest*)"])))
     monkeypatch.setenv("MOSHPIT_BASH_SANDBOX", "0")
     assert cl.sandbox_settings(())[0] is None  # an explicit opt out still works
+
+
+def test_extra_path_goes_in_front_of_path(monkeypatch):
+    from moshpit.workers.claude import clean_env
+    monkeypatch.setenv("MOSHPIT_EXTRA_PATH", "/opt/tools/bin")
+    assert clean_env({"PATH": "/usr/bin"})["PATH"] == "/opt/tools/bin:/usr/bin"
+    monkeypatch.delenv("MOSHPIT_EXTRA_PATH")
+    assert "PATH" not in clean_env({})
