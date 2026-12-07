@@ -26,7 +26,7 @@ const STATES = BS.STATES as Record<string, { name: string; plain: string; icon: 
 const ROLE_FAMILY: Record<string, string> = {
   lead: 'lead', analyst: 'analyst', architect: 'architect', designer: 'designer', planner: 'planner',
   'backend-dev': 'backend', 'frontend-dev': 'frontend', reviewer: 'reviewer', qa: 'qa', devops: 'devops',
-  'docs-writer': 'docs', 'agentic-engineer': 'scout',
+  'docs-writer': 'docs', 'agentic-engineer': 'synths',
 }
 
 const known = (map: Record<string, unknown>, k?: string) => (k && k in map ? k : undefined)
@@ -73,8 +73,9 @@ export function Avatar({ spec, state, size = 56, title }: { spec: AvatarSpec; st
   )
 }
 
-/** Woven role label in the family colour: the plain SE role. */
-export function RoleTag({ role, label }: { role?: Pick<Role, 'id' | 'label' | 'avatar_family'>; label?: string }) {
+/** Woven role chip in the family colour (the plain SE role), then the role's band name.
+ *  The plain role title shows on hover. `bare` drops the band name (tight spots, filters). */
+export function RoleTag({ role, label, bare }: { role?: Pick<Role, 'id' | 'label' | 'avatar_family'> & Partial<Pick<Role, 'name' | 'band_name'>>; label?: string; bare?: boolean }) {
   const fam = role ? ROLE_FAMILY[role.id] : undefined
   const f = fam ? BS.FAMILIES[fam] : undefined
   const parts = role && typeof role.avatar_family === 'object' ? role.avatar_family : {}
@@ -82,7 +83,9 @@ export function RoleTag({ role, label }: { role?: Pick<Role, 'id' | 'label' | 'a
   // ink is the badge colour of DEVOPS; as a chip on a dark page it would vanish, so it shows as steel
   const color = key === 'ink' ? BS.PAL.steel : BS.PAL[key] || BS.PAL.bone
   const text = label || role?.label || ''
-  return <span className="rl" style={{ ['--c' as string]: color }}>{text}</span>
+  const chip = <span className="rl" style={{ ['--c' as string]: color }} title={role?.name}>{text}</span>
+  if (bare || !role?.band_name) return chip
+  return <span className="rlb" title={role.name ? `${role.name} (${role.band_name})` : undefined}>{chip}<span className="band">{role.band_name}</span></span>
 }
 
 /** Agent run status (db) to the avatar state. An agent that never ran has status 'done' in the

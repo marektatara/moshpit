@@ -3,10 +3,11 @@ import { Navigate } from 'react-router-dom'
 import { api, type AuditEvent } from '../api'
 import { useAsync } from '../hooks'
 import { useProject } from '../Shell'
+import { RoleTag } from '../lib/avatar'
 import { Empty, Guard, PageHead } from '../ui'
 
 export default function Audit() {
-  const { pid, tick } = useProject()
+  const { pid, tick, detail } = useProject()
   const [more, setMore] = useState<AuditEvent[]>([])
   const [cursor, setCursor] = useState<number | null | undefined>(undefined)
   const q = useAsync(async () => { const r = await api.audit(pid!, undefined, 100); setMore([]); setCursor(r.nextCursor); return r }, [pid], tick)
@@ -39,7 +40,7 @@ export default function Audit() {
                   {rows.map((e) => (
                     <tr key={e.id}>
                       <td style={{ whiteSpace: 'nowrap' }}>{new Date(e.ts).toLocaleString()}</td>
-                      <td><span className="pill">{e.actor_type}</span> {e.actor_id}</td>
+                      <td><Actor type={e.actor_type} id={e.actor_id} detail={detail} /></td>
                       <td>{e.action}</td>
                       <td>{e.object_type} <code>{e.object_id}</code></td>
                       <td className="muted" style={{ maxWidth: 360, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={JSON.stringify(e.detail)}>{Object.keys(e.detail).length ? JSON.stringify(e.detail) : ''}</td>
@@ -54,4 +55,12 @@ export default function Audit() {
       </Guard>
     </>
   )
+}
+
+/** An agent actor shows as stage name plus role chip and band name; others as type and id. */
+function Actor({ type, id, detail }: { type: string; id: string; detail: ReturnType<typeof useProject>['detail'] }) {
+  const ag = type === 'agent' ? detail?.agents.find((a) => a.id === id) : undefined
+  const role = ag ? detail?.roles.find((r) => r.id === ag.role_id) : undefined
+  if (!ag) return <><span className="pill">{type}</span> {id}</>
+  return <span title={id} style={{ display: 'inline-flex', alignItems: 'center', gap: 8, whiteSpace: 'nowrap' }}>{ag.stage_name}{role && <RoleTag role={role} />}</span>
 }

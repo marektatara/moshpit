@@ -6,9 +6,9 @@ band_name: Synths
 status: active
 created_by: moshpit
 avatar_family:
-  base: shield
-  color: indigo
-  glyph: chip
+  base: round
+  color: cyan
+  glyph: bolt
 worker: claude
 model: sonnet
 purpose: Builds the product's AI features (LLM integration, prompts, tool calling, agent workflows, RAG, MCP servers and clients, model routing local or provider, evals and guardrails, cost and latency), in its own task worktree.

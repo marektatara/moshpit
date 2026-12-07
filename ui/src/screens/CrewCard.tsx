@@ -13,8 +13,7 @@ export function CrewCard({ a, d }: { a: Agent; d: ProjectDetail }) {
       <div style={{ minWidth: 0 }}>
         <div className="nm">{a.stage_name}</div>
         <div className="sub">
-          {role && <RoleTag role={role} />}
-          <span>{role?.name}</span>
+          {role ? <RoleTag role={role} /> : <span>{a.role_id}</span>}
         </div>
         <div className="sub">
           <span>{a.id}</span>

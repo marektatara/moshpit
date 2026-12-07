@@ -25,7 +25,7 @@ export default function Crew() {
             <Avatar spec={specFor(r)} size={48} />
             <div style={{ minWidth: 0 }}>
               <div className="nm">{r.name}</div>
-              <div className="sub"><RoleTag role={r} />{r.band_name && <span title="Band name">{r.band_name}</span>}<span>{r.worker} / {r.model}</span><span>{r.mode} mode</span></div>
+              <div className="sub"><RoleTag role={r} /><span>{r.worker} / {r.model}</span><span>{r.mode} mode</span></div>
               <div className="ln">{r.purpose}</div>
             </div>
           </div>

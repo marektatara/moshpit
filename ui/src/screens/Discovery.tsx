@@ -127,7 +127,8 @@ export default function Discovery() {
   }
   const sections = [...(disc?.brief.sections ?? []), ...(disc?.architecture.sections ?? [])]
   const bothReady = sections.filter((s) => s.required).every((s) => s.complete)
-  const failing = (c.data?.checks ?? []).filter((x) => !x.ok)
+  const failing = (c.data?.checks ?? []).filter((x) => !x.ok && !x.warning)
+  const warnings = (c.data?.checks ?? []).filter((x) => !x.ok && x.warning)
   const doSign = async () => { setSignAsk(false); if (await sign.run(() => api.discoverySign(pid)) !== undefined) nav(`/p/${pid}/approvals`) }
 
   const who = (msg: DiscoveryMessage) => {
@@ -213,14 +214,14 @@ export default function Discovery() {
               <h4 className="lbl" style={{ margin: '0 0 10px' }}>Checks</h4>
               {c.error ? <ErrorBox error={c.error} /> : (c.data?.checks.length ?? 0) === 0
                 ? <div className="muted">Checks run on the brief, the architecture and the estimate. They show here once there is something to check.</div>
-                : <div className="checks">{c.data!.checks.map((x) => <div key={x.id} className="c"><span className={`tick ${x.ok ? 'ok' : 'bad'}`}><Icon name={x.ok ? 'check' : 'x'} /></span><div>{x.id.replace(/_/g, ' ')}{x.detail && <small>{x.detail}</small>}</div></div>)}</div>}
+                : <div className="checks">{c.data!.checks.map((x) => <div key={x.id} className="c"><span className={`tick ${x.ok ? 'ok' : x.warning ? 'warn' : 'bad'}`} title={x.ok ? 'passes' : x.warning ? 'warning: does not block signing' : 'failing'}><Icon name={x.ok ? 'check' : x.warning ? 'alert' : 'x'} /></span><div>{x.id.replace(/_/g, ' ')}{x.warning && !x.ok && ' (warning)'}{x.detail && <small>{x.detail}</small>}</div></div>)}</div>}
             </section>
 
             <section className="card hi">
               <div className="row wrap">
                 <div style={{ flex: 1, minWidth: 220 }}>
                   <b>Sign the brief and architecture</b>
-                  <div className="muted" style={{ fontSize: 13 }}>{bothReady ? 'Both documents have their required sections.' : 'Some required sections are still open. Signing then is possible once both documents are complete.'}{failing.length > 0 && ` ${failing.length} check${failing.length > 1 ? 's' : ''} failing; the gate shows them.`}{stage !== 'ready' && stage !== 'not_started' && bothReady ? ' The challenge or verdict step is not finished and will be skipped.' : ''}</div>
+                  <div className="muted" style={{ fontSize: 13 }}>{bothReady ? 'Both documents have their required sections.' : 'Some required sections are still open. Signing then is possible once both documents are complete.'}{failing.length > 0 && ` ${failing.length} check${failing.length > 1 ? 's' : ''} failing; the gate shows them.`}{warnings.length > 0 && ` ${warnings.length} warning${warnings.length > 1 ? 's' : ''}.`}{stage !== 'ready' && stage !== 'not_started' && bothReady ? ' The challenge or verdict step is not finished and will be skipped.' : ''}</div>
                 </div>
                 <button className="btn btn-go btn-big" disabled={!bothReady || sign.busy} onClick={() => setSignAsk(true)}><Icon name="pen" />Sign it</button>
               </div>

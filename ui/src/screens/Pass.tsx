@@ -19,8 +19,14 @@ function summary(a: Approval): string {
   if (a.gate === 'stuck') return String(p.question || '')
   if (a.gate === 'risky') return [p.tool || p.action, typeof p.input === 'string' ? p.input : p.command].filter(Boolean).join(': ')
   if (a.gate === 'phase' && Array.isArray(p.checks)) {
-    const bad = p.checks.filter((c: any) => !c.ok)
-    return bad.length ? `${bad.length} check${bad.length > 1 ? 's' : ''} failing: ${bad.map((c: any) => c.id).join(', ')}` : 'All checks pass.'
+    const name = (c: any) => String(c.id).replace(/_/g, ' ')
+    const bad = p.checks.filter((c: any) => !c.ok && !c.warning)
+    const warn = p.checks.filter((c: any) => !c.ok && c.warning)
+    const parts = [
+      bad.length ? `${bad.length} check${bad.length > 1 ? 's' : ''} failing: ${bad.map(name).join(', ')}` : 'All required checks pass.',
+      warn.length ? `Warning: ${warn.map(name).join(', ')}.` : '',
+    ]
+    return parts.filter(Boolean).join(' ')
   }
   if (a.gate === 'phase' && Array.isArray(p.incomplete) && p.incomplete.length) return `Open sections: ${p.incomplete.join(', ')}`
   return ''

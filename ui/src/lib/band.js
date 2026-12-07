@@ -112,6 +112,7 @@ const BS = (function () {
     qa:        { band: 'Drums',          plain: 'Tester, QA',           label: 'QA',        base: 'hexagon', color: 'acid',   glyph: 'bug',       prop: 'drumsticks', hair: 'spikes',   eyes: 'slit',   accent: 'pink' },
     devops:    { band: 'Roadie',         plain: 'DevOps',               label: 'DEVOPS',    base: 'coffin',  color: 'ink',    glyph: 'infinity',  prop: 'wrench',     hair: 'beanie',   eyes: 'visor',  accent: 'amber' },
     docs:      { band: 'Liner notes',    plain: 'Docs writer',          label: 'DOCS',      base: 'square',  color: 'amber',  glyph: 'book',      prop: 'quill',      hair: 'longhair', eyes: 'dots',   accent: 'cyan' },
+    synths:    { band: 'Synths',         plain: 'Agentic engineer',     label: 'AGENTIC',   base: 'round',   color: 'cyan',   glyph: 'bolt',      prop: 'torch',      hair: 'mohawk',   eyes: 'visor',  accent: 'pink' },
     scout:     { band: 'Tour scout',     plain: 'Scout, research',      label: 'RESEARCH',  base: 'octagon', color: 'steel',  glyph: 'magnifier', prop: 'spyglass',   hair: 'horns',    eyes: 'slit',   accent: 'gold' }
   };
   var CUSTOM = {

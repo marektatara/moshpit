@@ -120,7 +120,7 @@ export interface DiscoveryMessage {
   id: string; run_id?: string; from: 'human' | 'agent'; role?: string; agent_id?: string; text: string; type?: string
   questions?: { text: string; options?: unknown[] }[]; ts?: string; attachment?: { name: string }
 }
-export interface Check { id: string; ok: boolean; detail?: string }
+export interface Check { id: string; ok: boolean; detail?: string; warning?: boolean }
 export interface DesignScreen { name?: string; title?: string; png_url: string; phone_png_url?: string; html_url?: string; [k: string]: unknown }
 export interface DesignVersion {
   version: number; accepted: boolean; created_at: string; screens: DesignScreen[]; comments_open: number; comments_total: number
@@ -167,12 +167,11 @@ export const api = {
   discovery: (pid: string) => get<Discovery>(`${P(pid)}/discovery`),
   discoveryMessages: (pid: string) => get<{ items: DiscoveryMessage[]; pending_questions: Approval[] }>(`${P(pid)}/discovery/messages`),
   discoverySend: (pid: string, text: string, to: 'analyst' | 'architect' | 'both') =>
-    post<{ started: string[]; run_ids: string[] }>(`${P(pid)}/discovery/messages`, { text, to }),
-  discoveryMaterial: (pid: string, file: File) => {
-    const fd = new FormData()
-    fd.append('file', file)
-    return req<unknown>('POST', `${P(pid)}/discovery/material`, undefined, fd)
-  },
+    post<{ started: string[]; run_ids: Record<string, string> }>(`${P(pid)}/discovery/messages`, { text, to }),
+  // raw body: the backend streams it with a size limit and takes the name from ?filename=
+  discoveryMaterial: (pid: string, file: File) =>
+    req<{ name: string; size: number; path: string }>('POST', `${P(pid)}/discovery/material?filename=${encodeURIComponent(file.name)}`,
+      undefined, file, { 'Content-Type': file.type || 'application/octet-stream' }),
   discoverySection: (pid: string, key: string, b: { text?: string; complete?: boolean }) => put<unknown>(`${P(pid)}/discovery/sections/${key}`, b),
   discoveryChecks: (pid: string) => get<{ checks: Check[]; ok: boolean }>(`${P(pid)}/discovery/checks`),
   discoverySign: (pid: string) => post<unknown>(`${P(pid)}/discovery/sign`),

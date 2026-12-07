@@ -150,6 +150,8 @@ a { color: inherit; }
   color: var(--ink); background: var(--c, var(--bone)); outline: 1px dashed rgba(23,23,28,.45); outline-offset: -3px; white-space: nowrap; }
 .rl.ink { --c: var(--bone); }
 .rl small { font: inherit; opacity: .7; margin-left: 4px; }
+.rlb { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.rlb .band { font: 600 13px/1 var(--cond); letter-spacing: .04em; color: var(--card-text-2, inherit); white-space: nowrap; }
 
 /* status label: icon + word, never colour alone */
 .st { display: inline-flex; align-items: center; gap: 5px; font: 700 12px/1 var(--cond); letter-spacing: .08em; text-transform: uppercase; white-space: nowrap; }

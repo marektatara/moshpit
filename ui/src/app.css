@@ -233,7 +233,7 @@ table.t tfoot td { font-weight: 700; border-top: 2px solid var(--seam-soft); }
 .doc .sec .txt.empty-t { color: var(--text-2); font-style: italic; }
 .tick { width: 16px; height: 16px; border-radius: 50%; display: inline-grid; place-items: center; flex: none; border: 1.5px solid var(--ink-hard); }
 .tick .i { width: 10px; height: 10px; stroke-width: 3.4; }
-.tick.ok { background: var(--acid); color: var(--ink); } .tick.no { background: var(--bone); color: var(--ink); } .tick.bad { background: var(--danger); color: var(--ink); }
+.tick.ok { background: var(--acid); color: var(--ink); } .tick.no { background: var(--bone); color: var(--ink); } .tick.bad { background: var(--danger); color: var(--ink); } .tick.warn { background: var(--amber, #F29A4A); color: var(--ink); }
 .checks { display: flex; flex-direction: column; gap: 6px; }
 .checks .c { display: flex; align-items: flex-start; gap: 8px; font-size: 14px; }
 .checks .c small { color: var(--text-2); display: block; }

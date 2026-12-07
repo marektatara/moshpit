@@ -66,7 +66,7 @@ export default function Shell() {
   const [toast, setToast] = useState<{ text: string; kind: 'ok' | 'err' } | null>(null)
   const ov = overview?.projects.find((p) => p.id === pid)
   const totalRunning = overview ? overview.projects.reduce((n, p) => n + p.agents_running, 0) : 0
-  const running = ov?.agents_running ?? detail.data?.agents.filter((a) => a.status === 'running').length ?? 0
+  const running = pid ? ov?.agents_running ?? detail.data?.agents.filter((a) => a.status === 'running').length ?? 0 : totalRunning
 
   const kill = async () => {
     setKillAsk(false)
