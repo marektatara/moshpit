@@ -86,6 +86,7 @@ export interface Agent {
   id: string; role_id: string; stage_name: string; def_status: string; avatar: { seed?: number } & AvatarParts
   status: string; step?: string | null; task_id?: string | null; started_at?: string | null; ended_at?: string | null; model?: string | null; worker?: string | null; prompt_additions?: string
 }
+export interface CreateAgentBody { role: string; stage_name: string; model?: string; seed?: number; prompt_additions?: string }
 export interface GateRule { level: string; gate: string; [k: string]: unknown }
 export interface ProjectDetail {
   id: string; name: string; repo_path: string; current_phase: string; autonomy: Autonomy; share?: number
@@ -149,6 +150,7 @@ export const api = {
   projects: () => get<{ items: ProjectRow[] }>('/v1/projects'),
   project: (pid: string) => get<ProjectDetail>(P(pid)),
   createProject: (b: CreateProjectBody) => post<ProjectDetail>('/v1/projects', b),
+  createAgent: (pid: string, b: CreateAgentBody) => post<Agent>(`${P(pid)}/agents`, b),
   projectTypes: () => get<ProjectType[]>('/v1/project-types'),
   next: (pid: string) => get<Next>(`${P(pid)}/next`),
   meter: () => get<{ seats: MeterSeat[] }>('/v1/usage/meter'),
