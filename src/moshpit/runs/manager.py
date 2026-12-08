@@ -9,6 +9,8 @@ import contextlib
 import json
 import os
 import random
+import sqlite3
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -643,13 +645,26 @@ class RunManager:
             self._set_run(live.project_id, live.run_id, session_id=live.handle.session_id)
             self._set_agent(live.project_id, live.agent_id, status="running", session_id=live.handle.session_id)
             async for ev in self.adapter.events(live.handle):
-                await self._on_event(live, ev)
+                await self._on_event_safe(live, ev)
         except Exception as ex:  # a broken driver must not leave the run hanging
             live.exit_reason = "crashed"
             self._event(live, None, "error", {"kind": "crashed", "message": f"{type(ex).__name__}: {ex}"})
         finally:
             live.ready.set()
             await self._finish(live)
+
+    async def _on_event_safe(self, live: _Live, ev: WorkerEvent) -> None:
+        """A busy database must not kill the event pump: then the run would stay "running" forever with no
+        more events, while its tools still work (L-15, L-19). Retry, then drop the one event and go on."""
+        for attempt in range(5):
+            try:
+                await self._on_event(live, ev)
+                return
+            except sqlite3.OperationalError as ex:
+                if "locked" not in str(ex) and "busy" not in str(ex):
+                    raise
+                await asyncio.sleep(0.5 * (attempt + 1))
+        print(f"moshpit: dropped event {ev.kind} of {live.run_id}: database busy", file=sys.stderr)
 
     async def _on_event(self, live: _Live, ev: WorkerEvent) -> None:
         kind = STORED_KIND.get(ev.kind, ev.kind)
@@ -918,10 +933,15 @@ class RunManager:
                   "interrupted": "interrupted"}.get(reason, "failed")
         for t in list(live.gate_tasks):
             t.cancel()
-        self._set_run(live.project_id, live.run_id, status=status, exit_reason=reason, ended_at=db.now())
         agent_status = {"completed": "done", "handoff": "starting", "stopped": "stopped"}.get(reason, "failed")
-        self._set_agent(live.project_id, live.agent_id, status=agent_status, ended_at=db.now())
         self.live.pop((live.project_id, live.run_id), None)
+        for attempt in range(10):  # a busy database must not leave the run "running" forever (L-19)
+            try:
+                self._set_run(live.project_id, live.run_id, status=status, exit_reason=reason, ended_at=db.now())
+                self._set_agent(live.project_id, live.agent_id, status=agent_status, ended_at=db.now())
+                break
+            except sqlite3.OperationalError:
+                await asyncio.sleep(0.5 * (attempt + 1))
         if reason == "handoff":
             await self._handoff_run(live)
         elif live.lead and status == "failed" and self.lead_exit_hook:

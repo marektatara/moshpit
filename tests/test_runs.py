@@ -898,3 +898,42 @@ def test_run_start_polls_when_enabled(env):
 
     run(go())
     assert calls == ["default"]
+
+
+def test_busy_database_does_not_kill_the_event_pump(env, monkeypatch):
+    """L-19: a locked database while writing an event used to end the pump; the run stayed "running" forever."""
+    import sqlite3
+    env.sdk.behavior = finish_behavior()
+    tid = env.task()
+    real, fails = env.mgr._on_event, {"n": 0}
+
+    async def flaky(live, ev):
+        if fails["n"] < 3:
+            fails["n"] += 1
+            raise sqlite3.OperationalError("database is locked")
+        await real(live, ev)
+    monkeypatch.setattr(env.mgr, "_on_event", flaky)
+
+    async def go():
+        r = await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: env.run(r["id"])["status"] != "running")
+
+    run(go())
+    assert fails["n"] == 3
+    assert env.run("A-05.1")["status"] == "finished"
+    assert "turn_end" in [e["kind"] for e in env.events("A-05.1")]
+
+
+def test_reads_do_not_take_the_write_lock(env):
+    """L-19: an INSERT OR IGNORE in a read path held the write lock for the whole request."""
+    from moshpit import db
+    from moshpit.flow import discovery
+    conn = db.connect(env.db_path)
+    try:
+        p = dict(conn.execute("SELECT * FROM project WHERE id = 'demo'").fetchone())
+        discovery.state(conn, p)
+        conn.commit()
+        discovery.state(conn, p)
+        assert not conn.in_transaction
+    finally:
+        conn.close()
