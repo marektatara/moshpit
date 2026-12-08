@@ -253,3 +253,8 @@ def test_phase_runs_get_the_po_decisions(build):
     plan(f)
     prompt = next(t for r, t in f.script.calls if r == "planner" and t.startswith("Build planning"))
     assert "Decisions already made by the PO" in prompt and "a review gate after the proofs" in prompt
+    assert "There is already a plan" not in prompt
+    f.ok(f.post("/planning/start"), 201)                                   # planning again keeps the plan's tasks
+    again = f.until(lambda: [t for r, t in f.script.calls if r == "planner" and t.startswith("Build planning")][1:],
+                    "second planning prompt")[0]
+    assert "There is already a plan" in again and "Cancel a booking" in again

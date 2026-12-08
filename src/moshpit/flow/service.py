@@ -754,6 +754,14 @@ class FlowService:
                 screens = ", ".join(s["id"] for s in design.read_screens(p["repo_path"], v))
                 prompt += ["", f"Accepted design: v{v}, screens {screens}, in .moshpit/design/v{v}/."]
             prompt += ["", "Roles you can give tasks to:"] + [f"- {r}" for r in roles]
+            current = [(t["item_id"], t["title"], t["status"]) for t in c.execute(
+                "SELECT item_id, title, status FROM task WHERE project_id = ? AND phase_id = 'build' AND status != 'cancelled'"
+                " ORDER BY rowid", (pid,))]
+            if current:  # planning again: keep what holds, so tasks and their spec gates are not duplicated
+                prompt += ["", "There is already a plan (.moshpit/roadmap.yaml and .moshpit/specs/). Revise it: keep the "
+                           "item ids and the task titles that still hold (a task is matched by item id and title; a new "
+                           "title makes a new task), change specs where needed, and add what is missing. Current tasks:"]
+                prompt += [f"- {i} [{s}] {t}" for i, t, s in current]
         return await self._start(pid, "planner", "\n".join(prompt))
 
     async def plan_write(self, pid: str, agent_id: str, plan_doc: dict) -> str:
