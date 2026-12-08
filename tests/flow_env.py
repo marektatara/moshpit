@@ -6,6 +6,7 @@ script calls `await tools.brief_update(...)` like the model would call the MCP t
 with "Discovery for project", challenge prompts with "Challenge round", the lead's with a digest.
 """
 
+import os
 import re
 import subprocess
 import time
@@ -25,6 +26,9 @@ from tests.run_env import OkAdapter
 CHECK_PY = "import add\nassert add.add(1, 2) == 3\nprint('ok')\n"
 GOOD_ADD = "def add(a, b):\n    return a + b\n"
 BAD_ADD = "def add(a, b):\n    return a - b\n"
+
+# Longest wait for an async step in the tests; raise it on a slow machine.
+WAIT_S = float(os.environ.get("MOSHPIT_TEST_WAIT_S", "30"))
 
 PLAN = {"milestones": [{"id": "M1", "name": "Core", "items": [
     {"id": "R-1", "title": "Add function", "spec": "Context: a toy.\n\n1. add(1, 2) returns 3.\n2. add(0, 0) returns 0.",
@@ -111,14 +115,17 @@ class Flow:
         assert r.status_code == (status or r.status_code) and r.status_code < 300, r.text
         return r.json()
 
-    def until(self, cond, what="condition", tries=300):
-        last = None
-        for _ in range(tries):
+    def until(self, cond, what="condition", wait_s=None):
+        """Poll until cond() is truthy. A time limit, not a try count: under load (a live server or agents on the
+        same machine) one poll can take long, and a fixed count of tries timed out at random."""
+        end = time.monotonic() + (wait_s or WAIT_S)
+        while True:
             last = cond()
             if last:
                 return last
+            if time.monotonic() > end:
+                raise AssertionError(f"timed out after {wait_s or WAIT_S:.0f}s: {what}")
             time.sleep(0.02)
-        raise AssertionError(f"timed out: {what}")
 
     def phase(self):
         return {x["id"]: x["status"] for x in self.get("").json()["phases"]}

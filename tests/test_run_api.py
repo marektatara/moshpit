@@ -38,14 +38,15 @@ def hang(sdk):
     sdk.behavior = behavior
 
 
-def wait_for(api, rid, cond, tries=200):
-    r = None
-    for _ in range(tries):
+def wait_for(api, rid, cond, wait_s=30.0):
+    end = time.monotonic() + wait_s  # a time limit, not a try count (load-timing flakes)
+    while True:
         r = api.get(f"/v1/projects/demo/runs/{rid}").json()
         if cond(r):
             return r
+        if time.monotonic() > end:
+            raise AssertionError(r)
         time.sleep(0.02)
-    raise AssertionError(r)
 
 
 def test_run_lifecycle_over_http(api):

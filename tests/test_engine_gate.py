@@ -47,13 +47,15 @@ def script(api, calls):
     return results
 
 
-def until(cond, tries=300):
-    for _ in range(tries):
+def until(cond, wait_s=30.0):
+    end = time.monotonic() + wait_s  # a time limit, not a try count (load-timing flakes)
+    while True:
         v = cond()
         if v:
             return v
+        if time.monotonic() > end:
+            raise AssertionError("condition not met in time")
         time.sleep(0.02)
-    raise AssertionError("condition not met in time")
 
 
 def open_approvals(api):
