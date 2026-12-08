@@ -312,8 +312,10 @@ def build_tools(tools: RunTools, lead: bool = False, role_id: str | None = None)
         @tool("moshpit_plan_write",
               "Write the roadmap, specs and tasks. plan = {milestones: [{id, name, after?, items: [{id, title, after?, "
               "spec (Markdown with a numbered list of testable acceptance criteria), tasks: [{title, description, "
-              "role}]}]}]}. after is an optional list of item ids that must be done before tasks of that milestone "
-              "or item start (for example a review gate item). role is a builder role id; use agentic-engineer for AI-feature tasks (LLM calls, "
+              "role, owns}]}]}]}. after is an optional list of item ids that must be done before tasks of that milestone "
+              "or item start (for example a review gate item). owns lists the files and folders the task creates or "
+              "changes; tasks of different items that own the same path need an after link, and tasks of one item that "
+              "share a path run in plan order. role is a builder role id; use agentic-engineer for AI-feature tasks (LLM calls, "
               "prompts, agents, RAG, evals), otherwise backend-dev or frontend-dev. Each new task gets a spec gate.",
               {"type": "object", "properties": {"plan": {"type": "object"}}, "required": ["plan"]})
         async def plan_write(args):

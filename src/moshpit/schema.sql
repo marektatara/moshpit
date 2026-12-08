@@ -151,6 +151,7 @@ CREATE TABLE IF NOT EXISTS task (
   budget_usd_micro INTEGER,
   created_by TEXT NOT NULL,
   created_at TEXT NOT NULL,
+  owns TEXT,  -- JSON list of the files and folders the task changes (L-41)
   PRIMARY KEY (project_id, id)
 );
 

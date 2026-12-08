@@ -11,9 +11,9 @@ from tests.flow_env import GOOD_ADD, commit_in, make_api
 Q = "Should a cancelled booking free the slot at once?"
 PLAN2 = {"milestones": [{"id": "M1", "name": "Core", "items": [
     {"id": "R-1", "title": "Cancel", "spec": "Context: an invented booking toy.\n\n1. A booking can be cancelled.",
-     "tasks": [{"title": "Cancel a booking", "description": "Write cancel.py.", "role": "backend-dev"}]},
+     "tasks": [{"title": "Cancel a booking", "owns": ["cancel_a_booking.py"], "description": "Write cancel.py.", "role": "backend-dev"}]},
     {"id": "R-2", "title": "List", "spec": "Context: an invented booking toy.\n\n1. Bookings are listed.",
-     "tasks": [{"title": "List bookings", "description": "Write list.py.", "role": "frontend-dev"}]},
+     "tasks": [{"title": "List bookings", "owns": ["list_bookings.py"], "description": "Write list.py.", "role": "frontend-dev"}]},
 ]}]}
 
 

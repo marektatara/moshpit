@@ -242,7 +242,7 @@ def test_estimate_totals_overhead_and_bad_shapes(flow):
         discovery.normalize_estimate({"epics": [{"id": "E", "title": "t", "tasks": [
             {"id": "T1", "title": "a"}, {"id": "T1", "title": "b"}]}]})
     with pytest.raises(GateError, match="needs an id"):
-        discovery.normalize_estimate({"epics": [{"id": "E", "title": "t", "tasks": [{"title": "a"}]}]})
+        discovery.normalize_estimate({"epics": [{"id": "E", "title": "t", "tasks": [{"title": "a", "owns": ["a.py"]}]}]})
 
 
 def test_text_checks_owners_dates_existing_system_out_of_scope(flow):

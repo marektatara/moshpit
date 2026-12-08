@@ -319,18 +319,18 @@ def test_planner_output_becomes_roadmap_specs_and_tasks(build_flow):
     plan = {"milestones": [
         {"id": "M1", "name": "Core", "items": [
             {"id": "R-1", "title": "Add function", "spec": "1. add(1, 2) returns 3.",
-             "tasks": [{"title": "Implement add()", "description": "Write add.py."}]},
+             "tasks": [{"title": "Implement add()", "owns": ["implement_add.py"], "description": "Write add.py."}]},
             {"id": "R-2", "title": "Smart hints", "spec": "Hints.\n\n1. A hint is shown for a wrong sum.",
-             "tasks": [{"title": "Hint model", "description": "LLM hint.", "role": "agentic-engineer"},
-                       {"title": "Hint button", "description": "UI.", "role": "frontend-dev"}]}]}]}
+             "tasks": [{"title": "Hint model", "owns": ["hint_model.py"], "description": "LLM hint.", "role": "agentic-engineer"},
+                       {"title": "Hint button", "owns": ["hint_button.py"], "description": "UI.", "role": "frontend-dev"}]}]}]}
     out = {}
 
     async def planner(client, text, tools):
         bad = {"milestones": [{"id": "M1", "name": "x", "items": [{"id": "R-1", "title": "t", "spec": "no list",
-                                                                   "tasks": [{"title": "a"}]}]}]}
+                                                                   "tasks": [{"title": "a", "owns": ["a.py"]}]}]}]}
         for doc in (bad, {"milestones": []},
                     {"milestones": [{"id": "M1", "name": "x", "items": [{"id": "R-1", "title": "t", "spec": "1. ok",
-                                                                         "tasks": [{"title": "a", "role": "lead"}]}]}]}):
+                                                                         "tasks": [{"title": "a", "owns": ["a.py"], "role": "lead"}]}]}]}):
             try:
                 await tools.plan_write(doc)
             except Exception as e:  # the MCP wrapper turns this into an error result
@@ -360,7 +360,7 @@ def test_spec_gate_readies_tasks_and_dispatch_picks_agents_by_role(build_flow):
     f = build_flow
     plan = {"milestones": [{"id": "M1", "name": "Core", "items": [
         {"id": "R-1", "title": "Add", "spec": "1. add works.", "tasks": [
-            {"title": "Add fn", "role": "backend-dev"}, {"title": "Hint LLM", "role": "agentic-engineer"}]}]}]}
+            {"title": "Add fn", "owns": ["add_fn.py"], "role": "backend-dev"}, {"title": "Hint LLM", "owns": ["hint_llm.py"], "role": "agentic-engineer"}]}]}]}
     f.script.on["backend-dev"] = builder({"add.py": GOOD_ADD})
     f.script.on["agentic-engineer"] = noop
     ids = f.plan_and_approve_specs(plan)
@@ -565,7 +565,7 @@ def test_merge_request_needs_passing_checks_and_eval(tmp_path, repo, monkeypatch
         f.approve_design()
         plan = {"milestones": [{"id": "M1", "name": "Core", "items": [
             {"id": "R-1", "title": "Hint", "spec": "1. hints work.", "tasks": [
-                {"title": "Hint model", "role": "agentic-engineer"}]}]}]}
+                {"title": "Hint model", "owns": ["hint_model.py"], "role": "agentic-engineer"}]}]}]}
         f.script.on["agentic-engineer"] = builder({"add.py": GOOD_ADD, "evalcheck.py": "raise SystemExit(1)\n"})
         ids = f.plan_and_approve_specs(plan)
         f.until(lambda: f.task(ids[0])["status"] == "ready", "ready")
@@ -590,7 +590,7 @@ def test_merge_request_needs_passing_checks_and_eval(tmp_path, repo, monkeypatch
 def test_merge_conflict_moves_task_to_stuck(manual):
     f = manual
     plan = {"milestones": [{"id": "M1", "name": "Core", "items": [
-        {"id": "R-1", "title": "Add", "spec": "1. add works.", "tasks": [{"title": "Add one"}, {"title": "Add two"}]}]}]}
+        {"id": "R-1", "title": "Add", "spec": "1. add works.", "tasks": [{"title": "Add one", "owns": ["add_one.py"]}, {"title": "Add two", "owns": ["add_two.py"]}]}]}]}
     versions = iter([GOOD_ADD, GOOD_ADD.replace("a + b", "b + a")])
 
     async def backend(client, text, tools):
@@ -647,11 +647,11 @@ def test_a_later_milestone_waits_for_its_gate_item(build_flow):
     f = build_flow
     plan = {"milestones": [
         {"id": "M0", "name": "Proof", "items": [
-            {"id": "R-1", "title": "Try it", "spec": "1. A note says go or stop.", "tasks": [{"title": "Try"}]},
+            {"id": "R-1", "title": "Try it", "spec": "1. A note says go or stop.", "tasks": [{"title": "Try", "owns": ["try.py"]}]},
             {"id": "R-9", "title": "Review gate", "after": ["R-1"], "spec": "1. A human signs the note.",
-             "tasks": [{"title": "Review note", "role": "backend-dev"}]}]},
+             "tasks": [{"title": "Review note", "owns": ["review_note.py"], "role": "backend-dev"}]}]},
         {"id": "M1", "name": "Build", "after": ["R-9"], "items": [
-            {"id": "R-2", "title": "Add function", "spec": "1. add(1, 2) returns 3.", "tasks": [{"title": "Build add"}]}]}]}
+            {"id": "R-2", "title": "Add function", "spec": "1. add(1, 2) returns 3.", "tasks": [{"title": "Build add", "owns": ["build_add.py"]}]}]}]}
     ids = f.plan_and_approve_specs(plan)
     by = {t["title"]: t["id"] for t in f.get("/tasks").json()["items"] if t["id"] in ids}
     road = f.get("/roadmap").json()["milestones"]
@@ -788,7 +788,7 @@ def test_merge_request_checks_the_branch_merged_with_the_current_main(manual):
     """L-41: a branch that clashes with what main got since it started never reaches the merge gate."""
     f = manual
     plan = {"milestones": [{"id": "M1", "name": "Core", "items": [
-        {"id": "R-1", "title": "Add", "spec": "1. add works.", "tasks": [{"title": "Add one"}, {"title": "Add two"}]}]}]}
+        {"id": "R-1", "title": "Add", "spec": "1. add works.", "tasks": [{"title": "Add one", "owns": ["add_one.py"]}, {"title": "Add two", "owns": ["add_two.py"]}]}]}]}
     versions = iter([GOOD_ADD, GOOD_ADD.replace("a + b", "b + a")])
 
     async def backend(client, text, tools):
@@ -815,3 +815,45 @@ def test_merge_request_checks_the_branch_merged_with_the_current_main(manual):
     assert "conflicts with the current main in add.py" in r.json()["error"]["message"]
     assert not [g for g in f.approvals("merge")] and f.task(ids[1])["status"] == "review"
     assert "_merge-" not in f.git("worktree", "list")
+
+
+def test_plan_owners_must_not_clash_across_unordered_items(build_flow):
+    """L-41: two items whose tasks own the same files must be ordered with after; a folder covers its files."""
+    import pytest as _pytest
+    from moshpit.flow.plan import _check_owners, overlaps
+    from moshpit.gates.errors import GateError
+    assert overlaps(["app/store.py"], ["./app/store.py"]) == ["app/store.py"]
+    assert overlaps(["app/runner/"], ["app/runner/run.py", "app/x.py"]) == ["app/runner"]
+    assert overlaps(["app/runner.py"], ["app/runner/"]) == []
+
+    def ms(after=None):
+        return [{"id": "M1", "name": "x", "items": [
+            {"id": "R-1", "tasks": [{"title": "Store", "owns": ["app/store.py"]}]},
+            {"id": "R-2", **({"after": after} if after else {}),
+             "tasks": [{"title": "Flags", "owns": ["app/store.py", "app/flags.py"]}]}]}]
+    with _pytest.raises(GateError) as e:
+        _check_owners(ms())
+    assert e.value.code == "OWNERS_CLASH" and "app/store.py" in e.value.message and "after: [R-1]" in e.value.message
+    _check_owners(ms(["R-1"]))
+    chained = [{"id": "M1", "name": "x", "items": [{"id": "R-1", "tasks": [{"title": "a", "owns": ["s.py"]}]}]},
+               {"id": "M2", "name": "y", "after": ["R-1"], "items": [
+                   {"id": "R-2", "tasks": [{"title": "b", "owns": ["t.py"]}]},
+                   {"id": "R-3", "after": ["R-2"], "tasks": [{"title": "c", "owns": ["s.py", "t.py"]}]}]}]
+    _check_owners(chained)  # R-3 waits for R-2 directly and for R-1 through M2
+
+
+def test_tasks_of_one_item_that_share_files_run_one_after_another(build_flow):
+    """L-41: a later task of the same item that owns some of the same files waits until the earlier one is done."""
+    f = build_flow
+    plan = {"milestones": [{"id": "M1", "name": "Core", "items": [{"id": "R-1", "title": "Store", "spec": "1. works.",
+            "tasks": [{"title": "Store base", "owns": ["app/store.py"]},
+                      {"title": "Store roles", "owns": ["app/store.py", "app/roles.py"]},
+                      {"title": "Docs", "owns": ["docs/store.md"]}]}]}]}
+    ids = f.plan_and_approve_specs(plan)
+    for tid in ids:
+        f.until(lambda: f.task(tid)["status"] == "ready", "ready")
+    r = f.post(f"/tasks/{ids[1]}/assign")
+    assert r.status_code == 409 and r.json()["error"]["code"] == "TASK_HELD" and ids[0] in r.json()["error"]["message"]
+    import yaml
+    doc = yaml.safe_load((f.repo / ".moshpit/roadmap.yaml").read_text())
+    assert doc["milestones"][0]["items"][0]["tasks"][1]["owns"] == ["app/store.py", "app/roles.py"]

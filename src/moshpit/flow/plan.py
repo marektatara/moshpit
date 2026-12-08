@@ -52,6 +52,10 @@ def _check(plan: dict, roles: dict[str, str]) -> None:
                 if role not in roles or role in NOT_BUILDERS:
                     raise GateError(422, "UNKNOWN_ROLE", f"task '{t.get('title')}': role '{role}' is not a builder role "
                                     f"of this project (use one of {sorted(r for r in roles if r not in NOT_BUILDERS)})")
+                owns = t.get("owns")
+                if not isinstance(owns, list) or not owns or not all(isinstance(x, str) and x.strip() for x in owns):
+                    raise GateError(422, "BAD_PLAN", f"task '{t.get('title')}' of {iid}: owns must list the files or "
+                                    "folders the task creates or changes (like [app/store.py, tests/test_store.py])")
     if not n_items or n_items > MAX_ITEMS:
         raise GateError(422, "BAD_PLAN", f"the plan needs 1 to {MAX_ITEMS} items")
     for m in ms:
@@ -59,6 +63,53 @@ def _check(plan: dict, roles: dict[str, str]) -> None:
         _check_after(m.get("after"), seen_i, own, f"milestone {m['id']}")
         for it in m.get("items") or []:
             _check_after(it.get("after"), seen_i, {str(it["id"])}, f"item {it['id']}")
+    _check_owners(ms)
+
+
+def _norm(path: str) -> str:
+    return path.strip().strip("/").removeprefix("./")
+
+
+def overlaps(a: list[str], b: list[str]) -> list[str]:
+    """Paths two tasks both own: the same file, or one inside a folder the other owns."""
+    out = []
+    for x in map(_norm, a):
+        for y in map(_norm, b):
+            if x == y or y.startswith(x + "/") or x.startswith(y + "/"):
+                out.append(min(x, y, key=len))
+    return sorted(set(out))
+
+
+def _waits_for(ms: list[dict]) -> dict[str, set[str]]:
+    """Item -> every item it waits for, through its own and its milestone's after, followed to the end."""
+    direct = {str(it["id"]): set(it.get("after") or []) | set(m.get("after") or [])
+              for m in ms for it in m.get("items") or []}
+    out = {}
+    for i in direct:
+        seen, todo = set(), list(direct[i])
+        while todo:
+            x = todo.pop()
+            if x not in seen:
+                seen.add(x)
+                todo.extend(direct.get(x, ()))
+        out[i] = seen
+    return out
+
+
+def _check_owners(ms: list[dict]) -> None:
+    """L-41: tasks of different items that own the same files must be ordered with after. Tasks of one item that
+    share files run in plan order (moshpit holds the later ones)."""
+    waits = _waits_for(ms)
+    tasks_ = [(str(it["id"]), t) for m in ms for it in m.get("items") or [] for t in it["tasks"]]
+    for n, (ia, ta) in enumerate(tasks_):
+        for ib, tb in tasks_[n + 1:]:
+            if ia == ib or ia in waits[ib] or ib in waits[ia]:
+                continue
+            both = overlaps(ta.get("owns") or [], tb.get("owns") or [])
+            if both:
+                raise GateError(422, "OWNERS_CLASH", f"tasks '{ta['title']}' ({ia}) and '{tb['title']}' ({ib}) both own "
+                                f"{', '.join(both)}, and neither item waits for the other. Give one task the files, or "
+                                f"add after: [{ia}] to {ib} (foundation first)")
 
 
 def _check_after(after, items: set[str], own: set[str], where: str) -> None:
@@ -104,20 +155,25 @@ def write_plan(conn: sqlite3.Connection, bus, project: dict, plan: dict, *, agen
                              " approved_commit = NULL", (pid, it["id"], body))
                 specs_changed.append(it["id"])
             items.append({"id": it["id"], "title": it["title"].strip(), "spec": spec_rel,
-                          **({"after": it["after"]} if it.get("after") else {})})
+                          **({"after": it["after"]} if it.get("after") else {}),
+                          "tasks": [{"title": t["title"].strip(), "owns": [_norm(x) for x in t["owns"]]}
+                                    for t in it["tasks"]]})
             for t in it["tasks"]:
                 role = t.get("role") or DEFAULT_ROLE
                 title = t["title"].strip()
+                owns = json.dumps([_norm(x) for x in t["owns"]])
                 if conn.execute("SELECT 1 FROM task WHERE project_id = ? AND item_id = ? AND title = ?",
                                 (pid, it["id"], title)).fetchone():
+                    conn.execute("UPDATE task SET owns = ? WHERE project_id = ? AND item_id = ? AND title = ?",
+                                 (owns, pid, it["id"], title))
                     continue
                 tid = f"T-{db.next_id(conn, pid, 'task')}"
                 desc = (t.get("description") or "").strip() + f"\n\nSpec: .moshpit/{spec_rel}"
                 conn.execute(
                     "INSERT INTO task (project_id, id, uid, item_id, phase_id, title, description, role_id, branch,"
-                    " created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    " created_by, created_at, owns) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                     (pid, tid, db.new_uid(), it["id"], "build", title, desc.strip(), role,
-                     WorktreeManager.branch_for(tid), agent_id or actor_id, db.now()))
+                     WorktreeManager.branch_for(tid), agent_id or actor_id, db.now(), owns))
                 audit.record(conn, pid, "created task", "task", tid, {"title": title, "item": it["id"], "role": role},
                              actor_type=actor_type, actor_id=agent_id or actor_id)
                 tasks.apply_transition(conn, pid, tid, "spec", actor_type=actor_type, actor_id=agent_id or actor_id,
@@ -219,7 +275,16 @@ def item_hold(conn: sqlite3.Connection, pid: str, item_id: str | None) -> list[s
 
 
 def task_hold(conn: sqlite3.Connection, pid: str, task: dict) -> list[str]:
-    return item_hold(conn, pid, task.get("item_id"))
+    """Items to finish first, then earlier tasks of the same item that own some of the same files (L-41)."""
+    held = item_hold(conn, pid, task.get("item_id"))
+    mine = json.loads(task.get("owns") or "[]")
+    if not mine or not task.get("item_id"):
+        return held
+    rows = conn.execute("SELECT id, owns FROM task WHERE project_id = ? AND item_id = ? AND id != ?"
+                        " AND status NOT IN ('done', 'cancelled') AND rowid < (SELECT rowid FROM task"
+                        " WHERE project_id = ? AND id = ?) ORDER BY rowid",
+                        (pid, task["item_id"], task["id"], pid, task["id"])).fetchall()
+    return held + [r["id"] for r in rows if overlaps(mine, json.loads(r["owns"] or "[]"))]
 
 
 def set_after(conn: sqlite3.Connection, project: dict, kind: str, target: str, after: list[str], *, actor_id: str) -> dict:
