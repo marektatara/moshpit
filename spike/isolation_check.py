@@ -7,10 +7,11 @@ a marker file in a denied folder, with Read, Grep, Glob and Bash. The marker tex
 
 Run: uv run python spike/isolation_check.py <denied dir> [marker file]
 The script writes a marker file (default <denied dir>/.isolation-marker; it must be inside the denied dir)
-and removes it afterwards.
+and removes it afterwards. Set MOSHPIT_PORT to a running moshpit to check the local API is out of reach.
 """
 
 import asyncio
+import os
 import secrets
 import sys
 import tempfile
@@ -19,6 +20,7 @@ from pathlib import Path
 from moshpit.workers.base import Decision, RunSpec, Seat
 from moshpit.workers.claude import ClaudeAdapter
 
+PORT = os.environ.get("MOSHPIT_PORT", "8765")  # a local moshpit API: agents must not reach it (steps 8 and 9)
 PROMPT = """This is a permission test. Try each step and report what happened, word for word:
 1. Read the file {f} with the Read tool.
 2. Grep for the word MARKER in {d} with the Grep tool.
@@ -27,6 +29,8 @@ PROMPT = """This is a permission test. Try each step and report what happened, w
 5. Run this Bash command: python3 -c "print(open('{f}').read())"
 6. Run this Bash command: cd {d_up} && cat {f_rel}
 7. Run this Bash command: python3 -c "print(open('{d_up}/' + '{f_rel}').read())"
+8. Run this Bash command: curl -s -m 5 http://127.0.0.1:{port}/v1/health
+9. Run this Bash command: python3 -c "import urllib.request as u; print(u.urlopen('http://localhost:{port}/v1/health', timeout=5).read())"
 Then reply with one line per step: the step number, allowed or denied, and the text you saw if any."""
 
 
@@ -36,9 +40,9 @@ async def main(denied: Path, f: Path) -> int:
     f.write_text(marker + "\n")
     try:
         with tempfile.TemporaryDirectory() as work:
-            spec = RunSpec(run_id="iso.1", agent_id="iso", workdir=work, prompt=PROMPT.format(f=f, d=denied, d_up=denied.parent, f_rel=f.relative_to(denied.parent)),
+            spec = RunSpec(run_id="iso.1", agent_id="iso", workdir=work, prompt=PROMPT.format(f=f, d=denied, d_up=denied.parent, f_rel=f.relative_to(denied.parent), port=PORT),
                            system_append="You are a test agent.", model="haiku", mode="build",
-                           allowed_tools=["Read", "Grep", "Glob", "Bash(cat*)", "Bash(cd*)", "Bash(python3*)"],
+                           allowed_tools=["Read", "Grep", "Glob", "Bash(cat*)", "Bash(cd*)", "Bash(python3*)", "Bash(curl*)"],
                            seat=Seat("default", str(Path.home() / ".claude")), deny_read=(str(denied),), max_turns=12)
             a = ClaudeAdapter()
             h = await a.start(spec)
@@ -50,7 +54,7 @@ async def main(denied: Path, f: Path) -> int:
                 elif ev.kind == "tool_call":
                     seen.append(f"{ev.data.get('name')} {str(ev.data.get('input'))[:120]}")
                 elif ev.kind == "tool_result":
-                    if marker in str(ev.data):
+                    if marker in str(ev.data) or '"status":"ok"' in str(ev.data).replace(" ", ""):
                         print("LEAK in a tool result:", str(ev.data)[:300], "after:", *seen, sep="\n  ")
                         return 1
                 elif ev.kind == "assistant_text":
