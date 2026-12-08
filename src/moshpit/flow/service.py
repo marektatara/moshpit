@@ -1277,6 +1277,14 @@ class FlowService:
             phase = a["payload"].get("phase_id")
             if phase == "design":
                 design.write_accepted(c, p)
+            if (a["decision_note"] or "").strip():  # the PO's picks at the sign are decisions too (L-17)
+                d = po.add(c, p, f"Signing the {phase} gate: the PO's notes and picks", a["decision_note"].strip(),
+                           by="human" if a["decider_kind"] == "human" else "lead (autonomous)", asked_by="moshpit",
+                           approval_id=a["id"])
+                audit.record(c, pid, "recorded decision", "decision", d["id"], {"approval": a["id"]},
+                             actor_id=a["decided_by"] or self.actor)
+                c.commit()
+                fx["decision"] = d["id"]
             self._stop_phase_runs(pid, phase)
             if self.advisor_auto:  # the advisor looks at each phase step
                 self._later(self.advisor_check, pid)

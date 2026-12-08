@@ -476,3 +476,17 @@ def test_answered_question_becomes_a_decision_and_reaches_the_other_role(flow):
     f.until(lambda: any(r == "architect" and t.startswith("FYI") and "The team lead" in t
                         for r, t in f.script.calls), "FYI to the architect")
     assert not any(r == "analyst" and t.startswith("FYI") for r, t in f.script.calls)
+
+
+def test_sign_note_becomes_a_decision(flow):
+    """L-17: the PO's picks at the sign go to the decisions file, so the advisor and Build see them."""
+    from moshpit.flow import po
+    f = flow
+    scripted(f)
+    f.ok(f.post("/discovery/messages", {"text": "go"}), 202)
+    f.until(lambda: stage(f) == "ready", "ready")
+    a = f.ok(f.post("/discovery/sign"), 201)["approval"]
+    r = f.ok(f.decide(a["id"], note="Picks: 1. small second project. 2. accept the size (invented)."))
+    d = po.list_decisions(f.repo)[0]
+    assert r["effects"]["decision"] == d["id"] and "accept the size" in d["answer"]
+    assert d["question"].startswith("Signing the discovery gate")
