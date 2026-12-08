@@ -47,6 +47,9 @@ class FlowService:
         self._watch: asyncio.Task | None = None
         self._watch_q = None
         self._replans: dict[str, str] = {}  # project -> proposal id of the open replan
+        self.review_queue: list[tuple[str, str]] = []  # (project, task) waiting for a free reviewer (L-31)
+        self.review_poll_s = 5.0
+        self._review_drain: asyncio.Task | None = None
 
     # helpers ---------------------------------------------------------------------------------
 
@@ -810,7 +813,12 @@ class FlowService:
             await self._wait_run_end(pid, run_id)
             out = await self.run_checks(pid, tid, auto=True)
             if out["passed"]:
-                await self.start_review(pid, tid)
+                try:
+                    await self.start_review(pid, tid)
+                except GateError as e:
+                    if e.code != "AGENT_BUSY":
+                        raise
+                    self.queue_review(pid, tid)
         except GateError as e:
             with self.conn() as c:
                 audit.record(c, pid, "review step failed", "task", tid, {"code": e.code, "message": e.message},
@@ -864,6 +872,38 @@ class FlowService:
                 c.commit()
             return "builder_not_started"
         return "building"
+
+    def queue_review(self, pid: str, tid: str) -> None:
+        """Every reviewer is busy: the review waits in a first-in-first-out queue and starts when one is free (L-31)."""
+        if (pid, tid) not in self.review_queue:
+            self.review_queue.append((pid, tid))
+            with self.conn() as c:
+                audit.record(c, pid, "queued review", "task", tid, {"position": len(self.review_queue)},
+                             actor_type="moshpit", actor_id="moshpit")
+                c.commit()
+            publish(self.bus, pid, "review", task_id=tid, event="queued")
+        if not self._review_drain or self._review_drain.done():
+            self._review_drain = asyncio.create_task(self._drain_reviews())
+            self.background.add(self._review_drain)
+            self._review_drain.add_done_callback(self.background.discard)
+
+    async def _drain_reviews(self) -> None:
+        while self.review_queue:
+            for pid, tid in list(self.review_queue):
+                try:
+                    await self.start_review(pid, tid)
+                except GateError as e:
+                    if e.code == "AGENT_BUSY":
+                        continue  # this project's reviewers are busy; a later entry may be another project's
+                    with self.conn() as c:  # no longer in review, or another error: it leaves the queue
+                        audit.record(c, pid, "dropped queued review", "task", tid, {"code": e.code},
+                                     actor_type="moshpit", actor_id="moshpit")
+                        c.commit()
+                except Exception:  # noqa: BLE001 - keep the queue alive; the entry is retried
+                    continue
+                self.review_queue.remove((pid, tid))
+            if self.review_queue:
+                await asyncio.sleep(self.review_poll_s)
 
     async def start_review(self, pid: str, tid: str) -> dict:
         """Start the reviewer agent on the task branch (it reads the diff and may run tests)."""
