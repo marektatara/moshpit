@@ -493,3 +493,18 @@ def test_sign_note_becomes_a_decision(flow):
     d = po.list_decisions(f.repo)[0]
     assert r["effects"]["decision"] == d["id"] and "accept the size" in d["answer"]
     assert d["question"].startswith("Signing the discovery gate")
+
+
+def test_next_shows_a_blocked_agent_first(flow):
+    """L-23: an agent stopped on a tool gate comes before every other card, with how long it waits."""
+    from moshpit.gates import approvals
+    f = flow
+    flow_svc = f.c.app.state.flow
+    with flow_svc.conn() as c:
+        approvals.raise_gate(c, f.c.app.state.bus, "demo", "spec", "Approve spec R-1: a task", payload={})
+        approvals.raise_gate(c, f.c.app.state.bus, "demo", "risky", "Allow Bash(make thing)", agent_id="A-04",
+                             payload={"tool": "Bash", "input": {"command": "make thing"}})
+        c.commit()
+    a = next_of(f)["action"]
+    assert a["kind"] == "unblock" and a["title"] == "Planner is waiting for you" and a["count"] == 1
+    assert "Allow Bash(make thing)" in a["detail"] and "Waiting 0 min" in a["detail"]

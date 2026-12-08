@@ -39,6 +39,7 @@ class RunTools(Protocol):
     async def review_report(self, verdict: str, summary: str, findings: list[dict]) -> str: ...
     async def source_save(self, source_id: str, title: str, content: str) -> str: ...
     async def source_failed(self, source_id: str, reason: str) -> str: ...
+    async def html_text(self, path: str) -> str: ...
 
 
 def _text(text: str, is_error: bool = False) -> dict[str, Any]:
@@ -56,13 +57,13 @@ ROLE_TOOLS = {"analyst": ["brief_update", "discovery_ready", "challenge_write"],
               "fetcher": ["source_save", "source_failed"], "advisor": ["propose", "advisor_report"]}
 LEAD_TOOLS = ["decide", "escalate", "propose_role", "verdict_write", "answer", "brief_amend", "replan", "proposal_applied"]
 NO_PO = ("fetcher",)  # roles that never ask the PO
-ALL_NAMES = ["status", "ask", "ask_po", "handoff", "done", *LEAD_TOOLS, "brief_update", "architecture_update", "estimate_write",
+ALL_NAMES = ["status", "ask", "ask_po", "handoff", "done", "html_text", *LEAD_TOOLS, "brief_update", "architecture_update", "estimate_write",
              "discovery_ready", "challenge_write", "feasibility_write", "design_write", "plan_write", "review_report",
              "source_save", "source_failed", "propose", "advisor_report", "task_cancel"]
 
 
 def tool_names(lead: bool, role_id: str | None = None) -> list[str]:
-    names = ["status", "ask"] + ([] if role_id in NO_PO else ["ask_po"]) + ["handoff", "done"] + (LEAD_TOOLS if lead else [])
+    names = ["status", "ask"] + ([] if role_id in NO_PO else ["ask_po"]) + ["handoff", "done", "html_text"] + (LEAD_TOOLS if lead else [])
     return [f"moshpit_{n}" for n in names + ROLE_TOOLS.get(role_id or "", [])]
 
 
@@ -124,7 +125,14 @@ def build_tools(tools: RunTools, lead: bool = False, role_id: str | None = None)
         return await guarded(tools.ask_po, args["question"], args.get("context") or "", args.get("options") or [],
                              args.get("recommendation"), bool(args.get("blocking")))
 
-    all_tools = [status, ask, handoff, done] + ([] if role_id in NO_PO else [ask_po])
+    @tool("moshpit_html_text",
+          "Read an .html file inside your workdir as plain text (tags, scripts and styles removed). Read only. "
+          "Use it instead of sed or grep on HTML mockups.",
+          {"path": str})
+    async def html_text(args):
+        return await guarded(tools.html_text, args["path"])
+
+    all_tools = [status, ask, handoff, done, html_text] + ([] if role_id in NO_PO else [ask_po])
 
     if lead:
         @tool("moshpit_decide", "Lead only: decide an open approval. decision is approve or reject.",

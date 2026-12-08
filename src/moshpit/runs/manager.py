@@ -35,6 +35,7 @@ from moshpit.workers.base import (
     WorkerEvent,
 )
 from moshpit.workers.mcp import build_server
+from moshpit.workers.readonly import html_to_text
 
 HANDOFF_PROMPT = (
     "Your context is getting full. Write a handoff note for a fresh session of you and save it "
@@ -56,6 +57,7 @@ RESUME_PROMPT = "The rate limit has reset. Continue where you left off."
 IDLE_PROMPT = ("You ended your turn without calling moshpit_done. If the task is finished, call moshpit_done "
                "now. If you are blocked, call moshpit_ask with your question. Do not stop without one of them.")
 HANDOFF_MAX_WORDS = 1500
+HTML_TEXT_MAX = 2_000_000  # bytes read by moshpit_html_text
 RULES_FOOTER = (
     "\n\nYou work as a moshpit agent. Use moshpit_status for short progress notes, moshpit_ask when "
     "you need a decision, and call moshpit_done with a summary when the task is finished."
@@ -1192,6 +1194,20 @@ class _Tools:
         a = self._flow().propose(self.lv.project_id, self.lv.agent_id, self.lv.run_id, kind, title, why, effect_goal,
                                  effect_cost, effect_risk, changes, confidence)
         return f"Recorded as {a['id']} for the PO. You change nothing yourself."
+
+    async def html_text(self, path: str) -> str:
+        """L-23: read an HTML file of the run's own workdir as text, so agents need no sed for mockups."""
+        root = Path(self.lv.spec.workdir).resolve()
+        f = (root / path).resolve()
+        if not f.is_relative_to(root):
+            raise PermissionError("the file must be inside your workdir")
+        if f.suffix.lower() not in (".html", ".htm"):
+            raise ValueError("only .html or .htm files")
+        if not f.is_file():
+            raise FileNotFoundError(f"no file {path}")
+        if f.stat().st_size > HTML_TEXT_MAX:
+            raise ValueError(f"the file is larger than {HTML_TEXT_MAX // 1000} kB")
+        return html_to_text(f.read_text(errors="replace")) or "(no visible text)"
 
     async def advisor_report(self, read: dict, checklist: dict, summary: str) -> str:
         if self.lv.role_id != "advisor":

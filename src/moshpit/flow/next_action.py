@@ -5,11 +5,24 @@ Pure reading of the database (and the run queue when a RunManager is given). Fir
 
 import json
 import sqlite3
+import time
+from datetime import datetime
 
 from moshpit.flow import design, discovery
 
 FUN = {"discovery": "Soundcheck", "design": "Album art", "build": "The tour"}
 WORKING = ("starting", "running")
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _ts(iso: str | None) -> float:
+    try:
+        return datetime.fromisoformat(iso).timestamp() if iso else _now()
+    except ValueError:
+        return _now()
 
 
 def _phase_status(db_status: str) -> str:
@@ -65,6 +78,17 @@ def compute(conn: sqlite3.Connection, project_id: str, mgr=None) -> dict:
         return a, waiting_on
 
     def pick():
+        # An agent stopped mid-work on a tool or stuck gate comes first: a planner once waited 55 minutes on a
+        # read command while the card said "check 22 passes" (L-23).
+        blocking = [a for a in open_ap if a["gate"] == "risky" or (a["gate"] == "stuck" and not a["payload"].get("question"))]
+        if blocking:
+            a = blocking[0]
+            who = role_of.get(a["agent_id"]) or "An agent"
+            mins = max(0, int((_now() - _ts(a["created_at"])) // 60))
+            return act("unblock", f"{who.capitalize()} is waiting for you",
+                       f"{a['title']}. Waiting {mins} min." + (f" {len(blocking) - 1} more agent gate(s) open."
+                                                               if len(blocking) > 1 else ""),
+                       "approvals", "Decide", len(blocking))
         gates = [a for a in open_ap if a["gate"] == "phase"]
         if gates:
             g = gates[0]

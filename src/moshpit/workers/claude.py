@@ -35,6 +35,7 @@ from claude_agent_sdk import (
 from moshpit.db import now
 from moshpit.workers.mcp import ALL_NAMES
 from moshpit.workers import connectors
+from moshpit.workers.readonly import read_only_bash
 from moshpit.workers.base import (
     AuthStatus,
     Capabilities,
@@ -522,6 +523,8 @@ class ClaudeAdapter:
         if tool.startswith("mcp__moshpit__") or tool in sess.always_allow \
                 or tool_allowed(sess.spec.allowed_tools, tool, tool_input):
             return PermissionResultAllow()
+        if tool == "Bash" and read_only_bash(str(tool_input.get("command") or "")):
+            return PermissionResultAllow()  # plain reads; the deny-read hook and the sandbox hold the paths (L-23)
         if tool == "AskUserQuestion":
             kind, data = "question", {"questions": _questions(tool_input)}
         else:  # includes ExitPlanMode: the orchestrator maps it to the spec gate
