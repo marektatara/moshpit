@@ -607,11 +607,11 @@ def test_merge_conflict_moves_task_to_stuck(manual):
     f.until(lambda: f.run_idle("A-05.1") and "A-05.1" not in [k[1] for k in f.c.app.state.runs.live], "builder 1 ended")
     f.ok(f.post(f"/tasks/{ids[1]}/assign"), 201)
     f.wait_task(ids[1], "review")
-    merged = []
-    for tid in ids:
+    gates = []
+    for tid in ids:  # both gates open before either merges: the clash shows only at merge time
         f.ok(f.post(f"/tasks/{tid}/checks/run"))
-        a = f.ok(f.post(f"/tasks/{tid}/merge-request"), 201)["approval"]
-        merged.append(f.decide(a["id"]))
+        gates.append(f.ok(f.post(f"/tasks/{tid}/merge-request"), 201)["approval"])
+    merged = [f.decide(a["id"]) for a in gates]
     assert merged[0].json()["effects"]["merge"]["outcome"] == "merged"
     fx = merged[1].json()["effects"]["merge"]
     assert fx == {"outcome": "conflict", "files": ["add.py"]}
@@ -782,3 +782,36 @@ def test_a_review_waits_for_a_busy_reviewer_and_starts_when_it_is_free(build_flo
     free.set()
     f.until(lambda: f.get(f"/tasks/{tid}/checks").json()["reviews"], "review after the reviewer is free")
     assert seen and flow.review_queue == []
+
+
+def test_merge_request_checks_the_branch_merged_with_the_current_main(manual):
+    """L-41: a branch that clashes with what main got since it started never reaches the merge gate."""
+    f = manual
+    plan = {"milestones": [{"id": "M1", "name": "Core", "items": [
+        {"id": "R-1", "title": "Add", "spec": "1. add works.", "tasks": [{"title": "Add one"}, {"title": "Add two"}]}]}]}
+    versions = iter([GOOD_ADD, GOOD_ADD.replace("a + b", "b + a")])
+
+    async def backend(client, text, tools):
+        from tests.flow_env import commit_in
+        commit_in(client.options.cwd, {"add.py": next(versions)}, "add")
+        await tools.done("ok", [])
+
+    f.script.on["backend-dev"] = backend
+    ids = f.plan_and_approve_specs(plan)
+    for tid in ids:
+        f.until(lambda: f.task(tid)["status"] == "ready", "ready")
+    f.ok(f.post(f"/tasks/{ids[0]}/assign"), 201)
+    f.wait_task(ids[0], "review")
+    f.until(lambda: f.run_idle("A-05.1") and "A-05.1" not in [k[1] for k in f.c.app.state.runs.live], "builder 1 ended")
+    f.ok(f.post(f"/tasks/{ids[1]}/assign"), 201)
+    f.wait_task(ids[1], "review")
+    f.ok(f.post(f"/tasks/{ids[0]}/checks/run"))
+    a = f.ok(f.post(f"/tasks/{ids[0]}/merge-request"), 201)["approval"]
+    assert a["payload"]["merged_with_main"] == "tests pass"
+    f.ok(f.decide(a["id"]))
+    f.ok(f.post(f"/tasks/{ids[1]}/checks/run"))
+    r = f.post(f"/tasks/{ids[1]}/merge-request")
+    assert r.status_code == 409 and r.json()["error"]["code"] == "MERGE_CHECK"
+    assert "conflicts with the current main in add.py" in r.json()["error"]["message"]
+    assert not [g for g in f.approvals("merge")] and f.task(ids[1])["status"] == "review"
+    assert "_merge-" not in f.git("worktree", "list")

@@ -58,6 +58,40 @@ def run_checks(conn, bus, project: dict, task: dict, data_dir: Path, *, timeout:
     return out
 
 
+def merged_with_main(project: dict, task: dict, *, timeout: int = TIMEOUT_S) -> dict:
+    """L-41: merge the task branch into the current main in a scratch worktree and run the tests there.
+    Each branch can pass alone and still clash with what main got since it started. Blocking: call it from a thread.
+    The scratch worktree sits next to the task worktrees, so a relative test command works the same."""
+    repo, main, branch = project["repo_path"], project["main_branch"], task["branch"]
+    wt = Path(task["worktree_path"]).parent / f"_merge-{task['id']}"
+
+    def git(*args, cwd=None):
+        return subprocess.run(["git", "-C", str(cwd or repo), *args], capture_output=True, text=True)
+
+    git("worktree", "remove", "--force", str(wt))
+    r = git("worktree", "add", "--detach", str(wt), main)
+    if r.returncode != 0:
+        return {"ok": False, "reason": "error", "log_tail": (r.stdout + r.stderr)[-LOG_TAIL:]}
+    try:
+        r = git("-c", "user.name=moshpit", "-c", "user.email=moshpit@localhost", "merge", "--no-ff", "--no-edit",
+                branch, cwd=wt)
+        if r.returncode != 0:
+            files = git("diff", "--name-only", "--diff-filter=U", cwd=wt).stdout.split()
+            git("merge", "--abort", cwd=wt)
+            return {"ok": False, "reason": "conflict", "files": files, "log_tail": (r.stdout + r.stderr)[-LOG_TAIL:]}
+        if not project.get("test_command"):
+            return {"ok": True, "reason": "merged"}
+        try:
+            t = subprocess.run(project["test_command"], shell=True, cwd=wt, capture_output=True, text=True,
+                               timeout=timeout)
+            ok, text = t.returncode == 0, t.stdout + t.stderr
+        except subprocess.TimeoutExpired:
+            ok, text = False, f"timed out after {timeout}s"
+        return {"ok": ok, "reason": "tests_pass" if ok else "tests_fail", "log_tail": text[-LOG_TAIL:]}
+    finally:
+        git("worktree", "remove", "--force", str(wt))
+
+
 def latest(conn, pid: str, task_id: str) -> dict[str, dict]:
     """Newest result per kind."""
     out: dict[str, dict] = {}

@@ -16,7 +16,7 @@ import anyio
 
 from moshpit import audit, db
 from moshpit.events import append_run_event
-from moshpit.flow import advisor, checks, deps, design, discovery, hygiene, merge, plan, po, sources
+from moshpit.flow import advisor, checks, codemap, deps, design, discovery, hygiene, merge, plan, po, sources
 from moshpit.flow.discovery import publish
 from moshpit.flow.gitio import commit_paths, git
 from moshpit.digest import lead_prompt
@@ -27,6 +27,15 @@ from moshpit.workers import connectors
 
 MAX_TEST_FAILURES = 3
 DEFAULT_ROLE = plan.DEFAULT_ROLE
+
+
+def merge_check_message(m: dict, main: str) -> str:
+    if m["reason"] == "conflict":
+        return (f"the branch conflicts with the current {main} in {', '.join(m.get('files') or []) or 'some files'}. "
+                f"Rebase on {main} and fit your change into what is already there.")
+    if m["reason"] == "tests_fail":
+        return f"the tests fail when the branch is merged with the current {main}. Rebase on {main} and fix them."
+    return f"the merge check with {main} could not run"
 
 
 class FlowService:
@@ -916,13 +925,17 @@ class FlowService:
             summary = ", ".join(f"{k}: {v['outcome']}" for k, v in res.items()) or "no check results"
             spec = f"Spec: .moshpit/specs/{t['item_id']}.md\n" if t["item_id"] else ""
             builder = t["agent_id"]
+        main_map = codemap.code_map(p["repo_path"], p["main_branch"])
         prompt = (f"Review task {tid}: {t['title']}\nBranch {t['branch']} against {p['main_branch']}. "
                   f"See the diff with `git diff {p['main_branch']}...{t['branch']}`.\n{spec}Checks: {summary}.\n\n"
                   "Check the diff against the spec and the rules. Always also check, as blocking findings: AI "
                   f"attribution in commit messages (`git log {p['main_branch']}..{t['branch']}`: Co-Authored-By, "
                   "\"Generated with\"), committed build output (__pycache__, .pyc, .venv, caches), absolute home paths "
                   "or real names in committed files, and new or changed dependency files (pyproject.toml, lockfiles, "
-                  "package.json). Report with moshpit_review_report: verdict approve or changes, and findings "
+                  "package.json). Also blocking: code that repeats what main already has (a second store, queue, "
+                  "runner or the same function under a new name) instead of using or extending it, and new files that "
+                  "clash with existing module names. What main has now (files, and public names of Python files):\n"
+                  f"{main_map}\n\nReport with moshpit_review_report: verdict approve or changes, and findings "
                   "(blocking or advisory, with file and line).")
         try:
             run = await self.get_mgr().start_run(pid, reviewer, tid, prompt, actor_id="moshpit")
@@ -985,7 +998,16 @@ class FlowService:
             audit.record(c, pid, "merge hygiene failed", "task", tid, found, actor_type="moshpit", actor_id="moshpit")
             c.commit()
             raise GateError(409, "MERGE_HYGIENE", f"task {tid}: {hygiene.message(found)}")
-        payload = {"branch": t["branch"], "reviewed": bool(rev),
+        if t.get("worktree_path") and Path(t["worktree_path"]).is_dir():
+            merged = checks.merged_with_main(p, t, timeout=self.check_timeout)
+            if not merged["ok"]:  # L-41: a clash with the current main never reaches a human
+                audit.record(c, pid, "merge check failed", "task", tid,
+                             {k: v for k, v in merged.items() if k != "log_tail"}, actor_type="moshpit",
+                             actor_id="moshpit")
+                c.commit()
+                raise GateError(409, "MERGE_CHECK", f"task {tid}: {merge_check_message(merged, p['main_branch'])}\n"
+                                + merged.get("log_tail", "")[-800:])
+        payload = {"branch": t["branch"], "reviewed": bool(rev), "merged_with_main": "tests pass",
                    "results": {k: v["outcome"] for k, v in checks.latest(c, pid, tid).items()}}
         if found["dependency_files"]:  # D-29: a dependency change is always the human's call
             payload["dependency_files"] = found["dependency_files"]
