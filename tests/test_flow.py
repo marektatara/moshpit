@@ -955,3 +955,25 @@ def test_home_lists_tasks_stalled_while_no_agent_works(build_flow, monkeypatch):
     assert st[0]["minutes"] >= 15
     f.ok(f.post(f"/tasks/{tid}/merge-request"), 201)
     assert f.get("/next").json()["stalled"] == []                        # a gate now waits for the human
+
+
+def test_a_finding_keeps_its_text_under_another_key(build_flow):
+    """L-50: reviewers wrote the finding under message or summary; the text was lost. A finding with no text is
+    refused."""
+    f = build_flow
+    refused = []
+
+    async def reviewer(client, text, tools):
+        try:
+            await tools.review_report("approve", "ok", [{"severity": "advisory", "file": "add.py"}])
+        except ValueError as e:
+            refused.append(str(e))
+        await tools.review_report("approve", "ok", [{"severity": "advisory", "file": "add.py", "line": 1,
+                                                     "message": "add a docstring"},
+                                                    {"severity": "advisory", "summary": "name the args"}])
+
+    f.script.on["reviewer"] = reviewer
+    tid = build_one(f)[0]
+    rev = f.until(lambda: f.get(f"/tasks/{tid}/checks").json()["reviews"], "review")
+    assert [x["text"] for x in rev[-1]["findings"]] == ["add a docstring", "name the args"]
+    assert len(rev) == 1 and "needs text" in refused[0]

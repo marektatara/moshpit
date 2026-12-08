@@ -329,7 +329,10 @@ def build_tools(tools: RunTools, lead: bool = False, role_id: str | None = None)
               "{severity (blocking or advisory), file, line, text}. Any blocking finding means verdict changes.",
               {"type": "object", "properties": {
                   "verdict": {"type": "string"}, "summary": {"type": "string"},
-                  "findings": {"type": "array", "items": {"type": "object"}}}, "required": ["verdict", "summary"]})
+                  "findings": {"type": "array", "items": {"type": "object", "properties": {
+                      "severity": {"type": "string", "enum": ["blocking", "advisory"]}, "file": {"type": "string"},
+                      "line": {"type": "integer"}, "text": {"type": "string"}},
+                      "required": ["severity", "text"]}}}, "required": ["verdict", "summary"]})
         async def review_report(args):
             return await guarded(tools.review_report, args["verdict"], args["summary"], args.get("findings") or [])
 

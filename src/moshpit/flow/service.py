@@ -969,7 +969,11 @@ class FlowService:
             sev = f.get("severity", "advisory")
             if sev not in ("blocking", "advisory"):
                 raise ValueError("severity must be blocking or advisory")
-            clean.append({"severity": sev, "file": f.get("file"), "line": f.get("line"), "text": str(f.get("text", ""))})
+            # L-50: reviewers also name the text message, summary or description; keep it under any of them
+            text = next((f[k] for k in ("text", "message", "summary", "description", "note") if f.get(k)), "")
+            if not str(text).strip():
+                raise ValueError("each finding needs text: say what is wrong and why")
+            clean.append({"severity": sev, "file": f.get("file"), "line": f.get("line"), "text": str(text)})
         if verdict == "approve" and any(f["severity"] == "blocking" for f in clean):
             raise ValueError("a review with blocking findings must have verdict changes")
         with self.conn() as c:
