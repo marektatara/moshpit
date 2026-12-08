@@ -58,6 +58,7 @@ class FlowService:
         self._replans: dict[str, str] = {}  # project -> proposal id of the open replan
         self.review_queue: list[tuple[str, str]] = []  # (project, task) waiting for a free reviewer (L-31)
         self.review_poll_s = 5.0
+        self.auto_merge_request = True  # L-47: an approving review asks for the merge gate by itself
         self._review_drain: asyncio.Task | None = None
 
     # helpers ---------------------------------------------------------------------------------
@@ -983,7 +984,31 @@ class FlowService:
                 f"- [{f['severity']}] {f['file'] or ''}{':' + str(f['line']) if f['line'] else ''} {f['text']}" for f in clean)
             self._spawn(self._send_back(pid, tid, text))
             return "ok. The task goes back to the builder."
+        if self.auto_merge_request:
+            self._spawn(self._auto_merge_request(pid, tid))
         return "ok. The task waits for the merge gate."
+
+    async def _auto_merge_request(self, pid: str, tid: str) -> None:
+        """L-47: after an approving review, ask for the merge gate without waiting for a person. The merge check and
+        the human merge gate still hold: a clash with main or a hygiene blocker goes back to the builder."""
+        def work():
+            with self.conn() as c:
+                if c.execute("SELECT 1 FROM approval WHERE project_id = ? AND task_id = ? AND gate = 'merge' AND "
+                             "status = 'open'", (pid, tid)).fetchone():
+                    return None
+                return self.request_merge(c, pid, tid)
+        try:
+            await asyncio.to_thread(work)
+        except GateError as e:
+            if e.code in ("MERGE_CHECK", "MERGE_HYGIENE"):
+                await self._send_back(pid, tid, f"The review approved the task, but the merge request failed "
+                                      f"({e.code}):\n\n{e.message}\n\nRebase on main or fix it, rerun the tests, and "
+                                      "call moshpit_done again.")
+                return
+            with self.conn() as c:
+                audit.record(c, pid, "auto merge request failed", "task", tid, {"code": e.code, "error": e.message},
+                             actor_type="moshpit", actor_id="moshpit")
+                c.commit()
 
     def review_of(self, c, pid: str, tid: str) -> list[dict]:
         return [dict(r) | {"findings": json.loads(r["findings"])} for r in c.execute(

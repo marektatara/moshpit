@@ -880,3 +880,78 @@ def test_the_reviewer_judges_only_the_task_part_of_a_shared_spec(build_flow):
     assert "This task's scope: Covers 1." in seen[0]
     assert "Document add()" in seen[0] and "Covers 2." in seen[0] and "do not ask this task for their criteria" in seen[0]
     assert tid in seen[0]
+
+
+def test_an_approving_review_requests_the_merge_by_itself(build_flow):
+    """L-47: after an approving review the merge gate opens without a person asking; the human still decides."""
+    f = build_flow
+    f.c.app.state.flow.auto_merge_request = True
+
+    async def reviewer(client, text, tools):
+        await tools.review_report("approve", "ok", [])
+
+    f.script.on["reviewer"] = reviewer
+    tid = build_one(f)[0]
+    gate = f.until(lambda: next((a for a in f.approvals("merge") if a["task_id"] == tid), None), "merge gate")
+    assert gate["status"] == "open" and gate["payload"]["merged_with_main"] == "tests pass"
+    assert f.task(tid)["status"] == "review" and not (f.repo / "add.py").exists()   # nothing merged without the human
+
+
+def test_an_approved_task_that_clashes_with_main_goes_back_to_the_builder(manual):
+    """L-47: the auto merge request keeps the merge check; a clash goes back to the builder, no gate opens."""
+    f = manual
+    f.c.app.state.flow.auto_merge_request = True
+    plan = {"milestones": [{"id": "M1", "name": "Core", "items": [
+        {"id": "R-1", "title": "Add", "spec": "1. add works.", "tasks": [{"title": "Add one", "owns": ["add_one.py"]},
+                                                                         {"title": "Add two", "owns": ["add_two.py"]}]}]}]}
+    versions = iter([GOOD_ADD, GOOD_ADD.replace("a + b", "b + a"), GOOD_ADD.replace("a + b", "b + a")])
+
+    async def backend(client, text, tools):
+        from tests.flow_env import commit_in
+        commit_in(client.options.cwd, {"add.py": next(versions)}, "add")
+        await tools.done("ok", [])
+
+    async def reviewer(client, text, tools):
+        await tools.review_report("approve", "ok", [])
+
+    f.script.on["backend-dev"] = backend
+    f.script.on["reviewer"] = reviewer
+    ids = f.plan_and_approve_specs(plan)
+    for tid in ids:
+        f.until(lambda: f.task(tid)["status"] == "ready", "ready")
+    f.ok(f.post(f"/tasks/{ids[0]}/assign"), 201)
+    f.wait_task(ids[0], "review")
+    f.until(lambda: f.run_idle("A-05.1") and "A-05.1" not in [k[1] for k in f.c.app.state.runs.live], "builder 1 ended")
+    f.ok(f.post(f"/tasks/{ids[1]}/assign"), 201)
+    f.wait_task(ids[1], "review")
+    f.until(lambda: "A-05.2" not in [k[1] for k in f.c.app.state.runs.live], "builder 2 ended")
+    f.ok(f.post(f"/tasks/{ids[0]}/checks/run"))
+    a = f.ok(f.post(f"/tasks/{ids[0]}/merge-request"), 201)["approval"]
+    f.ok(f.decide(a["id"]))
+    f.ok(f.post(f"/tasks/{ids[1]}/checks/run"))
+    f.ok(f.post(f"/tasks/{ids[1]}/review/start"), 201)
+    f.until(lambda: f.task(ids[1])["status"] == "building" or
+            any(a["task_id"] == ids[1] for a in f.approvals("merge")), "sent back")
+    assert f.task(ids[1])["status"] == "building"
+    assert not [g for g in f.approvals("merge") if g["task_id"] == ids[1]]
+
+
+def test_home_lists_tasks_stalled_while_no_agent_works(build_flow, monkeypatch):
+    """L-47: an approved task nobody moves for over 15 min shows in the stalled list; a gate or a busy crew hides it."""
+    from moshpit.flow import next_action
+    f = build_flow
+
+    async def reviewer(client, text, tools):
+        await tools.review_report("approve", "ok", [])
+
+    f.script.on["reviewer"] = reviewer
+    tid = build_one(f)[0]
+    f.until(lambda: f.get(f"/tasks/{tid}/checks").json()["reviews"], "review")
+    assert f.get("/next").json()["stalled"] == []                        # changed just now
+    real = next_action._now
+    monkeypatch.setattr(next_action, "_now", lambda: real() + 16 * 60)
+    st = f.until(lambda: f.get("/next").json()["stalled"], "stalled once no agent works")
+    assert [(x["id"], x["hint"]) for x in st] == [(tid, "approved, but no merge was requested")]
+    assert st[0]["minutes"] >= 15
+    f.ok(f.post(f"/tasks/{tid}/merge-request"), 201)
+    assert f.get("/next").json()["stalled"] == []                        # a gate now waits for the human

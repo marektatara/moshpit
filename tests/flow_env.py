@@ -237,7 +237,7 @@ async def _designer_script(client, text, tools):
         await tools.design_write("home", MOCKUP, "Home")
 
 
-def make_api(tmp_path, repo, monkeypatch, *, eval_command=None, auto_review=True, **flow_kw):
+def make_api(tmp_path, repo, monkeypatch, *, eval_command=None, auto_review=True, auto_merge_request=False, **flow_kw):
     """Returns (TestClient context manager, Flow). Use `with` on the first."""
     monkeypatch.setattr(manager_mod, "build_server",
                         lambda tools, lead=False, role_id=None: {"type": "sdk", "name": "moshpit", "tools": tools})
@@ -247,6 +247,7 @@ def make_api(tmp_path, repo, monkeypatch, *, eval_command=None, auto_review=True
     app.state.runs = RunManager(app.state.db_path, app.state.bus, OkAdapter(sdk), EngineGate(app.state.db_path, app.state.bus),
                                 tmp_path / "data", auth_check=False, idle_nudge=False)
     app.state.flow.auto_review = auto_review
+    app.state.flow.auto_merge_request = auto_merge_request  # L-47: tests ask for the merge themselves
     app.state.flow.feasibility_delay_s = 0.05
     app.state.flow.advisor_auto = False  # tests that need the advisor triggers turn them on
     for k, v in flow_kw.items():

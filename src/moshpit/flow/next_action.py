@@ -12,6 +12,7 @@ from moshpit.flow import design, discovery, plan
 
 FUN = {"discovery": "Soundcheck", "design": "Album art", "build": "The tour"}
 WORKING = ("starting", "running")
+STALL_S = 15 * 60  # L-47: a task with no change for this long while no agent works is listed as stalled
 
 
 def _now() -> float:
@@ -47,6 +48,37 @@ def _progress(c: sqlite3.Connection, project: dict, phase: str) -> dict:
     tasks = [r["status"] for r in c.execute("SELECT status FROM task WHERE project_id = ? AND status != 'cancelled'", (pid,))]
     done = tasks.count("done")
     return {"done": done, "total": len(tasks), "label": f"{done} of {len(tasks)} tasks"}
+
+
+def stalled(c: sqlite3.Connection, pid: str, busy: int) -> list[dict]:
+    """L-47: tasks in building, review or stuck with no change for STALL_S while no agent works and no gate waits for
+    them. Two approved tasks once waited 35 minutes for a merge request that nobody made, and nothing showed it."""
+    if busy:
+        return []
+    gated = {r[0] for r in c.execute("SELECT task_id FROM approval WHERE project_id = ? AND status = 'open' AND "
+                                     "task_id IS NOT NULL", (pid,))}
+    out = []
+    for t in c.execute("SELECT id, title, status, created_at FROM task WHERE project_id = ? AND status IN "
+                       "('building', 'review', 'stuck') ORDER BY rowid", (pid,)):
+        if t["id"] in gated:
+            continue
+        last = c.execute("SELECT MAX(created_at) FROM audit_event WHERE project_id = ? AND object_type = 'task' AND "
+                         "object_id = ?", (pid, t["id"])).fetchone()[0] or t["created_at"]
+        idle_s = _now() - _ts(last)
+        if idle_s <= STALL_S:
+            continue
+        if t["status"] == "review":
+            rev = c.execute("SELECT verdict FROM review WHERE project_id = ? AND task_id = ? ORDER BY rowid DESC LIMIT 1",
+                            (pid, t["id"])).fetchone()
+            hint = ("approved, but no merge was requested" if rev and rev["verdict"] == "approve"
+                    else "no review is running" if not rev else "review asked for changes, nobody is fixing them")
+        elif t["status"] == "building":
+            hint = "no builder is running"
+        else:
+            hint = "stuck"
+        out.append({"id": t["id"], "title": t["title"], "status": t["status"], "minutes": int(idle_s // 60),
+                    "hint": hint})
+    return out
 
 
 def _plural(n: int, one: str, many: str) -> str:
@@ -141,4 +173,5 @@ def compute(conn: sqlite3.Connection, project_id: str, mgr=None) -> dict:
                    "home", "Open")
 
     action, waiting_on = pick()
-    return {"phase": phase, "phases": phases, "progress": progress, "action": action, "waiting_on": waiting_on}
+    return {"phase": phase, "phases": phases, "progress": progress, "action": action, "waiting_on": waiting_on,
+            "stalled": stalled(conn, pid, busy)}

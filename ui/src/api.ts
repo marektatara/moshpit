@@ -64,8 +64,10 @@ export interface Progress { done: number; total: number; label?: string }
 export interface NextAction {
   kind: string; title: string; detail?: string; screen: string; count?: number; primary: string
 }
+export interface StalledTask { id: string; title: string; status: string; minutes: number; hint: string }
 export interface Next {
   phase: string; phases: PhaseInfo[]; progress: Progress; action: NextAction; waiting_on?: string
+  stalled?: StalledTask[]
 }
 export interface OverviewProject {
   id: string; name: string; phase: string; phases: PhaseInfo[]; progress: Progress

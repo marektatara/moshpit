@@ -126,6 +126,18 @@ export default function ProjectHome() {
           <button className="btn btn-go btn-big" onClick={() => nav(screenPath(pid, act.screen))}>{act.primary}<Icon name="chevron" /></button>
         </section>
       )}
+      {next?.stalled && next.stalled.length > 0 && (
+        <section className="card" aria-label="Stalled" style={{ marginTop: 14 }}>
+          <div className="eyebrow"><Icon name="alert" />Stalled: no change for over 15 min, no agent working</div>
+          <div className="stack">{next.stalled.map((s) => (
+            <div key={s.id} className="row">
+              <strong>{s.id}</strong><span className="plain">{s.title}</span><span className="grow" />
+              <span className="plain">{s.status}, {s.hint}, {s.minutes} min</span>
+            </div>))}
+          </div>
+          <Link to={`/p/${pid}/audit`} className="btn btn-line btn-sm">Open the log<Icon name="chevron" /></Link>
+        </section>
+      )}
       {!act && !nextQ.loading && (
         <Empty icon="disc" title="No next step yet" action={<Link to={`/p/${pid}/discovery`} className="btn btn-go">Open Discovery</Link>}>
           The next step for this project shows here as one big button once the backend can tell it. Start with Discovery.
