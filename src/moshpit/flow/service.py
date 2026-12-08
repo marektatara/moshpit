@@ -98,6 +98,10 @@ class FlowService:
     async def _start(self, pid: str, role: str, prompt: str) -> dict:
         with self.conn() as c:
             agent = self.pick_agent(c, pid, role)
+            repo = self.project(c, pid)["repo_path"]
+        block = po.prompt_block(repo) if role != "advisor" else ""  # the advisor prompt has its own (L-22)
+        if block:
+            prompt += "\n\n" + block
         try:
             return await self.get_mgr().start_phase_run(pid, agent, prompt, actor_id=self.actor)
         except RunError as e:

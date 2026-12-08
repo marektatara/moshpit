@@ -240,3 +240,16 @@ def test_task_events_start_the_advisor_or_tell_the_live_one(build):
     f.until(lambda: len(adv.texts) > 1, "told the live advisor")
     assert adv.texts[1].startswith("New reason to look:") and "milestone M1" in adv.texts[1]
     assert {t["kind"] for t in f.get("/advisor").json()["triggers"]} >= {"failures", "milestone"}
+
+
+def test_phase_runs_get_the_po_decisions(build):
+    """L-22: the planner wrote the plan without the PO decisions (a checkpoint and design picks were missing)."""
+    f = build
+    flow = f.c.app.state.flow
+    with flow.conn() as c:
+        po.add(c, flow.project(c, "demo"), "Gate after phase 0?", "Yes, a review gate after the proofs (invented)",
+               by="human")
+        c.commit()
+    plan(f)
+    prompt = next(t for r, t in f.script.calls if r == "planner" and t.startswith("Build planning"))
+    assert "Decisions already made by the PO" in prompt and "a review gate after the proofs" in prompt
