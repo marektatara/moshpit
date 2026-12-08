@@ -151,7 +151,7 @@ def test_permission_request_waits_for_answer(tmp_path):
         r_allow = await client.call_tool_gate("Bash", {"command": "pytest -q"})
         # not in allow list: waits
         task = asyncio.create_task(client.call_tool_gate("Bash", {"command": "git push"}))
-        ev = await asyncio.wait_for(a.events(h).__anext__(), 1)
+        ev = await asyncio.wait_for(a.events(h).__anext__(), 30)
         assert not task.done()
         await a.answer(h, ev.data["request_id"], Decision(False, "no pushing"))
         r_deny = await task

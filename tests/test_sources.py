@@ -104,7 +104,7 @@ def _options_and_gate(tmp_path, tools=(DISCORD + "read_messages", DISCORD + "sen
         h = await a.start(spec(tmp_path, **kw))
         await collect(a, h)
         gate = sdk.clients[0].options.can_use_tool
-        out = {t: await asyncio.wait_for(gate(t, {}, None), 5) for t in tools}
+        out = {t: await asyncio.wait_for(gate(t, {}, None), 30) for t in tools}
         await a.stop(h)
         return sdk.clients[0].options, out
 

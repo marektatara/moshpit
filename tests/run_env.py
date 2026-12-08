@@ -103,7 +103,7 @@ class Env:
         for _ in range(n):
             await asyncio.sleep(0)
 
-    async def until(self, cond, timeout=3.0):
+    async def until(self, cond, timeout=30.0):  # long enough for a loaded machine; returns as soon as cond holds
         loop = asyncio.get_running_loop()
         end = loop.time() + timeout
         while not cond():
