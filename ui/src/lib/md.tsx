@@ -19,21 +19,21 @@ function inline(text: string, key: string): ReactNode[] {
   return out
 }
 
-type Block = { kind: 'p' | 'h' | 'ul' | 'ol'; lines: string[]; depth?: number[] }
+type Block = { kind: 'p' | 'h' | 'ul' | 'ol'; lines: string[]; depth?: number[]; start?: number }
 
 function blocks(src: string): Block[] {
   const out: Block[] = []
   let cur: Block | null = null
   for (const raw of src.replace(/\r/g, '').split('\n')) {
     const line = raw.trimEnd()
-    const ul = /^(\s*)[-*•] +(.*)$/.exec(line), ol = /^(\s*)\d+[.)] +(.*)$/.exec(line), h = /^#{1,6} +(.*)$/.exec(line)
+    const ul = /^(\s*)[-*•] +(.*)$/.exec(line), ol = /^(\s*)(\d+)[.)] +(.*)$/.exec(line), h = /^#{1,6} +(.*)$/.exec(line)
     if (!line.trim()) { cur = null; continue }
     if (h) { out.push({ kind: 'h', lines: [h[1]] }); cur = null; continue }
-    const item = ul ?? ol
-    if (item) {
-      const kind = ul ? 'ul' : 'ol'
-      if (!cur || cur.kind !== kind) { cur = { kind, lines: [], depth: [] }; out.push(cur) }
-      cur.lines.push(item[2]); cur.depth!.push(Math.min(2, Math.floor(item[1].length / 2)))
+    if (ul || ol) {
+      const kind = ul ? 'ul' : 'ol', indent = (ul ?? ol)![1], body = ul ? ul[2] : ol![3]
+      // a numbered list goes on after nested bullets: keep its own numbers (start)
+      if (!cur || cur.kind !== kind) { cur = { kind, lines: [], depth: [], start: ol ? Number(ol[2]) : undefined }; out.push(cur) }
+      cur.lines.push(body); cur.depth!.push(Math.min(2, Math.floor(indent.length / 2)))
       continue
     }
     if (cur && (cur.kind === 'ul' || cur.kind === 'ol') && /^\s+/.test(raw)) { cur.lines[cur.lines.length - 1] += ' ' + line.trim(); continue }
@@ -52,7 +52,7 @@ export function Md({ text, className }: { text?: string | null; className?: stri
         if (b.kind === 'h') return <p key={k}><b>{inline(b.lines[0], k)}</b></p>
         if (b.kind === 'p') return <p key={k}>{b.lines.flatMap((l, j) => [...(j ? [<br key={`${k}-br${j}`} />] : []), ...inline(l, `${k}-${j}`)])}</p>
         const items = b.lines.map((l, j) => <li key={`${k}-${j}`} style={b.depth![j] ? { marginLeft: b.depth![j] * 16 } : undefined}>{inline(l, `${k}-${j}`)}</li>)
-        return b.kind === 'ul' ? <ul key={k}>{items}</ul> : <ol key={k}>{items}</ol>
+        return b.kind === 'ul' ? <ul key={k}>{items}</ul> : <ol key={k} start={b.start}>{items}</ol>
       })}
     </div>
   )
