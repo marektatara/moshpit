@@ -153,7 +153,7 @@ def bash_reads_denied(command: str, deny_read: tuple[str, ...]) -> str | None:
     return None
 
 
-def sandbox_settings(deny_read: tuple[str, ...]) -> tuple[dict | None, str | None]:
+def sandbox_settings(deny_read: tuple[str, ...], hosts: tuple[str, ...] | None = None) -> tuple[dict | None, str | None]:
     """The CLI sandbox for Bash and the Read deny rules (they hold for the tools and for sandboxed Bash).
     Fails closed: when the sandbox is wanted and cannot run, the CLI would run Bash without it, so no run starts."""
     rules = [f"Read(/{p.rstrip('/')}/**)" for p in deny_read if p.startswith("/")]
@@ -165,7 +165,7 @@ def sandbox_settings(deny_read: tuple[str, ...]) -> tuple[dict | None, str | Non
         raise SandboxUnavailable(f"the Bash sandbox needs {' and '.join(missing)}: install it "
                                  f"(apt install bubblewrap socat), or set MOSHPIT_BASH_SANDBOX=0 to run Bash without it")
     return ({"enabled": True, "autoAllowBashIfSandboxed": False, "allowUnsandboxedCommands": False,
-             "network": {"allowedDomains": SANDBOX_DOMAINS}}, settings)
+             "network": {"allowedDomains": SANDBOX_DOMAINS if hosts is None else list(hosts)}}, settings)
 
 
 # Rate limits ---------------------------------------------------------------------------------
@@ -321,7 +321,7 @@ class ClaudeAdapter:
             env={**clean_env({}, spec.seat), **spec.env,
                  **({"ENABLE_CLAUDEAI_MCP_SERVERS": "true"} if spec.connectors is not None else {})},
         )
-        sandbox, settings = sandbox_settings(spec.deny_read)
+        sandbox, settings = sandbox_settings(spec.deny_read, spec.sandbox_hosts)
         if sandbox:
             kw["sandbox"] = sandbox
         if settings:

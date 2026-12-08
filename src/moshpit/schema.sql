@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS project (
   worktree_dir TEXT NOT NULL DEFAULT '.worktrees',
   setup_command TEXT,
   test_command TEXT,
+  sandbox_hosts TEXT,  -- JSON list of hosts agent Bash may reach; NULL: moshpit default (schema 8)
   default_gate_mode TEXT NOT NULL DEFAULT 'human' CHECK (default_gate_mode IN ('human','reviewer','auto')),
   current_phase TEXT,
   max_parallel_agents INTEGER NOT NULL DEFAULT 30,
@@ -95,7 +96,7 @@ CREATE TABLE IF NOT EXISTS rule_set (
 CREATE TABLE IF NOT EXISTS gate_rule (
   project_id TEXT NOT NULL REFERENCES project(id),
   uid TEXT NOT NULL UNIQUE,
-  gate TEXT NOT NULL CHECK (gate IN ('phase','spec','risky','merge','budget','stuck','role','question','proposal')),
+  gate TEXT NOT NULL CHECK (gate IN ('phase','spec','risky','merge','budget','stuck','role','question','proposal','dependency')),
   role_id TEXT,
   action_pattern TEXT,
   mode TEXT NOT NULL CHECK (mode IN ('human','lead','reviewer','auto','deny')),
@@ -192,7 +193,7 @@ CREATE TABLE IF NOT EXISTS approval (
   project_id TEXT NOT NULL REFERENCES project(id),
   id TEXT NOT NULL,
   uid TEXT NOT NULL UNIQUE,
-  gate TEXT NOT NULL CHECK (gate IN ('phase','spec','risky','merge','budget','stuck','role','question','proposal')),
+  gate TEXT NOT NULL CHECK (gate IN ('phase','spec','risky','merge','budget','stuck','role','question','proposal','dependency')),
   title TEXT NOT NULL,
   task_id TEXT,
   agent_id TEXT,

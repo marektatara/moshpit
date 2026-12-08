@@ -40,6 +40,7 @@ class RunTools(Protocol):
     async def source_save(self, source_id: str, title: str, content: str) -> str: ...
     async def source_failed(self, source_id: str, reason: str) -> str: ...
     async def html_text(self, path: str) -> str: ...
+    async def add_dependency(self, package: str, version: str, reason: str, dev: bool) -> str: ...
 
 
 def _text(text: str, is_error: bool = False) -> dict[str, Any]:
@@ -49,15 +50,19 @@ def _text(text: str, is_error: bool = False) -> dict[str, Any]:
     return out
 
 
+# Roles that write code in a task worktree: they may ask for a new dependency (D-29).
+BUILDERS = ("backend-dev", "frontend-dev", "agentic-engineer", "qa", "devops", "docs-writer")
+
 # Flow tools, only for the role that needs them (the project flow: Discovery, Design, Build).
 ROLE_TOOLS = {"analyst": ["brief_update", "discovery_ready", "challenge_write"],
               "architect": ["architecture_update", "estimate_write", "discovery_ready", "challenge_write",
                             "feasibility_write"],
               "designer": ["design_write"], "planner": ["plan_write", "task_cancel"], "reviewer": ["review_report"],
+              **{r: ["add_dependency"] for r in BUILDERS},
               "fetcher": ["source_save", "source_failed"], "advisor": ["propose", "advisor_report"]}
 LEAD_TOOLS = ["decide", "escalate", "propose_role", "verdict_write", "answer", "brief_amend", "replan", "proposal_applied"]
 NO_PO = ("fetcher",)  # roles that never ask the PO
-ALL_NAMES = ["status", "ask", "ask_po", "handoff", "done", "html_text", *LEAD_TOOLS, "brief_update", "architecture_update", "estimate_write",
+ALL_NAMES = ["status", "ask", "ask_po", "handoff", "done", "html_text", "add_dependency", *LEAD_TOOLS, "brief_update", "architecture_update", "estimate_write",
              "discovery_ready", "challenge_write", "feasibility_write", "design_write", "plan_write", "review_report",
              "source_save", "source_failed", "propose", "advisor_report", "task_cancel"]
 
@@ -289,6 +294,19 @@ def build_tools(tools: RunTools, lead: bool = False, role_id: str | None = None)
             return await guarded(tools.design_write, args["screen"], args["html"], args.get("title"))
 
         all_tools.append(design_write)
+
+    if "add_dependency" in wanted:
+        @tool("moshpit_add_dependency",
+              "Ask for a new Python package. Your Bash has no network, so you cannot install it yourself. Give the "
+              "exact version and why the task needs it. The PO decides; on approval moshpit installs it into the "
+              "project's .venv and tells you. Then add it to pyproject.toml yourself. Go on with other work meanwhile.",
+              {"type": "object", "properties": {
+                  "package": {"type": "string"}, "version": {"type": "string"}, "reason": {"type": "string"},
+                  "dev": {"type": "boolean"}}, "required": ["package", "version", "reason"]})
+        async def add_dependency(args):
+            return await guarded(tools.add_dependency, args["package"], args["version"], args["reason"],
+                                 bool(args.get("dev")))
+        all_tools.append(add_dependency)
 
     if "plan_write" in wanted:
         @tool("moshpit_plan_write",

@@ -17,7 +17,7 @@ from moshpit.gates import phases, tasks
 from moshpit.gates.engine import Decision, decide_mode, load_policy
 from moshpit.gates.errors import GateError
 
-GATES = ("phase", "spec", "risky", "merge", "budget", "stuck", "role", "question", "proposal")
+GATES = ("phase", "spec", "risky", "merge", "budget", "stuck", "role", "question", "proposal", "dependency")
 ANSWERABLE = ("stuck", "question")
 TERMINAL = ("approved", "rejected", "answered", "expired")
 OUTCOMES = {"approve": "approved", "reject": "rejected", "answer": "answered"}
@@ -179,9 +179,10 @@ def _side_effects_rejected(conn, a: dict, actor_type: str, actor_id: str) -> Non
 # ---- decide ----
 
 def human_only(gate: str, payload: dict) -> bool:
-    """Proposals and blocking PO questions always go to the human (the PO), whatever the rules and the
+    """Proposals, new dependencies (D-29) and blocking PO questions always go to the human (the PO), whatever the rules and the
     autonomy mode say. Only the human can decide them."""
-    return gate == "proposal" or (gate == "question" and bool(payload.get("blocking")))
+    return (gate in ("proposal", "dependency") or (gate == "question" and bool(payload.get("blocking")))
+            or (gate == "merge" and bool(payload.get("dependency_files"))))
 
 
 def _check_open(conn, bus, a: dict) -> None:

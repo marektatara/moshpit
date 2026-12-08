@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 SLUG = r"^[a-z0-9][a-z0-9-]*$"
 Status = Literal["proposed", "active", "retired"]
-GateName = Literal["phase", "spec", "risky", "merge", "budget", "stuck", "role", "question", "proposal"]
+GateName = Literal["phase", "spec", "risky", "merge", "budget", "stuck", "role", "question", "proposal", "dependency"]
 GateMode = Literal["human", "lead", "reviewer", "auto", "deny"]
 
 
@@ -78,6 +78,9 @@ class ProjectDef(Strict):
     worktree_dir: str = ".worktrees"
     setup_command: str | None = None
     test_command: str | None = None
+    # Hosts that sandboxed agent Bash may reach. None: moshpit default (package registries and GitHub).
+    # [] means no network; approved dependencies are then installed by moshpit (D-29).
+    sandbox_hosts: list[str] | None = None
     template: str = "default"
     phases: list[Phase] = Field(min_length=1)
     current_phase: str | None = None

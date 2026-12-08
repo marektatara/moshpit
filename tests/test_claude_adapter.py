@@ -394,3 +394,13 @@ def test_extra_path_goes_in_front_of_path(monkeypatch):
     assert clean_env({"PATH": "/usr/bin"})["PATH"] == "/opt/tools/bin:/usr/bin"
     monkeypatch.delenv("MOSHPIT_EXTRA_PATH")
     assert "PATH" not in clean_env({})
+
+
+def test_sandbox_hosts_come_from_the_project(monkeypatch):
+    """D-29: a project can give agent Bash no network at all; None keeps the moshpit default hosts."""
+    from moshpit.workers import claude as cl
+    monkeypatch.setattr(cl, "sandbox_missing", lambda: [])
+    monkeypatch.delenv("MOSHPIT_BASH_SANDBOX", raising=False)
+    assert cl.sandbox_settings(())[0]["network"]["allowedDomains"] == cl.SANDBOX_DOMAINS
+    assert cl.sandbox_settings((), ())[0]["network"]["allowedDomains"] == []
+    assert cl.sandbox_settings((), ("pypi.org",))[0]["network"]["allowedDomains"] == ["pypi.org"]

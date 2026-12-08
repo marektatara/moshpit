@@ -6,7 +6,7 @@ import pytest
 
 from moshpit.flow import discovery, render
 from moshpit.gates.errors import GateError
-from tests.flow_env import BAD_ADD, GOOD_ADD, MOCKUP, PLAN, Flow, builder, make_api, noop
+from tests.flow_env import BAD_ADD, GOOD_ADD, MOCKUP, PLAN, Flow, builder, commit_in, make_api, noop
 
 
 @pytest.fixture
@@ -438,7 +438,8 @@ def test_failed_tests_send_the_task_back_then_stuck(tmp_path, repo, monkeypatch)
         async def builder_bad(client, text, tools):
             attempts.append(text)
             from tests.flow_env import commit_in
-            commit_in(client.options.cwd, {"add.py": BAD_ADD}, f"try {len(attempts)}")
+            # a new wrong version each time (the repo ignores __pycache__, so an unchanged file commits nothing)
+            commit_in(client.options.cwd, {"add.py": BAD_ADD + f"# try {len(attempts)}\n"}, f"try {len(attempts)}")
             await tools.done("done?", [])
 
         f.script.on["backend-dev"] = builder_bad
@@ -679,3 +680,46 @@ def test_plan_after_must_name_plan_items(build_flow):
         with pytest.raises(GateError):
             _check_after(after, {"R-1", "R-2"}, own, "milestone M1")
     _check_after(["R-1"], {"R-1", "R-2"}, {"R-2"}, "milestone M1")
+
+
+def test_a_rejected_merge_goes_back_to_the_builder(build_flow):
+    """L-35: the human's note on a rejected merge becomes the builder's next prompt; the task goes back to building."""
+    f = build_flow
+
+    async def reviewer(client, text, tools):
+        await tools.review_report("approve", "ok", [])
+
+    f.script.on["reviewer"] = reviewer
+    tid = build_one(f)[0]
+    f.until(lambda: f.get(f"/tasks/{tid}/checks").json()["reviews"], "review")
+    builder = f.task(tid)["agent_id"]
+    res = f.ok(f.post(f"/tasks/{tid}/merge-request"), 201)
+    seen = []
+
+    async def again(client, text, tools):
+        seen.append(text)
+
+    f.script.on["backend-dev"] = again
+    d = f.ok(f.decide(res["approval"]["id"], "reject", note="Rename add() to plus()."))
+    assert d["effects"] == {"sent_back": tid}
+    f.until(lambda: seen, "builder restarted")
+    assert "Rename add() to plus()." in seen[0] and res["approval"]["id"] in seen[0]
+    assert f.task(tid)["status"] == "building" and f.task(tid)["agent_id"] == builder
+
+
+def test_merge_request_refuses_attribution(build_flow):
+    """D-30: a branch with an AI attribution trailer never gets a merge gate."""
+    f = build_flow
+
+    async def reviewer(client, text, tools):
+        await tools.review_report("approve", "ok", [])
+
+    f.script.on["reviewer"] = reviewer
+    tid = build_one(f)[0]
+    f.until(lambda: f.get(f"/tasks/{tid}/checks").json()["reviews"], "review")
+    wt = f.task(tid)["worktree_path"]
+    commit_in(wt, {"extra.txt": "x\n"}, "Add extra\n\nCo-Authored-By: Claude <noreply@anthropic.com>")
+    f.ok(f.post(f"/tasks/{tid}/checks/run"))
+    r = f.post(f"/tasks/{tid}/merge-request")
+    assert r.status_code == 409 and r.json()["error"]["code"] == "MERGE_HYGIENE"
+    assert "AI attribution" in r.json()["error"]["message"]

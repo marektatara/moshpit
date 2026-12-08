@@ -16,7 +16,7 @@ import anyio
 
 from moshpit import audit, db
 from moshpit.events import append_run_event
-from moshpit.flow import advisor, checks, design, discovery, merge, plan, po, sources
+from moshpit.flow import advisor, checks, deps, design, discovery, hygiene, merge, plan, po, sources
 from moshpit.flow.discovery import publish
 from moshpit.flow.gitio import commit_paths, git
 from moshpit.digest import lead_prompt
@@ -878,8 +878,12 @@ class FlowService:
             builder = t["agent_id"]
         prompt = (f"Review task {tid}: {t['title']}\nBranch {t['branch']} against {p['main_branch']}. "
                   f"See the diff with `git diff {p['main_branch']}...{t['branch']}`.\n{spec}Checks: {summary}.\n\n"
-                  "Check the diff against the spec and the rules. Report with moshpit_review_report: verdict approve or "
-                  "changes, and findings (blocking or advisory, with file and line).")
+                  "Check the diff against the spec and the rules. Always also check, as blocking findings: AI "
+                  f"attribution in commit messages (`git log {p['main_branch']}..{t['branch']}`: Co-Authored-By, "
+                  "\"Generated with\"), committed build output (__pycache__, .pyc, .venv, caches), absolute home paths "
+                  "or real names in committed files, and new or changed dependency files (pyproject.toml, lockfiles, "
+                  "package.json). Report with moshpit_review_report: verdict approve or changes, and findings "
+                  "(blocking or advisory, with file and line).")
         try:
             run = await self.get_mgr().start_run(pid, reviewer, tid, prompt, actor_id="moshpit")
         except RunError as e:
@@ -936,10 +940,30 @@ class FlowService:
         rev = self.review_of(c, pid, tid)
         if rev and rev[-1]["verdict"] == "changes":
             raise GateError(409, "REVIEW_CHANGES", f"task {tid}: the latest review asked for changes")
-        res = approvals.raise_gate(c, self.bus, pid, "merge", f"Merge {t['branch']}: {t['title']}", task_id=tid,
-                                   role=t["role_id"], payload={"branch": t["branch"], "reviewed": bool(rev),
-                                                               "results": {k: v["outcome"] for k, v in checks.latest(c, pid, tid).items()}})
+        found = hygiene.scan(p["repo_path"], p["main_branch"], t["branch"])
+        if found["blockers"]:  # D-30: attribution, build output, home paths never reach main
+            audit.record(c, pid, "merge hygiene failed", "task", tid, found, actor_type="moshpit", actor_id="moshpit")
+            c.commit()
+            raise GateError(409, "MERGE_HYGIENE", f"task {tid}: {hygiene.message(found)}")
+        payload = {"branch": t["branch"], "reviewed": bool(rev),
+                   "results": {k: v["outcome"] for k, v in checks.latest(c, pid, tid).items()}}
+        if found["dependency_files"]:  # D-29: a dependency change is always the human's call
+            payload["dependency_files"] = found["dependency_files"]
+        res = approvals.raise_gate(c, self.bus, pid, "merge", f"Merge {t['branch']}: {t['title']}"
+                                   + (" (changes dependencies)" if found["dependency_files"] else ""), task_id=tid,
+                                   role=t["role_id"], payload=payload)
         return self._gate_out(c, res)
+
+    def merge_rejected(self, c, a: dict) -> dict:
+        """L-35: a rejected merge goes back to the agent that built it, with the human's note as its prompt."""
+        pid, tid = a["project_id"], a["task_id"]
+        t = tasks.get(c, pid, tid)
+        if t["status"] != "review" or not t["agent_id"]:
+            return {}
+        note = (a["decision_note"] or "").strip() or "No note given. Ask the PO with moshpit_ask what to change."
+        self._later(self._send_back, pid, tid, f"The merge was rejected ({a['id']}). The note:\n\n{note}\n\n"
+                    "Change only what the note asks for, and rerun the tests.")
+        return {"sent_back": tid}
 
     def merge(self, c, pid: str, tid: str) -> dict:
         return merge.merge_task(c, self.bus, self.project(c, pid), tasks.get(c, pid, tid),
@@ -1156,6 +1180,34 @@ class FlowService:
                                        role="advisor", agent_id=agent_id, run_id=run_id, payload=payload)
         return res.approval
 
+    def request_dependency(self, pid: str, agent_id: str, run_id: str, task_id: str, package: str, version: str,
+                           reason: str, dev: bool) -> dict:
+        """D-29: an agent asks for a Python package. Always the human; moshpit installs it on approval."""
+        payload = deps.check_request(package, version, reason, dev)
+        with self.conn() as c:
+            res = approvals.raise_gate(c, self.bus, pid, "dependency",
+                                       f"Add dependency {payload['package']}=={payload['version']}"
+                                       + (" (dev)" if dev else ""), agent_id=agent_id, run_id=run_id,
+                                       task_id=task_id, payload=payload)
+        return res.approval
+
+    async def install_dependency(self, pid: str, a: dict) -> None:
+        """Install an approved package into the project's .venv, outside the agent sandbox, and tell the agent."""
+        with self.conn() as c:
+            p = self.project(c, pid)
+        ok, out = await deps.install(p["repo_path"], a["payload"]["package"], a["payload"]["version"])
+        with self.conn() as c:
+            audit.record(c, pid, "installed dependency" if ok else "dependency install failed", "approval", a["id"],
+                         {"package": a["payload"]["package"], "version": a["payload"]["version"], "output": out[-1500:]},
+                         actor_type="moshpit", actor_id="moshpit")
+            c.commit()
+        spec = f"{a['payload']['package']}=={a['payload']['version']}"
+        text = (f"{a['id']}: {spec} is installed in the project's .venv (../../.venv/bin/python from your worktree). "
+                "Add it to pyproject.toml." if ok else
+                f"{a['id']}: the PO approved {spec}, but the install failed: {out[-500:]}. Tell the PO with moshpit_ask.")
+        if a.get("run_id"):
+            await self.get_mgr().deliver(pid, a["run_id"], text)
+
     def advisor_report(self, pid: str, agent_id: str, run_id: str, read: dict, checklist: dict, summary: str) -> dict:
         """The advisor's closing report (L-15): what it read and an answer per checklist item."""
         with self.conn() as c:
@@ -1279,6 +1331,17 @@ class FlowService:
             return self.question_decided(c, a)
         if a["gate"] == "proposal" and a["status"] in ("approved", "rejected"):
             return self.proposal_decided(c, a)
+        if a["gate"] == "merge" and a["status"] == "rejected" and a["task_id"]:
+            return self.merge_rejected(c, a)
+        if a["gate"] == "dependency" and a["status"] == "rejected" and a.get("run_id"):
+            note = (a["decision_note"] or "").strip()
+            self._later(self.get_mgr().deliver, a["project_id"], a["run_id"],
+                        f"{a['id']}: the PO did not approve {a['payload'].get('package')}." + (f" {note}" if note else "")
+                        + " Do without it, or ask the PO with moshpit_ask.")
+            return {"dependency": "rejected"}
+        if a["gate"] == "dependency" and a["status"] == "approved":
+            self._later(self.install_dependency, a["project_id"], a)
+            return {"dependency": "installing"}
         if a["gate"] == "stuck" and a["status"] == "answered" and \
                 (a["payload"].get("question") or a["payload"].get("questions")):
             return self.stuck_answered(c, a)

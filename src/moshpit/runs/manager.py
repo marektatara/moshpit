@@ -123,6 +123,18 @@ def decisions_block(repo) -> str:
         return ""
 
 
+def _claude_binaries() -> list[Path]:
+    """The claude launcher on PATH and the folder of its real binary (for example ~/.local/share/claude)."""
+    import shutil
+    out = []
+    found = shutil.which("claude")
+    if found:
+        out.append(Path(found))
+        real = Path(found).resolve()
+        out.append(real.parent.parent if real.parent.name == "versions" else real)
+    return out
+
+
 def deny_read(c, project: dict, data_dir) -> tuple[str, ...]:
     """What a run must not read: moshpit's own source (when run from a checkout), its data dir, ~/.ssh and the
     gh login, the repos
@@ -135,6 +147,9 @@ def deny_read(c, project: dict, data_dir) -> tuple[str, ...]:
     # step uses them, not the run.
     cands = [Path(data_dir).resolve(), Path(db.default_db_path()).resolve().parent,
              Path.home() / ".ssh", Path.home() / ".config" / "gh", Path.home() / ".claude.json"]
+    # No nested Claude sessions from agent Bash (D-27): the CLI binary and its login are unreadable, so a script
+    # cannot start it either (seen live: a PoC script started claude through a subprocess).
+    cands += [Path.home() / ".claude" / ".credentials.json"] + _claude_binaries()
     if (src / "pyproject.toml").is_file():
         cands.append(src)
     cands += [Path(r["repo_path"]).resolve() for r in c.execute("SELECT repo_path FROM project WHERE id != ?",
@@ -581,7 +596,8 @@ class RunManager:
             max_turns=budget.get("max_turns"), budget=Budget(max_usd=budget.get("usd_per_task")),
             resume_session_id=e.resume_session_id, seat=seat, moshpit_server=build_server(tools, e.lead, role["id"]),
             mcp_servers=extra, cost_baseline_usd=baseline,
-            connectors=source_rules(repo) if role["id"] in CONNECTOR_ROLES else None, deny_read=denied)
+            connectors=source_rules(repo) if role["id"] in CONNECTOR_ROLES else None, deny_read=denied,
+            sandbox_hosts=None if project["sandbox_hosts"] is None else tuple(json.loads(project["sandbox_hosts"])))
         with self._db() as c:
             n_def = c.execute("SELECT synced_commit FROM project WHERE id = ?", (e.project_id,)).fetchone()[0]
             c.execute(
@@ -1194,6 +1210,15 @@ class _Tools:
         a = self._flow().propose(self.lv.project_id, self.lv.agent_id, self.lv.run_id, kind, title, why, effect_goal,
                                  effect_cost, effect_risk, changes, confidence)
         return f"Recorded as {a['id']} for the PO. You change nothing yourself."
+
+    async def add_dependency(self, package: str, version: str, reason: str, dev: bool) -> str:
+        lv = self.lv
+        if not lv.task_id:
+            raise PermissionError("only task runs ask for dependencies")
+        a = self._flow().request_dependency(lv.project_id, lv.agent_id, lv.run_id, lv.task_id, package, version,
+                                            reason, dev)
+        return (f"{a['id']} waits for the PO. Go on with other work; the answer comes as a message. Do not try to "
+                "install it another way.")
 
     async def html_text(self, path: str) -> str:
         """L-23: read an HTML file of the run's own workdir as text, so agents need no sed for mockups."""

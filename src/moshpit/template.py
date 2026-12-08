@@ -81,6 +81,16 @@ def git_init(repo: Path, project_id: str | None = None) -> None:
         git(repo, "-c", "user.name=moshpit", "-c", "user.email=moshpit@localhost", *msg)
 
 
+GITIGNORE = """__pycache__/
+*.py[co]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+node_modules/
+"""
+
+
 def write_template(repo: Path | str, name: str, project_id: str | None = None, commit: bool = True,
                    project_type: str | None = None, share: float | None = None) -> str:
     """Write the default template into <repo>/.moshpit. Returns the project id.
@@ -98,11 +108,14 @@ def write_template(repo: Path | str, name: str, project_id: str | None = None, c
     _copy(src, target, {"__PROJECT_ID__": pid, "__PROJECT_NAME__": json.dumps(name)})
     if project_type or share is not None:
         _set_options(target / "project.yaml", project_type, share)
+    ignore = repo / ".gitignore"  # D-30: build output never reaches a commit (an agent committed .pyc files)
+    if not ignore.exists():
+        ignore.write_text(GITIGNORE)
     if commit:
-        git(repo, "add", ".moshpit")
+        git(repo, "add", ".moshpit", ".gitignore")
         msg = "Add moshpit project definition"
-        if git(repo, "commit", "-q", "-m", msg, "--", ".moshpit", check=False).returncode != 0:
+        if git(repo, "commit", "-q", "-m", msg, "--", ".moshpit", ".gitignore", check=False).returncode != 0:
             # No git identity configured: fall back to a local one for this commit only.
             git(repo, "-c", "user.name=moshpit", "-c", "user.email=moshpit@localhost",
-                "commit", "-q", "-m", msg, "--", ".moshpit")
+                "commit", "-q", "-m", msg, "--", ".moshpit", ".gitignore")
     return pid

@@ -1,0 +1,78 @@
+"""D-29 and D-30: merge hygiene, dependency requests, and the dependency gate."""
+
+import subprocess
+
+import pytest
+
+from moshpit.flow import deps, hygiene
+from moshpit.gates.approvals import human_only
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout
+
+
+@pytest.fixture
+def repo(tmp_path):
+    r = tmp_path / "r"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    git(r, "config", "user.email", "po@noreply.invalid")
+    git(r, "config", "user.name", "po")
+    (r / "a.py").write_text("x = 1\n")
+    git(r, "add", ".")
+    git(r, "commit", "-q", "-m", "start")
+    git(r, "checkout", "-q", "-b", "task/T-1")
+    return r
+
+
+def commit(repo, files: dict, msg="work"):
+    for name, text in files.items():
+        p = repo / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(text) if isinstance(text, bytes) else p.write_text(text)
+    git(repo, "add", "-f", ".")
+    git(repo, "commit", "-q", "-m", msg)
+
+
+def test_a_clean_branch_passes(repo):
+    commit(repo, {"b.py": "y = 2\n", "notes.md": "Owner: A. Owner, see ~/work and /tmp/x\n"})
+    assert hygiene.scan(str(repo), "main", "task/T-1") == {"blockers": [], "dependency_files": []}
+
+
+def test_attribution_bytecode_and_home_paths_block(repo):
+    commit(repo, {"b.py": "y = 2\n"}, "Add b\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>")
+    commit(repo, {"pkg/__pycache__/b.cpython-313.pyc": b"\x00\x01", "c.pyc": b"\x00"})
+    commit(repo, {"cfg.txt": "path = /home/someone/projects/x\n"})
+    found = hygiene.scan(str(repo), "main", "task/T-1")
+    text = " | ".join(found["blockers"])
+    assert "AI attribution" in text and "Co-Authored-By: Claude" in text
+    assert "pkg/__pycache__/b.cpython-313.pyc" in text and "c.pyc" in text
+    assert "absolute home path in cfg.txt" in text
+    assert len(found["blockers"]) == 4
+
+
+def test_human_co_author_and_generated_with_ai(repo):
+    commit(repo, {"b.py": "1\n"}, "Pair work\n\nCo-Authored-By: Sam Example <sam@example.invalid>")
+    assert hygiene.scan(str(repo), "main", "task/T-1")["blockers"] == []
+    commit(repo, {"c.py": "1\n"}, "Add c\n\nGenerated with Claude Code")
+    assert len(hygiene.scan(str(repo), "main", "task/T-1")["blockers"]) == 1
+
+
+def test_dependency_files_are_listed_not_blocked(repo):
+    commit(repo, {"pyproject.toml": "[project]\nname = 'x'\n", "web/package.json": "{}\n"})
+    found = hygiene.scan(str(repo), "main", "task/T-1")
+    assert found["blockers"] == [] and sorted(found["dependency_files"]) == ["pyproject.toml", "web/package.json"]
+    assert human_only("merge", {"dependency_files": found["dependency_files"]})
+    assert not human_only("merge", {})
+
+
+def test_dependency_request_is_checked_and_always_human():
+    p = deps.check_request(" httpx ", "==0.27.2", "HTTP client for the usage reader", False)
+    assert p == {"package": "httpx", "version": "0.27.2", "reason": "HTTP client for the usage reader", "dev": False,
+                 "manager": "python"}
+    for bad in (("httpx; rm -rf /", "1", "a reason that is long"), ("httpx", ">=0.27", "a reason that is long"),
+                ("httpx", "0.27.2", "short")):
+        with pytest.raises(ValueError):
+            deps.check_request(*bad, False)
+    assert human_only("dependency", p)

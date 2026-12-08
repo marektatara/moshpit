@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 _ULID_CHARS = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 
@@ -60,14 +60,16 @@ def init_db(path: Path | str) -> None:
 def _add_columns(conn: sqlite3.Connection) -> None:
     """Bring older databases up to the current tables. v2 added three columns; v3 adds project.share,
     design_version.feasibility, and brief_section.doc (the section check is gone, so it is rebuilt).
-    v5 adds project.mcp_can_decide and approval.draft_answer. v7 adds after_items to milestone and roadmap_item."""
+    v5 adds project.mcp_can_decide and approval.draft_answer. v7 adds after_items to milestone and roadmap_item.
+    v8 adds project.sandbox_hosts."""
     cols = lambda t: {r["name"] for r in conn.execute(f"PRAGMA table_info({t})")}  # noqa: E731
     for table, column, decl in (("project", "test_command", "TEXT"), ("role", "eval_command", "TEXT"),
                                 ("task", "role_id", "TEXT"), ("project", "share", "REAL NOT NULL DEFAULT 1"),
                                 ("design_version", "feasibility", "TEXT"),
                                 ("project", "mcp_can_decide", "INTEGER NOT NULL DEFAULT 0"),
                                 ("approval", "draft_answer", "TEXT"), ("milestone", "after_items", "TEXT"),
-                                ("roadmap_item", "after_items", "TEXT")):
+                                ("roadmap_item", "after_items", "TEXT"),
+                                ("project", "sandbox_hosts", "TEXT")):
         if column not in cols(table):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
     if "doc" not in cols("brief_section"):
@@ -92,8 +94,9 @@ def _add_columns(conn: sqlite3.Connection) -> None:
 def _widen_checks(conn: sqlite3.Connection, schema: str) -> None:
     """SQLite cannot change a CHECK, so a table is rebuilt from schema.sql when its CHECK lacks a marker. Rows are kept.
     v4 added the gate types question and proposal (approval, gate_rule). v5 adds the decider and actor type `mcp`
-    (approval, audit_event). The audit triggers are created again by the caller (schema.sql)."""
-    wanted = {"approval": ("'question'", "'mcp'"), "gate_rule": ("'question'",), "audit_event": ("'mcp'",)}
+    (approval, audit_event). v8 adds the gate type dependency (D-29). The audit triggers are created again by the caller (schema.sql)."""
+    wanted = {"approval": ("'question'", "'mcp'", "'dependency'"), "gate_rule": ("'question'", "'dependency'"),
+              "audit_event": ("'mcp'",)}
     for table, markers in wanted.items():
         sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0]
         if all(m in sql for m in markers):

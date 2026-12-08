@@ -108,7 +108,7 @@ def test_v3_database_gets_the_question_and_proposal_gates(tmp_path):
     for table in ("approval", "gate_rule"):  # put back the v3 CHECK
         sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (table,)).fetchone()[0]
         conn.executescript(f"DROP TABLE {table}; " + sql.replace("'phase','spec','risky','merge','budget','stuck','role',"
-                                                                  "'question','proposal')", old) + ";")
+                                                                  "'question','proposal','dependency')", old) + ";")
     conn.execute("DROP TABLE advisor_trigger")
     conn.execute("DELETE FROM schema_version")
     conn.execute("INSERT INTO schema_version VALUES (3)")
