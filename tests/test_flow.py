@@ -977,3 +977,23 @@ def test_a_finding_keeps_its_text_under_another_key(build_flow):
     rev = f.until(lambda: f.get(f"/tasks/{tid}/checks").json()["reviews"], "review")
     assert [x["text"] for x in rev[-1]["findings"]] == ["add a docstring", "name the args"]
     assert len(rev) == 1 and "needs text" in refused[0]
+
+
+def test_request_changes_waits_for_the_designer_turn_to_end(design_flow):
+    """L-51: the screens are saved before the designer's turn ends. Asking for changes in that gap waited for nothing
+    and failed with 409 TURN_RUNNING; it now waits for the turn and sends the changes."""
+    import asyncio as _asyncio
+    f = design_flow
+
+    async def designer(client, text, tools):
+        await tools.design_write("home", MOCKUP if text.startswith("Design for") else MOCKUP + "<!-- v2 -->", None)
+        if text.startswith("Design for"):
+            await _asyncio.sleep(1.5)                                     # the turn goes on after the screen is saved
+
+    f.script.on["designer"] = designer
+    f.ok(f.post("/design/start"), 201)
+    f.until(lambda: f.get("/design").json()["versions"][0]["screens"], "v1")
+    f.ok(f.post("/design/comments", {"screen": "home", "x": 1, "y": 1, "text": "tweak"}), 201)
+    res = f.ok(f.post("/design/request-changes"), 201)                    # in the gap: no 409
+    assert res["version"] == 2 and res["comments_sent"] == 1
+    f.until(lambda: "Design v2: home" in f.git("log", "--format=%s"), "v2 written")

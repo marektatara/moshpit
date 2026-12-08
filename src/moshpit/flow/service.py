@@ -719,15 +719,23 @@ class FlowService:
                          {"from": cur, "comments": len(open_c)}, actor_id=self.actor)
             c.commit()
             prompt = self.designer_prompt(c, p, text, new)
-        live = self.live_run(pid, "designer")
-        if live:
+        run_id = None
+        for _ in range(self.max_tries):
+            # The designer's screens can be saved before its turn ends; wait for the turn instead of a 409 (L-51).
+            live = self.live_run(pid, "designer")
+            if not live:
+                run_id = (await self._start(pid, "designer", prompt))["id"]
+                break
             try:
                 await self.get_mgr().send_message(pid, live, text)
+                run_id = live
+                break
             except RunError as e:
-                raise GateError(e.status, e.code, e.message)
-            run_id = live
-        else:
-            run_id = (await self._start(pid, "designer", prompt))["id"]
+                if e.code not in ("TURN_RUNNING", "SEAT_PAUSED", "RUN_NOT_ACTIVE"):
+                    raise GateError(e.status, e.code, e.message)
+                await asyncio.sleep(self.poll_s)
+        if run_id is None:
+            raise GateError(409, "TURN_RUNNING", "the designer is still working; try again in a moment")
         return {"version": new, "run_id": run_id, "comments_sent": len(open_c)}
 
     def _next_version(self, pid: str) -> int:
