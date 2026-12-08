@@ -116,7 +116,9 @@ export interface AdvisorTrigger { key: string; kind: string; reason: string; run
 export interface AdvisorState {
   run_id: string | null; triggers: AdvisorTrigger[]; proposals: (Approval & { applied?: boolean })[]
   spend: { used_usd: number; budget_usd: number; ratio: number }
+  report?: AdvisorReport | null
 }
+export interface AdvisorReport { read: Record<string, string>; checklist: Record<string, string>; summary: string; proposals: number; at: string; agent_id: string }
 export interface AuditEvent { id: number; ts: string; actor_type: string; actor_id: string; action: string; object_type: string; object_id: string; detail: Record<string, any> }
 
 export interface RunSummary { id: string; agent_id: string; status: string; state?: string; mode?: string; context_used?: number | null; started_at?: string; ended_at?: string | null; position?: number; exit_reason?: string | null }

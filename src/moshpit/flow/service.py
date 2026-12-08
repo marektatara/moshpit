@@ -1130,8 +1130,8 @@ class FlowService:
         return run["id"]
 
     def propose(self, pid: str, agent_id: str, run_id: str, kind: str, title: str, why: str, effect_goal: str,
-                effect_cost: str, effect_risk: str, changes: str) -> dict:
-        payload = advisor.check_proposal(kind, title, why, (effect_goal, effect_cost, effect_risk), changes)
+                effect_cost: str, effect_risk: str, changes: str, confidence: str) -> dict:
+        payload = advisor.check_proposal(kind, title, why, (effect_goal, effect_cost, effect_risk), changes, confidence)
         with self.conn() as c:
             n = c.execute("SELECT COUNT(*) AS n FROM approval WHERE project_id = ? AND gate = 'proposal' AND run_id = ?",
                           (pid, run_id)).fetchone()["n"]
@@ -1140,6 +1140,17 @@ class FlowService:
             res = approvals.raise_gate(c, self.bus, pid, "proposal", f"{kind.capitalize()}: {payload['title']}"[:200],
                                        role="advisor", agent_id=agent_id, run_id=run_id, payload=payload)
         return res.approval
+
+    def advisor_report(self, pid: str, agent_id: str, run_id: str, read: dict, checklist: dict, summary: str) -> dict:
+        """The advisor's closing report (L-15): what it read and an answer per checklist item."""
+        with self.conn() as c:
+            n = c.execute("SELECT COUNT(*) AS n FROM approval WHERE project_id = ? AND gate = 'proposal' AND run_id = ?",
+                          (pid, run_id)).fetchone()["n"]
+            rep = advisor.check_report(read, checklist, summary, n)
+            audit.record(c, pid, "advisor report", "run", run_id, rep, actor_type="agent", actor_id=agent_id)
+            c.commit()
+        publish(self.bus, pid, "advisor", event="report", run_id=run_id, proposals=n)
+        return rep
 
     def proposal_decided(self, c, a: dict) -> dict:
         """The PO accepted or rejected a proposal: write it down; an accepted one goes to the lead to apply."""
@@ -1236,6 +1247,7 @@ class FlowService:
         for a in props:
             a["applied"] = advisor.applied(c, pid, a["id"])
         return {"run_id": self.live_run(pid, "advisor"), "triggers": advisor.fired(c, pid)[:50], "proposals": props,
+                "report": advisor.last_report(c, pid),
                 "spend": advisor.spend(c, pid)}
 
     # gate side effects of the flow -----------------------------------------------------------

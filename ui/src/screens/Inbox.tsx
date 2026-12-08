@@ -91,6 +91,7 @@ function ProposalCard({ a, d, pid, onDone, applied }: { a: Approval; d: ProjectD
         <div className="top2">
           <Who a={a} d={d} />
           <span className="rl" style={{ ['--c' as string]: 'var(--cyan)' }}>{KIND[p.kind] || p.kind || 'Change'}</span>
+          {p.confidence ? <span className="rl" style={{ ['--c' as string]: 'var(--amber)' }}>{String(p.confidence)} confidence</span> : null}
           <span className="age">{open ? ago(a.created_at) : ago(a.decided_at)}</span>
         </div>
         <div className="t">{String(p.title || a.title)}</div>

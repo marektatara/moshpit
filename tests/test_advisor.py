@@ -13,7 +13,9 @@ from tests.test_po import PLAN2
 CUT = {"milestones": [{"id": "M1", "name": "Core", "items": [PLAN2["milestones"][0]["items"][0]]}]}
 PROPOSAL = dict(kind="cut", title="Cut the booking list from phase 1", why="Two of three users only cancel (invented).",
                 effect_goal="Same goal, sooner", effect_cost="About 8 h less", effect_risk="Lower",
-                changes="Scope: drop the list. Plan: remove R-2.")
+                changes="Scope: drop the list. Plan: remove R-2.", confidence="medium")
+READ = {k: f"read the {k} (invented)" for k in advisor.SOURCES}
+CHECK = {k: f"checked {k}: nothing here changes the plan at this stage (invented)" for k in advisor.CHECKLIST}
 
 
 @pytest.fixture
@@ -50,7 +52,7 @@ def proposing(n=1):
                 except ValueError as e:
                     reply = str(e)
                 client.replies = getattr(client, "replies", []) + [reply]
-            await tools.done("advice given", [])
+            await tools.advisor_report(READ, CHECK, "advice given")
     return fn
 
 
@@ -68,13 +70,56 @@ def test_on_demand_advice_becomes_a_po_proposal_never_a_lead_one(build):
     assert adv.replies[0].startswith("Recorded as AP-") and "at most 3" in adv.replies[3]
     props = f.get("/inbox").json()["proposals"]
     assert len(props) == 3 and all(p["mode"] == "human" for p in props)      # the PO, also in autonomous mode
-    assert props[0]["payload"]["effect_cost"] == "About 8 h less"
+    assert props[0]["payload"]["effect_cost"] == "About 8 h less" and props[0]["payload"]["confidence"] == "medium"
+    for k in ("## Challenge round", "## Verdict", "## Progress", "## Test and review results",
+              "## PO decisions", "moshpit_advisor_report", "risks to accountability", "a pivot option"):
+        assert k in adv.prompt, k
     view = f.get("/advisor").json()
     assert len(view["proposals"]) == 3 and view["triggers"][0]["kind"] == "demand"
     with pytest.raises(ValueError):
-        advisor.check_proposal("rename", "x", "y", ("a", "b", "c"), "d")
+        advisor.check_proposal("rename", "x", "y", ("a", "b", "c"), "d", "low")
     with pytest.raises(ValueError):
-        advisor.check_proposal("cut", "x", "y", ("a", "", "c"), "d")
+        advisor.check_proposal("cut", "x", "y", ("a", "", "c"), "d", "low")
+    with pytest.raises(ValueError):
+        advisor.check_proposal("cut", "x", "y", ("a", "b", "c"), "d", "sure")
+    rep = f.until(lambda: f.get("/advisor").json()["report"], "report")
+    assert rep["proposals"] == 3 and rep["summary"] == "advice given" and set(rep["checklist"]) == set(advisor.CHECKLIST)
+
+
+def test_report_needs_every_source_and_a_reason_per_item_for_no_change():
+    with pytest.raises(ValueError) as e:
+        advisor.check_report({"brief": "x"}, CHECK, "s", 0)
+    assert "architecture" in str(e.value) and "tests" in str(e.value)
+    with pytest.raises(ValueError) as e:
+        advisor.check_report(READ, {**CHECK, "pivot": ""}, "s", 1)
+    assert "pivot" in str(e.value)
+    short = {k: "ok" for k in advisor.CHECKLIST}
+    with pytest.raises(ValueError) as e:
+        advisor.check_report(READ, short, "s", 0)                           # "no change" needs reasons
+    assert "at least" in str(e.value)
+    assert advisor.check_report(READ, short, "s", 2)["proposals"] == 2     # short answers are fine next to proposals
+    assert advisor.check_report(READ, CHECK, "no change", 0)["checklist"]["value"].startswith("checked value")
+
+
+def test_advisor_cannot_end_with_plain_done_and_a_hung_run_is_stopped(build, monkeypatch):
+    f = build
+    f.c.app.state.runs.done_grace = 0.3
+    out = {}
+
+    async def hangs(client, text, tools):
+        if text.startswith("Advisor check"):
+            try:
+                await tools.done("no changes", [])
+            except ValueError as e:
+                out["done"] = str(e)
+            await tools.advisor_report(READ, CHECK, "no change")
+            await asyncio.sleep(30)                                         # the CLI never ends the turn
+    f.script.on["advisor"] = hangs
+    r = f.ok(f.post("/advisor", {}), 201)
+    f.until(lambda: "moshpit_advisor_report" in out.get("done", ""), "done refused")
+    f.until(lambda: f.get(f"/runs/{r['run_id']}").json()["status"] == "finished", "run stopped after done")
+    ev = [e["payload"].get("event") for e in f.get(f"/runs/{r['run_id']}").json()["events"]]
+    assert "done_no_turn_end" in ev
 
 
 def test_accepted_proposal_is_applied_by_the_lead_and_a_rejected_one_is_written_down(build):

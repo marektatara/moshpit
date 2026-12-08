@@ -1,13 +1,34 @@
 import { useState } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
-import { api, isMissing, type Next } from '../api'
+import { api, isMissing, type AdvisorReport, type Next } from '../api'
 import { useAsync } from '../hooks'
 import { Avatar, Icon } from '../lib/avatar'
+import { Md } from '../lib/md'
 import { useProject } from '../Shell'
 import { PHASE_FUN, useStore } from '../store'
 import { Bar, Empty, ErrorBox, Guard, Loading, PageHead, PhaseBar, ago, screenPath, useAction } from '../ui'
 import { CrewCard, CrewLink, crewSorted } from './CrewCard'
 import { PassCard } from './Pass'
+
+const CHECK: [string, string][] = [['value', 'Value vs cost'], ['users', 'What users will do'], ['accountability', 'Accountability risks'], ['simpler', 'Simpler alternatives'], ['cut', 'What to cut'], ['missing', 'What is missing'], ['pivot', 'Pivot option']]
+
+function AdvisorReportView({ r }: { r: AdvisorReport }) {
+  return (
+    <details style={{ marginTop: 10 }}>
+      <summary className="plain" style={{ cursor: 'pointer' }}>Last report, {ago(r.at)}: {r.proposals} proposal{r.proposals === 1 ? '' : 's'}</summary>
+      <Md className="txt" text={r.summary} />
+      <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 12px', margin: '8px 0', fontSize: 13 }}>
+        {CHECK.map(([k, label]) => (
+          <div key={k} style={{ display: 'contents' }}>
+            <span className="plain">{label}</span><span>{r.checklist?.[k] || 'Not given'}</span>
+          </div>
+        ))}
+      </div>
+      <div className="plain" style={{ margin: '8px 0 4px' }}>What it read</div>
+      <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13 }}>{Object.entries(r.read || {}).map(([k, v]) => <li key={k}><b>{k}</b>: {v}</li>)}</ul>
+    </details>
+  )
+}
 
 const ICON: Record<string, string> = { sign: 'pen', send_back: 'undo', answer: 'mic', approve: 'ticket', start: 'msg', start_design: 'image', review_design: 'image', plan: 'map', dispatch: 'send', wait: 'hourglass', idle: 'disc' }
 
@@ -38,6 +59,7 @@ function AdvisorCard({ pid, tick }: { pid: string; tick: number }) {
           {(d?.triggers ?? []).length === 0
             ? <div className="note">No triggers yet. The advisor looks when something changes in the plan.</div>
             : <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13.5 }}>{(d?.triggers ?? []).slice(0, 3).map((t) => <li key={t.key}>{t.reason} <span className="plain">({t.kind}, {ago(t.fired_at)})</span></li>)}</ul>}
+          {d?.report && <AdvisorReportView r={d.report} />}
           {d?.spend && d.spend.budget_usd > 0 && <div style={{ marginTop: 10 }}><Bar value={d.spend.used_usd} total={d.spend.budget_usd} hot={d.spend.ratio > 0.85} /><span className="plain">Spent ${d.spend.used_usd.toFixed(2)} of ${d.spend.budget_usd.toFixed(2)}</span></div>}
           <div style={{ marginTop: 12 }}>
             {!asking

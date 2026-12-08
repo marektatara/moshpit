@@ -16,7 +16,8 @@ class RunTools(Protocol):
                      blocking: bool) -> str: ...
     async def answer(self, approval_id: str, answer: str, reason: str) -> str: ...
     async def propose(self, kind: str, title: str, why: str, effect_goal: str, effect_cost: str, effect_risk: str,
-                      changes: str) -> str: ...
+                      changes: str, confidence: str) -> str: ...
+    async def advisor_report(self, read: dict, checklist: dict, summary: str) -> str: ...
     async def brief_amend(self, proposal_id: str, section: str, text: str) -> str: ...
     async def replan(self, proposal_id: str, note: str) -> str: ...
     async def proposal_applied(self, proposal_id: str, note: str) -> str: ...
@@ -52,12 +53,12 @@ ROLE_TOOLS = {"analyst": ["brief_update", "discovery_ready", "challenge_write"],
               "architect": ["architecture_update", "estimate_write", "discovery_ready", "challenge_write",
                             "feasibility_write"],
               "designer": ["design_write"], "planner": ["plan_write", "task_cancel"], "reviewer": ["review_report"],
-              "fetcher": ["source_save", "source_failed"], "advisor": ["propose"]}
+              "fetcher": ["source_save", "source_failed"], "advisor": ["propose", "advisor_report"]}
 LEAD_TOOLS = ["decide", "escalate", "propose_role", "verdict_write", "answer", "brief_amend", "replan", "proposal_applied"]
 NO_PO = ("fetcher",)  # roles that never ask the PO
 ALL_NAMES = ["status", "ask", "ask_po", "handoff", "done", *LEAD_TOOLS, "brief_update", "architecture_update", "estimate_write",
              "discovery_ready", "challenge_write", "feasibility_write", "design_write", "plan_write", "review_report",
-             "source_save", "source_failed", "propose", "task_cancel"]
+             "source_save", "source_failed", "propose", "advisor_report", "task_cancel"]
 
 
 def tool_names(lead: bool, role_id: str | None = None) -> list[str]:
@@ -309,16 +310,34 @@ def build_tools(tools: RunTools, lead: bool = False, role_id: str | None = None)
         @tool("moshpit_propose",
               "Advisor only: propose a change for the PO to decide. kind is change, add, cut or pivot. why says what you "
               "saw, with numbers. effect_goal, effect_cost and effect_risk give the expected effect on each. changes "
-              "says what would change in the brief and the plan. At most 3 per run.",
+              "says what would change in the brief and the plan. confidence is low, medium or high. At most 3 per run.",
               {"type": "object", "properties": {
                   "kind": {"type": "string", "enum": ["change", "add", "cut", "pivot"]}, "title": {"type": "string"},
                   "why": {"type": "string"}, "effect_goal": {"type": "string"}, "effect_cost": {"type": "string"},
-                  "effect_risk": {"type": "string"}, "changes": {"type": "string"}},
-               "required": ["kind", "title", "why", "effect_goal", "effect_cost", "effect_risk", "changes"]})
+                  "effect_risk": {"type": "string"}, "changes": {"type": "string"},
+                  "confidence": {"type": "string", "enum": ["low", "medium", "high"]}},
+               "required": ["kind", "title", "why", "effect_goal", "effect_cost", "effect_risk", "changes",
+                            "confidence"]})
         async def propose(args):
             return await guarded(tools.propose, args["kind"], args["title"], args["why"], args["effect_goal"],
-                                 args["effect_cost"], args["effect_risk"], args["changes"])
+                                 args["effect_cost"], args["effect_risk"], args["changes"], args.get("confidence", ""))
         all_tools.append(propose)
+
+    if "advisor_report" in wanted:
+        @tool("moshpit_advisor_report",
+              "Advisor only: your closing report; it ends the run. read: one line per source (brief, architecture, "
+              "challenge, verdict, decisions, progress, tests) on what you took from it. checklist: your answer per "
+              "item (value, users, accountability, simpler, cut, missing, pivot). With no proposals every item needs "
+              "a reason. summary: two or three lines for the PO.",
+              {"type": "object", "properties": {
+                  "read": {"type": "object", "additionalProperties": {"type": "string"}},
+                  "checklist": {"type": "object", "additionalProperties": {"type": "string"}},
+                  "summary": {"type": "string"}},
+               "required": ["read", "checklist", "summary"]})
+        async def advisor_report(args):
+            return await guarded(tools.advisor_report, args.get("read") or {}, args.get("checklist") or {},
+                                 args.get("summary") or "")
+        all_tools.append(advisor_report)
 
     if "task_cancel" in wanted:
         @tool("moshpit_task_cancel",

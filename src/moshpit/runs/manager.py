@@ -253,6 +253,7 @@ class RunManager:
         self.ask_wait_s, self.auth_check = ask_wait_s, auth_check
         self.jitter_max_s, self.backoff_base_s, self.backoff_cap_s = jitter_max_s, backoff_base_s, backoff_cap_s
         self.poll_min_s, self.poll_on_start, self.idle_nudge = poll_min_s, poll_on_start, idle_nudge
+        self.done_grace = float(os.environ.get("MOSHPIT_DONE_GRACE", "120"))  # stop a run with done but no turn end
         self.global_cap = global_cap if global_cap is not None else _env_cap()
         # Seat thresholds over any window that has not reset: warn once per window, pause every run on the seat
         # until the window resets, then resume on its own (MOSHPIT_WARN_AT, MOSHPIT_PAUSE_AT).
@@ -886,6 +887,18 @@ class RunManager:
             return
         self._set_agent(live.project_id, live.agent_id, status="waiting", step="idle")
 
+    def watch_done(self, live: _Live) -> None:
+        """After done the run ends at its turn end. If no turn end comes (L-15: the CLI kept a run "running" for
+        15 minutes after done), stop it after `done_grace` seconds."""
+        async def watch():
+            await asyncio.sleep(self.done_grace)
+            if (live.project_id, live.run_id) in self.live and not live.paused:
+                self._event(live, None, "system", {"event": "done_no_turn_end", "after_s": self.done_grace})
+                await self.adapter.stop(live.handle, "completed")
+        t = asyncio.create_task(watch())
+        live.gate_tasks.add(t)
+        t.add_done_callback(live.gate_tasks.discard)
+
     async def _idle_stuck(self, live: _Live, last: str) -> None:
         """Ask the stuck gate: allow = continue with the decider's note, deny = stop the run."""
         self._set_agent(live.project_id, live.agent_id, status="stuck", step="ended without done")
@@ -1152,12 +1165,21 @@ class _Tools:
         return f"Recorded as {aid}. Go on with your recommendation; the answer comes as a message."
 
     async def propose(self, kind: str, title: str, why: str, effect_goal: str, effect_cost: str, effect_risk: str,
-                      changes: str) -> str:
+                      changes: str, confidence: str) -> str:
         if self.lv.role_id != "advisor":
             raise PermissionError("only the advisor proposes")
         a = self._flow().propose(self.lv.project_id, self.lv.agent_id, self.lv.run_id, kind, title, why, effect_goal,
-                                 effect_cost, effect_risk, changes)
+                                 effect_cost, effect_risk, changes, confidence)
         return f"Recorded as {a['id']} for the PO. You change nothing yourself."
+
+    async def advisor_report(self, read: dict, checklist: dict, summary: str) -> str:
+        if self.lv.role_id != "advisor":
+            raise PermissionError("only the advisor reports")
+        rep = self._flow().advisor_report(self.lv.project_id, self.lv.agent_id, self.lv.run_id, read, checklist, summary)
+        self.lv.done = True
+        self.m._event(self.lv, None, "system", {"event": "done", "summary": rep["summary"], "commits": []})
+        self.m.watch_done(self.lv)
+        return "Report saved for the PO. Stop now."
 
     async def brief_amend(self, proposal_id: str, section: str, text: str) -> str:
         self._lead_only()
@@ -1196,7 +1218,10 @@ class _Tools:
 
     async def done(self, summary: str, commits: list[str]) -> str:
         lv = self.lv
+        if lv.role_id == "advisor":
+            raise ValueError("the advisor ends with moshpit_advisor_report (what you read and the checklist)")
         lv.done = True
+        self.m.watch_done(lv)
         self.m._event(lv, None, "system", {"event": "done", "summary": summary, "commits": commits})
         if not lv.task_id:
             return "ok. Stop now."
@@ -1275,6 +1300,7 @@ class _Tools:
         out = await self._flow().review_report(self.lv.project_id, self.lv.agent_id, self.lv.run_id,
                                                self.lv.task_id, verdict, summary, findings)
         self.lv.done = True  # the review is the reviewer's whole job: the run ends at the turn end
+        self.m.watch_done(self.lv)
         return out
 
     async def decide(self, approval_id: str, decision: str, reason: str) -> str:
