@@ -975,6 +975,40 @@ class FlowService:
                         "Go on with the task.")
         return {"decision": d["id"]}
 
+    def stuck_answered(self, c, a: dict) -> dict:
+        """An agent's moshpit_ask was answered. The run gets the answer from its wait; here the answer is
+        written to the decisions file, and in Discovery the other role hears it too (L-6, L-7)."""
+        p, pl = self.project(c, a["project_id"]), a["payload"]
+        role = approvals._agent_role(c, p["id"], a["agent_id"])
+        if pl.get("questions"):
+            qs = [q.get("question") or q.get("text") or "" for q in pl["questions"]]
+            ans = a["answer"] if isinstance(a["answer"], dict) else {}
+            pairs = [(q, str(ans.get(q, ""))) for q in qs if ans.get(q) not in (None, "")] or \
+                [("; ".join(qs), po.answer_text(a["answer"]))]
+        else:
+            pairs = [(pl["question"], po.answer_text(a["answer"]))]
+        by = "human" if a["decider_kind"] == "human" else "lead (autonomous)"
+        asked = (a["agent_id"] or "moshpit") + (f" ({role})" if role else "")
+        ids = []
+        for q, ans in pairs:
+            d = po.add(c, p, q, ans, by=by, asked_by=asked, approval_id=a["id"], note=a["decision_note"] or "")
+            ids.append(d["id"])
+            audit.record(c, p["id"], "recorded decision", "decision", d["id"], {"approval": a["id"], "by": by},
+                         actor_type="agent" if a["decider_kind"] == "lead" else "human",
+                         actor_id=a["decided_by"] or self.actor)
+        c.commit()
+        publish(self.bus, p["id"], "inbox", event="decided", approval_id=a["id"], decision=ids[-1])
+        if p["current_phase"] == "discovery" and role in discovery.DOC_OF_ROLE:
+            text = "\n".join([f"FYI: the PO answered the {role} ({a['id']}). Use it if it touches your document."] +
+                              [f"Q: {q}\nA: {ans}" for q, ans in pairs])
+            for other in discovery.DOC_OF_ROLE:
+                if other != role:
+                    self._later(self._deliver_fyi, p["id"], other, text)
+        return {"decisions": ids}
+
+    async def _deliver_fyi(self, pid: str, role: str, text: str) -> None:
+        await self._deliver(pid, role, text, fresh=False)
+
     def override_decision(self, c, pid: str, did: str, answer: str, note: str = "") -> dict:
         """The PO replaces an answer (for example one the lead gave in autonomous mode)."""
         p = self.project(c, pid)
@@ -1218,6 +1252,9 @@ class FlowService:
             return self.question_decided(c, a)
         if a["gate"] == "proposal" and a["status"] in ("approved", "rejected"):
             return self.proposal_decided(c, a)
+        if a["gate"] == "stuck" and a["status"] == "answered" and \
+                (a["payload"].get("question") or a["payload"].get("questions")):
+            return self.stuck_answered(c, a)
         if a["status"] == "rejected" and a["gate"] == "phase" and a["payload"].get("phase_id") == "discovery":
             return self.discovery_rejected(c, a)  # the note goes to both agents, the stage goes back to working
         if a["status"] != "approved":

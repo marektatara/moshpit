@@ -451,3 +451,28 @@ def test_tools_refuse_the_wrong_role_and_the_wrong_stage(flow):
     f.until(lambda: len(out) == 6, "refusals")
     assert out == {"verdict": "PermissionError", "estimate": "PermissionError", "feasibility": "PermissionError",
                    "architecture": "PermissionError", "challenge": "GateError", "brief": "PermissionError"}
+
+
+def test_answered_question_becomes_a_decision_and_reaches_the_other_role(flow):
+    """L-6, L-7: a Discovery answer goes to the decisions file and the other role hears it."""
+    from moshpit.flow import po
+    f = flow
+
+    async def asker(client, text, tools):
+        if text.startswith("FYI"):
+            return
+        await tools.ask("Who signs off releases?", [], None)
+
+    async def waiter(client, text, tools):
+        await asyncio.sleep(2)  # stays live so the FYI is sent as a message
+
+    f.script.on["analyst"], f.script.on["architect"] = asker, waiter
+    f.ok(f.post("/discovery/messages", {"text": "go"}), 202)
+    q = f.until(lambda: f.approvals("stuck") and f.approvals("stuck")[-1], "question")
+    f.ok(f.decide(q["id"], "answer", answer="The team lead"))
+    d = f.until(lambda: po.list_decisions(f.repo) and po.list_decisions(f.repo)[0], "decision")
+    assert d["question"] == "Who signs off releases?" and d["answer"] == "The team lead"
+    assert "analyst" in d["asked_by"]
+    f.until(lambda: any(r == "architect" and t.startswith("FYI") and "The team lead" in t
+                        for r, t in f.script.calls), "FYI to the architect")
+    assert not any(r == "analyst" and t.startswith("FYI") for r, t in f.script.calls)
