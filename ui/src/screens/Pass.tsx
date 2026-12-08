@@ -29,6 +29,7 @@ function summary(a: Approval): string {
     return parts.filter(Boolean).join(' ')
   }
   if (a.gate === 'phase' && Array.isArray(p.incomplete) && p.incomplete.length) return `Open sections: ${p.incomplete.join(', ')}`
+  if (a.gate === 'merge' && Array.isArray(p.outside_owns) && p.outside_owns.length) return `Changes files outside its owns: ${p.outside_owns.join(', ')}`
   return ''
 }
 

@@ -216,6 +216,14 @@ def _changed_spec_gate(conn, bus, pid: str, item: str, agent_id, actor_type: str
                      {"from": "ready", "to": "spec", "note": "spec changed by a replan", "via": "plan"},
                      actor_type=actor_type, actor_id=actor_id)
         held.append(t["id"])
+    # L-53: tasks still in spec after an earlier changed-spec gate was rejected have no gate of their own; without
+    # them in held_tasks, approving the resubmitted spec released nothing.
+    for t in conn.execute("SELECT id FROM task WHERE project_id = ? AND item_id = ? AND status = 'spec' ORDER BY rowid",
+                          (pid, item)).fetchall():
+        if t["id"] not in held and not conn.execute(
+                "SELECT 1 FROM approval WHERE project_id = ? AND task_id = ? AND gate = 'spec' AND status = 'open'",
+                (pid, t["id"])).fetchone():
+            held.append(t["id"])
     conn.commit()
     res = approvals.raise_gate(conn, bus, pid, "spec", f"Approve changed spec {item}: {title}",
                                task_id=held[0] if held else None, agent_id=agent_id,

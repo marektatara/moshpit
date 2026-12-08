@@ -210,6 +210,9 @@ def test_triggers_fire_once_per_key(build):
         assert keys == {"milestone:M1", "scope:tasks:1"}
     from moshpit.flow import discovery
     with flow.conn() as c:
+        # db.now() has one-second steps: a change in the same second as the sign is not "after" it. Sign earlier.
+        c.execute("UPDATE phase SET ended_at = '2000-01-01T00:00:00+00:00' WHERE project_id = 'demo' AND id = 'discovery'")
+        c.commit()
         discovery.update_section(c, None, flow.project(c, "demo"), "scope", "Phase 1 grows.", None,
                                  actor_type="human", actor_id="t")
         assert any(t["key"].startswith("scope:brief:") for t in advisor.check(c, flow.project(c, "demo")))

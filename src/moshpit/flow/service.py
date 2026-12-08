@@ -1054,12 +1054,46 @@ class FlowService:
                                 + merged.get("log_tail", "")[-800:])
         payload = {"branch": t["branch"], "reviewed": bool(rev), "merged_with_main": "tests pass",
                    "results": {k: v["outcome"] for k, v in checks.latest(c, pid, tid).items()}}
+        outside = hygiene.outside_owns(p["repo_path"], p["main_branch"], t["branch"], (json.loads(t["owns"]) if isinstance(t.get("owns"), str) else t.get("owns") or []))
+        if outside:  # L-54: the reviewer can miss these; the gate shows them
+            payload["outside_owns"] = outside
         if found["dependency_files"]:  # D-29: a dependency change is always the human's call
             payload["dependency_files"] = found["dependency_files"]
         res = approvals.raise_gate(c, self.bus, pid, "merge", f"Merge {t['branch']}: {t['title']}"
-                                   + (" (changes dependencies)" if found["dependency_files"] else ""), task_id=tid,
+                                   + (" (changes dependencies)" if found["dependency_files"] else "")
+                                   + (f" (changes {len(outside)} file(s) outside its owns)" if outside else ""),
+                                   task_id=tid,
                                    role=t["role_id"], payload=payload)
         return self._gate_out(c, res)
+
+    def spec_rejected(self, c, a: dict) -> dict:
+        """L-52: a rejected spec goes back to the planner with the human's note. The planner's run had often ended, so
+        the note reached nobody and the task sat in spec."""
+        pid = a["project_id"]
+        item = (a["payload"] or {}).get("item_id")
+        if not item and a["task_id"]:
+            item = tasks.get(c, pid, a["task_id"])["item_id"]
+        if not item:
+            return {}
+        note = (a["decision_note"] or "").strip() or "No note given. Ask the PO with moshpit_ask what to change."
+        text = (f"The PO rejected the spec of {item} ({a['id']}). The note:\n\n{note}\n\nWrite the plan again with "
+                f"moshpit_plan_write: keep everything else as it is and change {item} only as the note asks.")
+        self._later(self._to_planner, pid, text)
+        return {"sent_to_planner": item}
+
+    async def _to_planner(self, pid: str, text: str) -> None:
+        for _ in range(self.max_tries):
+            run = self.live_run(pid, "planner")
+            if not run:
+                await self._start(pid, "planner", text)
+                return
+            try:
+                await self.get_mgr().send_message(pid, run, text)
+                return
+            except RunError as e:
+                if e.code not in ("TURN_RUNNING", "SEAT_PAUSED", "RUN_NOT_ACTIVE"):
+                    raise
+                await asyncio.sleep(self.poll_s)
 
     def merge_rejected(self, c, a: dict) -> dict:
         """L-35: a rejected merge goes back to the agent that built it, with the human's note as its prompt."""
@@ -1440,6 +1474,8 @@ class FlowService:
             return self.proposal_decided(c, a)
         if a["gate"] == "merge" and a["status"] == "rejected" and a["task_id"]:
             return self.merge_rejected(c, a)
+        if a["gate"] == "spec" and a["status"] == "rejected":
+            return self.spec_rejected(c, a)
         if a["gate"] == "dependency" and a["status"] == "rejected" and a.get("run_id"):
             note = (a["decision_note"] or "").strip()
             self._later(self.get_mgr().deliver, a["project_id"], a["run_id"],

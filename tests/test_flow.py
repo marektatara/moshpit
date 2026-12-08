@@ -997,3 +997,56 @@ def test_request_changes_waits_for_the_designer_turn_to_end(design_flow):
     res = f.ok(f.post("/design/request-changes"), 201)                    # in the gap: no 409
     assert res["version"] == 2 and res["comments_sent"] == 1
     f.until(lambda: "Design v2: home" in f.git("log", "--format=%s"), "v2 written")
+
+
+def test_a_rejected_changed_spec_goes_to_the_planner_and_its_resubmit_releases_the_task(build_flow):
+    """L-52: the rejection note reaches the planner. L-53: the resubmitted spec holds the task the rejected gate left in
+    spec, and approving it makes the task ready again."""
+    import asyncio
+    import threading
+    f = build_flow
+    item = PLAN["milestones"][0]["items"][0]
+    changed = {"milestones": [{"id": "M1", "name": "Core", "items": [dict(item, spec="1. add(1, 2) returns 3.\n2. x.")]}]}
+    fixed = {"milestones": [{"id": "M1", "name": "Core", "items": [dict(item, spec="1. add(1, 2) returns 3.\n2. y.")]}]}
+    go, notes = threading.Event(), []
+
+    async def planner(client, text, tools):
+        if text.startswith("The PO rejected"):
+            notes.append(text)
+            await tools.plan_write(fixed)
+            return
+        await tools.plan_write(PLAN)
+        while not go.is_set():
+            await asyncio.sleep(0.02)
+        await tools.plan_write(changed)
+
+    f.script.on["planner"] = planner
+    f.ok(f.post("/planning/start"), 201)
+    first = f.until(lambda: [a["id"] for a in f.approvals("spec")], "spec gate")
+    f.ok(f.decide(first[0]))
+    tid = f.get("/tasks").json()["items"][0]["id"]
+    go.set()
+    g1 = f.until(lambda: [a for a in f.approvals("spec") if a["payload"].get("changed")], "changed spec gate")[0]
+    f.ok(f.decide(g1["id"], "reject", note="say what x is"))
+    assert f.task(tid)["status"] == "spec"
+    f.until(lambda: notes, "note sent to the planner")
+    assert "say what x is" in notes[0] and g1["id"] in notes[0]
+    g2 = f.until(lambda: [a for a in f.approvals("spec") if a["id"] != g1["id"]], "resubmitted gate")[0]
+    assert g2["payload"]["held_tasks"] == [tid]
+    f.ok(f.decide(g2["id"]))
+    assert f.task(tid)["status"] == "ready" and f.get("/specs/R-1").json()["status"] == "approved"
+
+
+def test_the_merge_gate_names_files_outside_the_task_owns(build_flow):
+    """L-54: the reviewer missed a file the task does not own; the merge gate now shows such files itself."""
+    f = build_flow
+
+    async def reviewer(client, text, tools):
+        await tools.review_report("approve", "ok", [])
+
+    f.script.on["reviewer"] = reviewer
+    tid = build_one(f)[0]                                     # owns implement_add.py, writes add.py
+    f.until(lambda: f.get(f"/tasks/{tid}/checks").json()["reviews"], "review")
+    a = f.ok(f.post(f"/tasks/{tid}/merge-request"), 201)["approval"]
+    assert a["payload"]["outside_owns"] == ["add.py"]
+    assert "1 file(s) outside its owns" in a["title"]

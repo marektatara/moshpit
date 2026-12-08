@@ -48,3 +48,13 @@ def message(found: dict) -> str:
 
 
 __all__ = ["scan", "message", "Path"]
+
+
+def outside_owns(repo: str, base: str, branch: str, owns: list[str]) -> list[str]:
+    """L-54: files the branch changes that the task does not own (a file, or a file inside an owned folder). Empty
+    when the task has no owns list (older plans)."""
+    owned = [o.strip().strip("/").removeprefix("./") for o in owns if o.strip()]
+    if not owned:
+        return []
+    files = [f for f in _git(repo, "diff", "--name-only", f"{base}...{branch}").splitlines() if f]
+    return [f for f in files if not any(f == o or f.startswith(o + "/") for o in owned)]
