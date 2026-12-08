@@ -906,6 +906,7 @@ def test_busy_database_does_not_kill_the_event_pump(env, monkeypatch):
     env.sdk.behavior = finish_behavior()
     tid = env.task()
     real, fails = env.mgr._on_event, {"n": 0}
+    env.mgr.db_retry_s = 0.01
 
     async def flaky(live, ev):
         if fails["n"] < 3:

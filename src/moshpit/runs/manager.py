@@ -256,6 +256,7 @@ class RunManager:
         self.jitter_max_s, self.backoff_base_s, self.backoff_cap_s = jitter_max_s, backoff_base_s, backoff_cap_s
         self.poll_min_s, self.poll_on_start, self.idle_nudge = poll_min_s, poll_on_start, idle_nudge
         self.done_grace = float(os.environ.get("MOSHPIT_DONE_GRACE", "120"))  # stop a run with done but no turn end
+        self.db_retry_s = 0.5  # back-off step when the database is busy (L-19)
         self.global_cap = global_cap if global_cap is not None else _env_cap()
         # Seat thresholds over any window that has not reset: warn once per window, pause every run on the seat
         # until the window resets, then resume on its own (MOSHPIT_WARN_AT, MOSHPIT_PAUSE_AT).
@@ -663,7 +664,7 @@ class RunManager:
             except sqlite3.OperationalError as ex:
                 if "locked" not in str(ex) and "busy" not in str(ex):
                     raise
-                await asyncio.sleep(0.5 * (attempt + 1))
+                await asyncio.sleep(self.db_retry_s * (attempt + 1))
         print(f"moshpit: dropped event {ev.kind} of {live.run_id}: database busy", file=sys.stderr)
 
     async def _on_event(self, live: _Live, ev: WorkerEvent) -> None:
@@ -941,7 +942,7 @@ class RunManager:
                 self._set_agent(live.project_id, live.agent_id, status=agent_status, ended_at=db.now())
                 break
             except sqlite3.OperationalError:
-                await asyncio.sleep(0.5 * (attempt + 1))
+                await asyncio.sleep(self.db_retry_s * (attempt + 1))
         if reason == "handoff":
             await self._handoff_run(live)
         elif live.lead and status == "failed" and self.lead_exit_hook:
