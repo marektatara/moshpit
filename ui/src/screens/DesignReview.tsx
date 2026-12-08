@@ -3,6 +3,7 @@ import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { api } from '../api'
 import { useAsync } from '../hooks'
 import { Icon } from '../lib/avatar'
+import { Md } from '../lib/md'
 import { useProject } from '../Shell'
 import { Confirm, Empty, ErrorBox, Guard, NoteDialog, PageHead, useAction } from '../ui'
 
@@ -68,7 +69,9 @@ export default function DesignReview() {
             <div className="card" style={{ marginBottom: 14 }}>
               <div className="row wrap"><b>Feasibility</b><span className="plain">architect's check</span>
                 {feas ? <span className={`pill ${FEAS[feas.verdict]?.cls ?? ''}`}>{FEAS[feas.verdict]?.text ?? feas.verdict}</span> : <span className="pill">Not checked yet</span>}</div>
-              <div className="muted" style={{ marginTop: 6 }}>{feas?.notes || 'When a new version is saved, the architect checks it against the architecture and leaves a note here.'}</div>
+              {feas?.notes
+                ? <Md className="muted" text={feas.notes} />
+                : <div className="muted" style={{ marginTop: 6 }}>When a new version is saved, the architect checks it against the architecture and leaves a note here.</div>}
             </div>
             {v.screens.length === 0 ? <Empty icon="image" title="No screens in this version">Screenshots appear when the designer saves screens.</Empty> : (
               <div className="shots">
