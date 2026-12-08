@@ -159,3 +159,29 @@ def test_unknown_event_kind_rejected(tmp_path):
     db.init_db(tmp_path / "x.db")
     with pytest.raises(ValueError):
         append_run_event(db.connect(tmp_path / "x.db"), None, "p", "r", "bogus")
+
+
+def test_new_project_gets_a_neutral_git_identity_and_actor(client, tmp_path, monkeypatch):
+    """L-21: agents see the repo's git user, and the actor goes into repo files: neither may be a person's name."""
+    import subprocess
+    monkeypatch.delenv("MOSHPIT_ACTOR", raising=False)
+    assert client.app_state.actor == "po"
+    r = client.post("/v1/projects", json={"name": "Fresh", "repo_path": str(tmp_path / "fresh"), "create_repo": True})
+    assert r.status_code == 201, r.text
+
+    def cfg(k):
+        return subprocess.run(["git", "-C", str(tmp_path / "fresh"), "config", "--local", "--get", k],
+                              capture_output=True, text=True).stdout.strip()
+    assert cfg("user.name") == "fresh-po" and cfg("user.email") == "fresh-po@noreply.invalid"
+    log = subprocess.run(["git", "-C", str(tmp_path / "fresh"), "log", "--format=%an <%ae>"],
+                         capture_output=True, text=True).stdout.split("\n")
+    assert {line for line in log if line} == {"fresh-po <fresh-po@noreply.invalid>"}
+
+
+def test_an_existing_repo_identity_is_kept(client, repo):
+    import subprocess
+    subprocess.run(["git", "-C", str(repo), "config", "--local", "user.name", "team-bot"], check=True)
+    assert client.post("/v1/projects", json={"name": "Demo", "repo_path": str(repo)}).status_code == 201
+    name = subprocess.run(["git", "-C", str(repo), "config", "--local", "--get", "user.name"],
+                          capture_output=True, text=True).stdout.strip()
+    assert name == "team-bot"

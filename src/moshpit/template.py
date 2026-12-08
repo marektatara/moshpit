@@ -60,10 +60,22 @@ def _set_options(project_yaml: Path, project_type: str | None, share: float | No
     project_yaml.write_text(text)
 
 
-def git_init(repo: Path) -> None:
+def ensure_identity(repo: Path | str, project_id: str) -> bool:
+    """Give the repo a neutral local git identity if it has none. Claude Code shows the repo's git user to every
+    agent, so a person's name there reaches the crew and its output (L-21). True when it was set."""
+    if git(repo, "config", "--local", "--get", "user.name", check=False).stdout.strip():
+        return False
+    git(repo, "config", "--local", "user.name", f"{project_id}-po")
+    git(repo, "config", "--local", "user.email", f"{project_id}-po@noreply.invalid")
+    return True
+
+
+def git_init(repo: Path, project_id: str | None = None) -> None:
     """Make `repo` a git repository on main with an empty first commit (local identity only if none is set)."""
     repo.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], capture_output=True, text=True, check=True)
+    if project_id:
+        ensure_identity(repo, project_id)
     msg = ["commit", "-q", "--allow-empty", "-m", "Initial commit"]
     if git(repo, *msg, check=False).returncode != 0:
         git(repo, "-c", "user.name=moshpit", "-c", "user.email=moshpit@localhost", *msg)

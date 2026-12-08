@@ -1,6 +1,5 @@
 """REST API (FastAPI). Every state change writes an audit event in the same transaction."""
 
-import getpass
 import json
 import os
 import secrets
@@ -34,7 +33,7 @@ from moshpit.runs.routes import install as install_run_routes
 from moshpit.sync import ProjectExists, sync_project
 from moshpit.integrations.plane import PlaneSync
 from moshpit.project_types import PROJECT_TYPE_IDS, PROJECT_TYPES
-from moshpit.template import TemplateError, git_init, slugify, write_template
+from moshpit.template import TemplateError, ensure_identity, git_init, slugify, write_template
 from moshpit.worktree import WorktreeError, WorktreeManager
 
 
@@ -149,10 +148,11 @@ async def create_project_from(app: FastAPI, conn: sqlite3.Connection, body: Crea
             raise ApiError(409, "REPO_NOT_EMPTY",
                            f"{body.repo_path} exists, is not empty and is not a git repository")
         try:
-            git_init(repo)
+            git_init(repo, pid)
         except (OSError, subprocess.CalledProcessError) as e:
             raise ApiError(409, "REPO_INIT_FAILED", f"cannot create the repository: {e}")
     try:
+        ensure_identity(repo, pid)
         if not (repo / ".moshpit").exists():
             write_template(repo, body.name, pid, project_type=body.project_type, share=body.share)
         sync_project(conn, repo, actor_id=app.state.actor)
@@ -209,7 +209,8 @@ def create_app(db_path: Path | str | None = None, lead_auto: bool = False,
     db.init_db(path)
     app = FastAPI(title="moshpit", version="0.1.0")
     app.state.bus = EventBus()
-    app.state.actor = getpass.getuser()
+    # the human actor's label in records and repo files: never the OS user name (L-21)
+    app.state.actor = os.environ.get("MOSHPIT_ACTOR") or "po"
     app.state.db_path = path
     install_gate_routes(app)
     app.state.gate_client = EngineGate(path, app.state.bus)  # workers ask the real gate engine
