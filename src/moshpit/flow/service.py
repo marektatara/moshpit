@@ -558,10 +558,28 @@ class FlowService:
                                             "skipped": skipped})
         return self._gate_out(c, res)
 
+    def send_back_discovery(self, c, pid: str, note: str) -> dict:
+        """The PO sends Discovery back to fix: ready, challenge and verdict reset, the note goes to both roles,
+        and the challenge runs again when both mark ready. No gate is needed for this."""
+        p = self.project(c, pid)
+        self.require_phase(p, "discovery")
+        note = (note or "").strip()
+        if not note:
+            raise GateError(422, "NOTE_REQUIRED", "say what to fix")
+        if discovery.state(c, p)["stage"] == "not_started":
+            raise GateError(409, "NOT_STARTED", "Discovery has not started")
+        discovery.set_state(c, p, self.bus, stage="working", ba_ready=False, architect_ready=False,
+                            ba_challenged=False, architect_challenged=False, verdict=None)
+        audit.record(c, pid, "sent back discovery", "discovery", pid, {"note": note[:2000]}, actor_id=self.actor)
+        c.commit()
+        self._later(self._reject_notice, pid, note)
+        return {"discovery": "back to working"}
+
     async def _reject_notice(self, pid: str, note: str | None) -> None:
-        text = ("The human did not sign the brief and the architecture."
+        text = ("The human sent Discovery back to fix."
                 + (f" Note: {note}" if note else "") +
-                " Update your document, then call moshpit_discovery_ready again.")
+                " Update your document, then call moshpit_discovery_ready again. The challenge round runs again"
+                " when both documents are ready.")
         for role in discovery.DOC_OF_ROLE:
             await self._deliver(pid, role, text)
 

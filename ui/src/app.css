@@ -288,3 +288,11 @@ a.chip { text-decoration: none; }
 .src { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: 1px solid var(--seam); border-radius: 6px; min-width: 0; }
 .src .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .snap { white-space: pre-wrap; word-break: break-word; max-height: 60vh; overflow: auto; font: 13px/1.5 var(--mono, monospace); margin: 0; }
+
+/* agent text rendered from markdown (lib/md.tsx) */
+.md { white-space: normal; }
+.md p { margin: 0 0 .5em; }
+.md p:last-child, .md ul:last-child, .md ol:last-child { margin-bottom: 0; }
+.md ul, .md ol { margin: 0 0 .5em; padding-left: 1.3em; }
+.md li { margin: .15em 0; }
+.md code { font-family: var(--mono, monospace); font-size: .92em; padding: 0 .25em; border-radius: 3px; background: rgba(255,255,255,.07); }

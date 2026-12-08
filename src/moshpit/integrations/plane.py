@@ -1,0 +1,386 @@
+"""One-way sync from moshpit to Plane, through the user's own "plane" MCP server.
+
+moshpit's sync process (never an agent) starts the stdio server named in ~/.claude.json at sync time and
+calls its tools with the mcp client library. The server's env values (the Plane token) are read at launch
+and handed to the child process only. They are never copied, logged or audited.
+
+Every call goes through PlaneApi.call: an allow list of tool and action pairs, and a project_id that must
+equal the configured one. Anything else raises PlaneScopeError and is audited "plane write refused".
+Text that comes back from Plane is data. It is never used as an instruction."""
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+from pathlib import Path
+
+from moshpit import audit, db
+from moshpit.flow import plan
+from moshpit.integrations import config
+
+log = logging.getLogger("moshpit.plane")
+
+DEFAULT_MCP_CONFIG = "~/.claude.json"
+EXTERNAL_SOURCE = "moshpit"
+ALLOWED = {
+    "state": {"list"},
+    "module": {"list", "create", "update", "manage_workitems"},
+    "workitem": {"list", "create", "update", "manage_label"},
+}
+READ_ONLY = {"list"}
+
+# moshpit status -> Plane state name, and the Plane groups to fall back on when the name is missing
+TASK_STATE = {"backlog": "Todo", "spec": "Todo", "ready": "Todo", "building": "In Progress", "review": "In Review",
+              "done": "Done", "cancelled": "Cancelled", "stuck": "In Progress"}
+ITEM_STATE = {"backlog": "Todo", "spec": "Todo", "building": "In Progress", "done": "Done"}
+GROUPS = {"Todo": ("unstarted", "backlog"), "In Progress": ("started",), "In Review": ("started",),
+          "Done": ("completed",), "Cancelled": ("cancelled",)}
+MODULE_STATUS = {"done": "completed", "active": "in-progress", "planned": "planned"}
+
+
+class PlaneScopeError(Exception):
+    """A call outside the allow list or outside the configured project."""
+
+
+class PlaneError(Exception):
+    pass
+
+
+class NoPlaneServer(Exception):
+    """No "plane" server in the MCP config, or it cannot be launched."""
+
+
+def check_call(project_id: str, tool: str, args: dict) -> None:
+    """The one gate for every call: allowed tool and action, and project_id equal to the configured one."""
+    action = args.get("action")
+    if action not in ALLOWED.get(tool, ()):
+        raise PlaneScopeError(f"{tool}.{action} is not allowed")
+    if not args.get("project_id"):
+        raise PlaneScopeError(f"{tool}.{action} has no project_id")
+    if args["project_id"] != project_id:
+        raise PlaneScopeError(f"{tool}.{action} is for another project")
+
+
+class PlaneApi:
+    def __init__(self, session, project_id: str, record):
+        """session: has `async call_tool(name, args)` that returns the parsed result. record(action, detail)
+        writes one audit entry."""
+        self.session, self.project_id, self.record = session, project_id, record
+
+    async def call(self, tool: str, args: dict, local_id: str | None = None):
+        try:
+            check_call(self.project_id, tool, args)
+        except PlaneScopeError as e:
+            self.record("plane write refused", {"tool": tool, "action": args.get("action"), "local_id": local_id,
+                                                "reason": str(e)})
+            raise
+        data = await self.session.call_tool(tool, args)
+        if args["action"] not in READ_ONLY:
+            pid = data.get("id") if isinstance(data, dict) else None
+            plane_id = pid if isinstance(pid, str) else args.get("workitem_id") or args.get("module_id")
+            self.record("plane write", {"tool": tool, "action": args["action"], "plane_id": plane_id,
+                                        "local_id": local_id})
+        return data
+
+
+def _items(data) -> list[dict]:
+    if isinstance(data, dict):
+        data = data.get("results") or data.get("items") or data.get("data") or []
+    return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+
+
+def _id(data) -> str:
+    v = data.get("id") if isinstance(data, dict) else None
+    if not isinstance(v, str) or not v:
+        raise PlaneError("Plane gave no id for the new object")
+    return v
+
+
+class States:
+    def __init__(self, rows: list[dict]):
+        self.rows = rows
+
+    def resolve(self, name: str) -> str:
+        """State id by name (any case); else by group; In Review falls back to In Progress."""
+        for r in self.rows:
+            if str(r.get("name", "")).lower() == name.lower() and r.get("id"):
+                return r["id"]
+        for g in GROUPS.get(name, ()):
+            for r in self.rows:
+                if r.get("group") == g and r.get("id"):
+                    return r["id"]
+        raise PlaneError(f"no Plane state for '{name}'")
+
+
+# the real session ---------------------------------------------------------------------------------
+
+def load_server(config_path: str | Path, name: str) -> dict:
+    try:
+        doc = json.loads(Path(config_path).expanduser().read_text())
+    except (OSError, ValueError):
+        raise NoPlaneServer("MCP config not readable") from None
+    servers = doc.get("mcpServers") if isinstance(doc, dict) else None
+    srv = servers.get(name) if isinstance(servers, dict) else None
+    if not isinstance(srv, dict) or not isinstance(srv.get("command"), str) or not srv["command"]:
+        raise NoPlaneServer(f"no '{name}' server in the MCP config")
+    return srv
+
+
+class _McpSession:
+    def __init__(self, session, secrets: list[str]):
+        self._s, self._secrets = session, secrets
+
+    def _clean(self, text: str) -> str:
+        for s in self._secrets:
+            text = text.replace(s, "***")
+        return text[:200]
+
+    async def call_tool(self, name: str, args: dict):
+        res = await self._s.call_tool(name, args)
+        text = " ".join(getattr(b, "text", "") or "" for b in res.content)
+        if getattr(res, "is_error", False):
+            raise PlaneError(self._clean(text))
+        if getattr(res, "structured_content", None) is not None:
+            return res.structured_content
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+
+@contextlib.asynccontextmanager
+async def stdio_session(cfg: dict):
+    """Launch the configured stdio MCP server and give a session. Raises NoPlaneServer if that fails."""
+    from mcp.client import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    srv = load_server(cfg.get("mcp_config") or DEFAULT_MCP_CONFIG, cfg.get("server") or "plane")
+    env = {str(k): str(v) for k, v in (srv.get("env") or {}).items()}
+    params = StdioServerParameters(command=srv["command"], args=[str(a) for a in srv.get("args") or []],
+                                   env=env or None)
+    secrets = [v for v in env.values() if len(v) >= 4]
+    with open(os.devnull, "w") as errlog:
+        async with contextlib.AsyncExitStack() as stack:
+            try:
+                read, write = await stack.enter_async_context(stdio_client(params, errlog=errlog))
+                sess = await stack.enter_async_context(ClientSession(read, write))
+                await asyncio.wait_for(sess.initialize(), 60)
+            except Exception as e:  # the type only: a message could carry env values
+                raise NoPlaneServer(type(e).__name__) from None
+            yield _McpSession(sess, secrets)
+
+
+def _has(e: BaseException, cls) -> bool:
+    if isinstance(e, cls):
+        return True
+    return isinstance(e, BaseExceptionGroup) and any(_has(x, cls) for x in e.exceptions)
+
+
+def _fp(*parts) -> str:
+    return hashlib.sha1(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:16]
+
+
+# the sync ---------------------------------------------------------------------------------------
+
+class PlaneSync:
+    def __init__(self, db_path: Path | str, bus, *, session_factory=None, sleep=asyncio.sleep,
+                 backoff: tuple[float, ...] = (1, 4, 16), debounce_s: float = 1.0):
+        self.db_path, self.bus = Path(db_path), bus
+        self.factory = session_factory or stdio_session
+        self.sleep, self.backoff, self.debounce_s = sleep, backoff, debounce_s
+        self.status: dict[str, str] = {}  # project -> "ok", "off", "disabled: ...", "failed"
+        self._disabled: set[str] = set()
+        self._states: dict[str, States] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._dirty: dict[str, set[str]] = {}
+        self._timers: dict[tuple[str, str], asyncio.Task] = {}
+        self._q = None
+        self._task: asyncio.Task | None = None
+
+    @property
+    def data_dir(self) -> Path:
+        return self.db_path.parent
+
+    def _cfg(self, pid: str) -> dict | None:
+        cfg = config.section(self.data_dir, pid, "plane")
+        return cfg if cfg and cfg.get("project_id") else None
+
+    def _audit(self, pid: str, action: str, detail: dict, object_id: str = "-") -> None:
+        conn = db.connect(self.db_path)
+        try:
+            audit.record(conn, pid, action, "plane", str(detail.get("local_id") or object_id), detail,
+                         actor_type="moshpit", actor_id="moshpit")
+            conn.commit()
+        finally:
+            conn.close()
+
+    # bus listener -----------------------------------------------------------------------------
+
+    async def start(self) -> None:
+        self._q = self.bus.subscribe()
+        self._task = asyncio.create_task(self._loop(self._q))
+
+    async def stop(self) -> None:
+        if self._task:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._task
+        for t in self._timers.values():
+            t.cancel()
+        self._timers.clear()
+        if self._q:
+            self.bus.unsubscribe(self._q)
+        self._task = self._q = None
+
+    async def _loop(self, q) -> None:
+        while True:
+            ev = await q.get()
+            pid, kind = ev.get("project_id"), ev.get("kind")
+            if not pid or kind not in ("task", "plan"):
+                continue
+            with contextlib.suppress(Exception):
+                if self._cfg(pid):
+                    self.schedule(pid, ev.get("task_id") or "plan")
+
+    def schedule(self, pid: str, key: str) -> None:
+        """Run a sync after `debounce_s` of quiet for this task (or for the plan). Never blocks the caller."""
+        self._dirty.setdefault(pid, set()).add(key)
+        old = self._timers.get((pid, key))
+        if old and not old.done():
+            old.cancel()
+        self._timers[(pid, key)] = asyncio.create_task(self._fire(pid, key))
+
+    async def _fire(self, pid: str, key: str) -> None:
+        await self.sleep(self.debounce_s)
+        async with self._locks.setdefault(pid, asyncio.Lock()):
+            if key not in self._dirty.get(pid, set()):
+                return  # an earlier sync already covered it
+            self._dirty[pid].clear()
+            with contextlib.suppress(Exception):
+                await self.sync_project(pid)
+
+    # one sync with retries ---------------------------------------------------------------------
+
+    def _disable(self, pid: str) -> None:
+        self.status[pid] = "disabled: no plane MCP server"
+        if pid not in self._disabled:
+            self._disabled.add(pid)
+            log.warning("plane sync disabled: no plane MCP server")
+            self._audit(pid, "plane sync disabled", {"reason": "no plane MCP server"})
+
+    async def sync_project(self, pid: str) -> dict:
+        """Create or update the Plane objects of the project. Idempotent. Failures are retried with backoff
+        and end in an audit entry, never in an exception."""
+        cfg = self._cfg(pid)
+        if not cfg:
+            self.status[pid] = "off"
+            return {"status": "off"}
+        last = "error"
+        for attempt in range(len(self.backoff) + 1):
+            try:
+                async with self.factory(cfg) as session:
+                    api = PlaneApi(session, str(cfg["project_id"]), lambda a, d: self._audit(pid, a, d))
+                    writes = await self._sync(api, pid, cfg)
+                self.status[pid] = "ok"
+                return {"status": "ok", "writes": writes}
+            except NoPlaneServer:
+                self._disable(pid)
+                return {"status": "disabled"}
+            except BaseException as e:
+                if isinstance(e, (asyncio.CancelledError, KeyboardInterrupt)):
+                    raise
+                if _has(e, PlaneScopeError):
+                    self.status[pid] = "refused"
+                    return {"status": "refused"}
+                last = str(e)[:200] if isinstance(e, PlaneError) else type(e).__name__
+                if attempt < len(self.backoff):
+                    await self.sleep(self.backoff[attempt])
+        self.status[pid] = "failed"
+        self._audit(pid, "plane sync failed", {"error": last, "attempts": len(self.backoff) + 1})
+        return {"status": "failed", "error": last}
+
+    async def _sync(self, api: PlaneApi, pid: str, cfg: dict) -> int:
+        P = api.project_id
+        states = self._states.get(pid)
+        if states is None:
+            states = self._states[pid] = States(_items(await api.call("state", {"action": "list", "project_id": P})))
+        conn = db.connect(self.db_path)
+        writes = 0
+        try:
+            road = plan.get_roadmap(conn, pid)
+            specs = {r["item_id"]: r["body"] for r in conn.execute("SELECT item_id, body FROM spec WHERE project_id = ?", (pid,))}
+            plane_item: dict[str, str] = {}
+            for m in road["milestones"]:
+                module_id = None
+                link = self._link(conn, pid, "module", m["id"])
+                fp = _fp(m["name"], m["status"])
+                args = {"project_id": P, "name": m["name"], "description": f"moshpit milestone {m['id']}",
+                        "status": MODULE_STATUS.get(m["status"], "planned")}
+                if not link:
+                    module_id = _id(await api.call("module", {"action": "create", **args}, m["id"]))
+                    self._set_link(conn, pid, "module", m["id"], module_id, fp)
+                    writes += 1
+                else:
+                    module_id = link["plane_id"]
+                    if link["fingerprint"] != fp:
+                        await api.call("module", {"action": "update", "module_id": module_id, **args}, m["id"])
+                        self._set_link(conn, pid, "module", m["id"], module_id, fp)
+                        writes += 1
+                for it in m["items"]:
+                    iid, new = await self._upsert(conn, api, pid, "item", it["id"], it["title"],
+                                                  (specs.get(it["id"]) or "")[:3000],
+                                                  states.resolve(ITEM_STATE.get(it["status"], "Todo")), None)
+                    plane_item[it["id"]] = iid
+                    writes += bool(new is not None)
+                    if new is True:  # first time: put the work item into its module
+                        await api.call("module", {"action": "manage_workitems", "project_id": P, "module_id": module_id,
+                                                  "add_ids": iid}, it["id"])
+                    for t in it["tasks"]:
+                        name = TASK_STATE.get(t["status"], "Todo")
+                        tid, tnew = await self._upsert(conn, api, pid, "task", t["id"], t["title"], "",
+                                                       states.resolve(name), iid, extra=t["status"] == "stuck")
+                        writes += bool(tnew is not None)
+                        label = cfg.get("stuck_label_id")
+                        if tnew is not None and t["status"] == "stuck" and label:
+                            await api.call("workitem", {"action": "manage_label", "project_id": P, "workitem_id": tid,
+                                                        "add_label_id": str(label)}, t["id"])
+        finally:
+            conn.close()
+        return writes
+
+    async def _upsert(self, conn, api, pid, kind, local_id, title, body, state_id, parent, extra=False):
+        """Create or update one work item. Returns (plane id, True if created / False if updated / None if unchanged)."""
+        P = api.project_id
+        fp = _fp(title, body, state_id, parent, extra)
+        link = self._link(conn, pid, kind, local_id)
+        args = {"project_id": P, "name": title, "state": state_id}
+        if body:
+            args["description_stripped"] = body
+        if link and link["fingerprint"] == fp:
+            return link["plane_id"], None
+        if link:
+            await api.call("workitem", {"action": "update", "workitem_id": link["plane_id"], **args}, local_id)
+            self._set_link(conn, pid, kind, local_id, link["plane_id"], fp)
+            return link["plane_id"], False
+        create = {"action": "create", **args, "external_source": EXTERNAL_SOURCE, "external_id": f"{pid}:{local_id}"}
+        if parent:
+            create["parent"] = parent
+        plane_id = _id(await api.call("workitem", create, local_id))
+        self._set_link(conn, pid, kind, local_id, plane_id, fp)
+        return plane_id, True
+
+    @staticmethod
+    def _link(conn: sqlite3.Connection, pid: str, kind: str, local_id: str):
+        return conn.execute("SELECT plane_id, fingerprint FROM plane_link WHERE project_id = ? AND kind = ? AND"
+                            " local_id = ?", (pid, kind, local_id)).fetchone()
+
+    @staticmethod
+    def _set_link(conn, pid, kind, local_id, plane_id, fp) -> None:
+        conn.execute("INSERT INTO plane_link (project_id, kind, local_id, plane_id, fingerprint, updated_at)"
+                     " VALUES (?,?,?,?,?,?) ON CONFLICT(project_id, kind, local_id) DO UPDATE SET"
+                     " plane_id = excluded.plane_id, fingerprint = excluded.fingerprint, updated_at = excluded.updated_at",
+                     (pid, kind, local_id, plane_id, fp, db.now()))
+        conn.commit()

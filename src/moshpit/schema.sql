@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS project (
   share REAL NOT NULL DEFAULT 1,
   queue_at REAL NOT NULL DEFAULT 0.85,
   autonomy TEXT NOT NULL DEFAULT 'supervised' CHECK (autonomy IN ('supervised','autonomous')),
+  mcp_can_decide INTEGER NOT NULL DEFAULT 0,
   lead_role TEXT,
   budget_cap TEXT,
   synced_commit TEXT,
@@ -202,10 +203,11 @@ CREATE TABLE IF NOT EXISTS approval (
   mode TEXT NOT NULL CHECK (mode IN ('human','lead','reviewer','auto')),
   status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','approved','rejected','answered','expired','reversed')),
   decided_by TEXT,
-  decider_kind TEXT CHECK (decider_kind IN ('human','lead','reviewer','auto')),
+  decider_kind TEXT CHECK (decider_kind IN ('human','lead','reviewer','auto','mcp')),
   decision_note TEXT,
   escalated INTEGER NOT NULL DEFAULT 0,
   answer TEXT,
+  draft_answer TEXT,
   created_at TEXT NOT NULL,
   decided_at TEXT,
   expires_at TEXT,
@@ -257,7 +259,7 @@ CREATE TABLE IF NOT EXISTS audit_event (
   uid TEXT NOT NULL UNIQUE,
   project_id TEXT,
   ts TEXT NOT NULL,
-  actor_type TEXT NOT NULL CHECK (actor_type IN ('human','agent','moshpit')),
+  actor_type TEXT NOT NULL CHECK (actor_type IN ('human','agent','moshpit','mcp')),
   actor_id TEXT NOT NULL,
   action TEXT NOT NULL,
   object_type TEXT NOT NULL,
@@ -356,4 +358,16 @@ CREATE TABLE IF NOT EXISTS advisor_trigger (
   run_id TEXT,
   fired_at TEXT NOT NULL,
   PRIMARY KEY (project_id, key)
+);
+
+-- Plane sync: which Plane object belongs to which local one (schema 6). kind: module, item, task.
+-- fingerprint is a hash of what was last sent, so an unchanged object is not written again.
+CREATE TABLE IF NOT EXISTS plane_link (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  kind TEXT NOT NULL CHECK (kind IN ('module','item','task')),
+  local_id TEXT NOT NULL,
+  plane_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, kind, local_id)
 );

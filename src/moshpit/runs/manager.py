@@ -40,7 +40,7 @@ HANDOFF_PROMPT = (
     "decisions taken and why, open problems, next steps, files touched, commands to run. "
     "Keep it under 1,000 words. Do not do other work."
 )
-# Roles that work on the project, not on a task: they run in the project repo, in plan mode.
+# Roles that work on the project, not on a task: they run in the project repo, read only (mode "plan": no edit tools).
 TASKLESS_ROLES = ("analyst", "architect", "designer", "planner", "fetcher", "advisor")
 CONNECTOR_ROLES = ("fetcher",)  # runs that load the seat's claude.ai connectors (read tools only)
 
@@ -130,7 +130,7 @@ def deny_read(c, project: dict, data_dir) -> tuple[str, ...]:
     # Keys and tokens on this machine (deploy keys, the gh login) are never for agents: moshpit's own push
     # step uses them, not the run.
     cands = [Path(data_dir).resolve(), Path(db.default_db_path()).resolve().parent,
-             Path.home() / ".ssh", Path.home() / ".config" / "gh"]
+             Path.home() / ".ssh", Path.home() / ".config" / "gh", Path.home() / ".claude.json"]
     if (src / "pyproject.toml").is_file():
         cands.append(src)
     cands += [Path(r["repo_path"]).resolve() for r in c.execute("SELECT repo_path FROM project WHERE id != ?",
@@ -142,6 +142,21 @@ def deny_read(c, project: dict, data_dir) -> tuple[str, ...]:
             continue
         out.append(str(p))
     return tuple(out)
+
+
+def _env_share(name: str, default: float) -> float:
+    try:
+        v = float(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return v if 0 < v <= 1 else default
+
+
+def ask_reply(d: Decision) -> str:
+    if not d.allow:
+        return f"The question was refused: {d.message or 'no reason given'}"
+    answer = (d.updated_input or {}).get("answer")
+    return str(answer if answer is not None else d.message or "approved")
 
 
 def build_prompt(task: dict, note: str | None = None, decisions: str = "") -> str:
@@ -239,6 +254,10 @@ class RunManager:
         self.jitter_max_s, self.backoff_base_s, self.backoff_cap_s = jitter_max_s, backoff_base_s, backoff_cap_s
         self.poll_min_s, self.poll_on_start, self.idle_nudge = poll_min_s, poll_on_start, idle_nudge
         self.global_cap = global_cap if global_cap is not None else _env_cap()
+        # Seat thresholds over any window that has not reset: warn once per window, pause every run on the seat
+        # until the window resets, then resume on its own (MOSHPIT_WARN_AT, MOSHPIT_PAUSE_AT).
+        self.warn_at = _env_share("MOSHPIT_WARN_AT", 0.75)
+        self.pause_at = _env_share("MOSHPIT_PAUSE_AT", 0.9)
         self.known_seats: dict[str, Seat] = {"default": Seat("default", None)}
         self.live: dict[tuple[str, str], _Live] = {}
         self.queue: list[_Entry] = []
@@ -710,7 +729,8 @@ class RunManager:
             await self._pause_seat(live.seat_key, d.get("resets_at") or self._clock() + self.backoff_base_s)
         else:
             seat["fails"] = 0
-            await self._drain()
+            if not await self._check_thresholds(live.seat_key):
+                await self._drain()
 
     async def poll_usage(self, seat_key: str, force: bool = False) -> None:
         """Read the seat's windows straight from Claude Code (no tokens). Runs only report them while
@@ -731,7 +751,32 @@ class RunManager:
         seat["windows"] = merged
         seat["updated_at"] = db.now()
         seat["source"] = "poll"
-        await self._drain()
+        if not await self._check_thresholds(seat_key):
+            await self._drain()
+
+    async def _check_thresholds(self, seat_key: str) -> bool:
+        """Warn at warn_at, pause at pause_at (per window that has not reset). True when the seat was paused."""
+        seat = self.seats.setdefault(seat_key, {"windows": {}})
+        now = self._clock()
+        for name, w in sorted((seat.get("windows") or {}).items()):
+            u, resets = w.get("utilization"), w.get("resets_at")
+            if u is None or not resets or resets <= now:
+                continue
+            warned = seat.setdefault("warned", {})
+            if u >= self.warn_at and warned.get(name) != resets:
+                warned[name] = resets
+                self._seat_notice(seat_key, "warning", name, u, resets)
+            if u >= self.pause_at and not self.seat_paused(seat_key):
+                self._seat_notice(seat_key, "paused", name, u, resets)
+                await self._pause_seat(seat_key, resets)
+                return True
+        return False
+
+    def _seat_notice(self, seat_key: str, level: str, window: str, used: float, resets_at: float) -> None:
+        note = {"level": level, "window": window, "utilization": used, "resets_at": resets_at, "at": db.now()}
+        self.seats.setdefault(seat_key, {"windows": {}})["notice"] = note
+        if self.bus:
+            self.bus.publish({"project_id": None, "run_id": None, "kind": "seat", "seat": seat_key, **note})
 
     def _poll_soon(self, seat_key: str) -> None:
         key = "poll:" + seat_key
@@ -775,6 +820,10 @@ class RunManager:
         await self._sleep(wait)
         seat["paused_until"] = None
         seat["windows"] = {}  # the old readings are stale after the reset
+        if (seat.get("notice") or {}).get("level") == "paused":
+            seat["notice"] = {**seat["notice"], "level": "resumed", "at": db.now()}
+            if self.bus:
+                self.bus.publish({"project_id": None, "run_id": None, "kind": "seat", "seat": seat_key, **seat["notice"]})
         paused = [lv for lv in self.live.values() if lv.seat_key == seat_key and lv.paused]
         for lv in paused:
             await self._sleep(self._jitter(0.0, self.jitter_max_s))  # do not wake all agents at once
@@ -921,6 +970,20 @@ class RunManager:
             raise RunError(409, "RUN_NOT_ACTIVE", f"run '{run_id}' is not active")
         return lv
 
+    async def deliver(self, pid: str, run_id: str, text: str, tries: int = 120, wait_s: float = 5.0) -> bool:
+        """Send a message to a live run, waiting while a turn runs or the seat is paused. False if the run ended."""
+        for _ in range(tries):
+            if (pid, run_id) not in self.live:
+                return False
+            try:
+                await self.send_message(pid, run_id, text)
+                return True
+            except RunError as e:
+                if e.code not in ("TURN_RUNNING", "SEAT_PAUSED", "RUN_NOT_ACTIVE"):
+                    raise
+                await self._sleep(wait_s)
+        return False
+
     async def send_message(self, pid: str, run_id: str, text: str) -> None:
         lv = self._live(pid, run_id)
         if lv.paused or self.seat_paused(lv.seat_key):
@@ -948,6 +1011,23 @@ class RunManager:
                     await self.adapter.stop(lv.handle, "stopped")
         for t in self._timers.values():
             t.cancel()
+
+    async def kill_all(self) -> dict:
+        """The global stop ("kill the amps"): drop every queued run (its agent is paused) and stop every live run
+        in every project. The UI button stops the same runs one by one."""
+        queued = list(self.queue)
+        self.queue.clear()
+        for e in queued:
+            self._set_agent(e.project_id, e.agent_id, status="paused", step=None)
+        stopped = []
+        for (pid, rid), lv in list(self.live.items()):
+            if lv.handle:
+                lv.exit_reason = "stopped"
+                with contextlib.suppress(Exception):
+                    await self.adapter.stop(lv.handle, "stopped")
+                    stopped.append({"project_id": pid, "run_id": rid})
+        return {"stopped": stopped, "dropped_from_queue": [{"project_id": e.project_id, "run_id": e.run_id}
+                                                           for e in queued]}
 
     def recover(self) -> None:
         """After a restart no process is alive: mark leftover running runs interrupted."""
@@ -994,7 +1074,8 @@ class RunManager:
             w = s.get("windows", {})
             out.append({"seat": key, "five_hour": w.get("five_hour"), "seven_day": w.get("seven_day"),
                         "paused_until": s.get("paused_until"), "updated_at": s.get("updated_at"),
-                        "source": s.get("source")})
+                        "source": s.get("source"), "notice": s.get("notice"),
+                        "warn_at": self.warn_at, "pause_at": self.pause_at})
         return out
 
 
@@ -1011,21 +1092,39 @@ class _Tools:
 
     async def ask(self, question: str, options: list[str], recommendation: str | None) -> str:
         lv = self.lv
+        late = getattr(self, "late_answers", {})
+        if question in late:  # answered after a timeout (and sent as a message too): no second gate
+            return late.pop(question)
         task = lv.asks.get(question)
         if task is None:
             self.m._event(lv, None, "question", {"via": "moshpit_ask", "question": question, "options": options})
             task = asyncio.create_task(self.m._ask_gate(
                 lv, "stuck", {"question": question, "options": options, "recommendation": recommendation}))
             lv.asks[question] = task
+        task.waiting = getattr(task, "waiting", 0) + 1  # a caller collects the answer: no late message
         try:
             d: Decision = await asyncio.wait_for(asyncio.shield(task), self.m.ask_wait_s)
         except asyncio.TimeoutError:
-            return "Still waiting for an answer. Continue with other work, or call moshpit_ask again with the same question."
+            if not getattr(task, "late_hook", False):  # an answer after this goes to the agent as a message
+                task.late_hook = True
+                task.add_done_callback(lambda t, q=question: self._late_answer(q, t))
+            return ("Still waiting for an answer. Continue with other work; the answer comes to you as a message "
+                    "when the human gives it. Do not ask the same question again.")
+        finally:
+            task.waiting -= 1
         lv.asks.pop(question, None)
-        if not d.allow:
-            return f"The question was refused: {d.message or 'no reason given'}"
-        answer = (d.updated_input or {}).get("answer")
-        return str(answer if answer is not None else d.message or "approved")
+        return ask_reply(d)
+
+    def _late_answer(self, question: str, task: asyncio.Task) -> None:
+        """The ask timed out and the agent did not collect the answer with a second call: send it."""
+        lv = self.lv
+        if lv.asks.get(question) is not task or getattr(task, "waiting", 0) or task.cancelled() or task.exception():
+            return
+        lv.asks.pop(question, None)
+        reply = ask_reply(task.result())
+        self.late_answers = {**getattr(self, "late_answers", {}), question: reply}
+        text = f"Answer to your question \"{question[:300]}\": {reply}"
+        asyncio.get_running_loop().create_task(self.m.deliver(lv.project_id, lv.run_id, text))
 
     async def ask_po(self, question: str, context: str, options: list[str], recommendation: str | None,
                      blocking: bool) -> str:

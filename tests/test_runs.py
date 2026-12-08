@@ -162,6 +162,7 @@ def test_runs_may_not_read_moshpit_data_or_other_projects(env, tmp_path, monkeyp
     assert str((tmp_path / "extra").resolve()) in out
     from pathlib import Path
     assert str(Path.home() / ".ssh") in out
+    assert str(Path.home() / ".claude.json") in out  # holds the MCP server env values (the Plane token)
     assert str(env.repo.parent.resolve()) not in out  # holds the own repo: skipped
     assert str(env.repo.resolve()) not in out
 
@@ -176,7 +177,7 @@ def test_lead_gets_lead_tools_and_plan_mode(env):
 
     run(go())
     o = env.client().options
-    assert o.mcp_servers["moshpit"]["lead"] is True and o.permission_mode == "plan"
+    assert o.mcp_servers["moshpit"]["lead"] is True and o.permission_mode == "default" and "Write" in o.disallowed_tools
     assert env.run("A-01.1")["mode"] == "plan"
 
 
@@ -324,6 +325,38 @@ def test_ask_times_out_then_returns_the_answer(env):
     run(go())
     assert results[0].startswith("Still waiting") and results[1] == "because"
     assert len(env.gate.calls) == 1
+
+
+def test_a_late_answer_goes_to_the_agent_as_a_message(env):
+    """The agent asked, the ask timed out and it did not ask again: the answer comes as a message."""
+    env.mgr.ask_wait_s = 0.05
+    results, sent = [], []
+
+    async def deliver(pid, run_id, text, **kw):
+        sent.append((run_id, text))
+        return True
+
+    env.mgr.deliver = deliver
+
+    async def behavior(client, text):
+        yield init_msg()
+        results.append(await tools_of(client).ask("which db?", [], None))
+        env.gate.hold.set()
+        await asyncio.sleep(0.05)
+        yield result_msg()
+
+    env.sdk.behavior = behavior
+    env.gate.hold = asyncio.Event()
+    env.gate.decisions = {"stuck": Decision(True, updated_input={"answer": "sqlite"})}
+    tid = env.task()
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", tid)
+        await env.until(lambda: sent)
+
+    run(go())
+    assert results[0].startswith("Still waiting")
+    assert sent == [("A-05.1", 'Answer to your question "which db?": sqlite')]
 
 
 def test_lead_decide_and_propose_role(env):
@@ -790,7 +823,7 @@ def test_poll_usage_fills_the_meter_and_is_throttled(env):
 
     async def usage(seat):
         calls.append(seat.user_id)
-        return {"five_hour": {"utilization": 0.9, "resets_at": env.now + 100, "status": "allowed"}}
+        return {"five_hour": {"utilization": 0.8, "resets_at": env.now + 100, "status": "allowed"}}
 
     env.mgr.adapter.usage = usage
 
@@ -803,8 +836,38 @@ def test_poll_usage_fills_the_meter_and_is_throttled(env):
     run(go())
     assert calls == ["default", "default"]
     m = env.mgr.meter()[0]
-    assert m["five_hour"]["utilization"] == 0.9 and m["source"] == "poll"
-    assert env.mgr.utilization("default") == 0.9  # new runs queue on it
+    assert m["five_hour"]["utilization"] == 0.8 and m["source"] == "poll"
+    assert env.mgr.utilization("default") == 0.8  # new runs queue on it
+    assert m["notice"]["level"] == "warning" and m["notice"]["window"] == "five_hour"  # above warn_at (0.75)
+
+
+def test_the_seat_pauses_at_pause_at_and_resumes_after_the_reset(env):
+    env.mgr.warn_at, env.mgr.pause_at = 0.6, 0.9
+    seen = []
+    reading = {"u": 0.65}
+
+    async def usage(seat):
+        return {"five_hour": {"utilization": reading["u"], "resets_at": env.now + 600, "status": "allowed"}}
+
+    env.mgr.adapter.usage = usage
+
+    async def go():
+        q = env.mgr.bus.subscribe()
+        await env.mgr.poll_usage("default", force=True)
+        await env.mgr.poll_usage("default", force=True)  # warned once per window
+        reading["u"] = 0.91
+        await env.mgr.poll_usage("default", force=True)
+        await env.until(lambda: env.mgr.seats["default"]["notice"]["level"] == "resumed")
+        await asyncio.sleep(0)
+        while not q.empty():
+            ev = q.get_nowait()
+            if ev.get("kind") == "seat":
+                seen.append(ev["level"])
+
+    run(go())
+    assert seen == ["warning", "paused", "resumed"]
+    assert any(s >= 600 for s in env.sleeps)  # waited for the window to reset
+    assert env.mgr.seats["default"]["paused_until"] is None
 
 
 def test_poll_failure_keeps_the_old_reading(env):

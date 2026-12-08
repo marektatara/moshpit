@@ -34,7 +34,29 @@ def _approval(row: sqlite3.Row) -> dict:
     d = dict(row)
     d["payload"] = json.loads(d["payload"])
     d["answer"] = json.loads(d["answer"]) if d["answer"] else None
+    d["draft_answer"] = json.loads(d["draft_answer"]) if d.get("draft_answer") else None
     return d
+
+
+def list_approvals(conn: sqlite3.Connection, project_id: str, status: str | None = None,
+                   inbox: bool | None = None) -> list[dict]:
+    """Newest first. inbox=False leaves out PO questions and proposals, inbox=True gives only those."""
+    sql, args = "SELECT * FROM approval WHERE project_id = ?", [project_id]
+    if status:
+        sql, args = sql + " AND status = ?", [*args, status]
+    if inbox is not None:
+        sql += (" AND gate IN ('question','proposal')" if inbox else " AND gate NOT IN ('question','proposal')")
+    return [_approval(r) for r in conn.execute(sql + " ORDER BY rowid DESC", args)]
+
+
+def draft_answer(conn: sqlite3.Connection, project_id: str, approval_id: str, text: str, *, by: str) -> dict:
+    """Store a suggested answer for the human to read. It never decides: the approval stays open."""
+    a = get(conn, project_id, approval_id)
+    if a["status"] != "open":
+        raise GateError(409, "APPROVAL_NOT_OPEN", f"approval {approval_id} is {a['status']}, not open")
+    _update(conn, project_id, approval_id,
+            draft_answer=db.dumps({"text": text, "by": by, "at": db.now()}))
+    return get(conn, project_id, approval_id)
 
 
 def get(conn: sqlite3.Connection, project_id: str, approval_id: str) -> dict:
@@ -61,7 +83,7 @@ def _agent_role(conn, project_id: str, agent_id: str | None) -> str | None:
 
 
 def _actor(kind: str, actor_id: str) -> dict:
-    return {"actor_type": "agent" if kind == "lead" else "human", "actor_id": actor_id}
+    return {"actor_type": {"lead": "agent", "mcp": "mcp"}.get(kind, "human"), "actor_id": actor_id}
 
 
 def _update(conn, project_id: str, approval_id: str, **fields) -> None:
@@ -182,12 +204,16 @@ def _check_lead(conn, a: dict, lead_agent_id: str) -> None:
 
 
 def decide(conn: sqlite3.Connection, bus, project_id: str, approval_id: str, outcome: str, *,
-           decider_kind: str, decider_id: str, note: str | None = None, answer=None) -> dict:
-    """outcome: approve, reject or answer. decider_kind: human or lead (a reviewer counts as human in v0)."""
+           decider_kind: str, decider_id: str, note: str | None = None, answer=None,
+           reason: str | None = None) -> dict:
+    """outcome: approve, reject or answer. decider_kind: human, lead (a reviewer counts as human in v0) or mcp
+    (an outside agent through the control MCP; the caller checks `mcp_can_decide`; `reason` is required)."""
     if outcome not in OUTCOMES:
         raise GateError(422, "UNKNOWN_OUTCOME", f"outcome must be one of {', '.join(OUTCOMES)}")
-    if decider_kind not in ("human", "lead"):
-        raise GateError(422, "UNKNOWN_DECIDER", "decider_kind must be human or lead")
+    if decider_kind not in ("human", "lead", "mcp"):
+        raise GateError(422, "UNKNOWN_DECIDER", "decider_kind must be human, lead or mcp")
+    if decider_kind == "mcp" and not (reason or "").strip():
+        raise GateError(422, "REASON_REQUIRED", "a decision through MCP needs a reason")
     a = get(conn, project_id, approval_id)
     _check_open(conn, bus, a)
     if outcome == "answer" and a["gate"] not in ANSWERABLE:
@@ -210,7 +236,8 @@ def decide(conn: sqlite3.Connection, bus, project_id: str, approval_id: str, out
             decision_note=note, answer=db.dumps(answer) if outcome == "answer" else None, decided_at=db.now())
     actor = _actor(decider_kind, decider_id)
     audit.record(conn, project_id, f"{status} approval", "approval", approval_id,
-                 {"decider_kind": decider_kind, "note": note}, **actor)
+                 {"decider_kind": decider_kind, "note": note,
+                  **({"reason": reason} if decider_kind == "mcp" else {})}, **actor)
     a = get(conn, project_id, approval_id)
     if status == "approved":
         _side_effects_approved(conn, bus, a, **actor)
@@ -226,8 +253,9 @@ def decide(conn: sqlite3.Connection, bus, project_id: str, approval_id: str, out
 def reverse(conn, bus, project_id: str, approval_id: str, *, decider_id: str, note: str | None = None) -> dict:
     """A human overturns a lead, reviewer or auto decision. The original decider stays on the record."""
     a = get(conn, project_id, approval_id)
-    if a["status"] not in ("approved", "rejected") or a["decider_kind"] not in ("lead", "reviewer", "auto"):
-        raise GateError(409, "NOT_REVERSIBLE", "only approved or rejected lead, reviewer or auto decisions can be reversed")
+    if a["status"] not in ("approved", "rejected") or a["decider_kind"] not in ("lead", "reviewer", "auto", "mcp"):
+        raise GateError(409, "NOT_REVERSIBLE",
+                        "only approved or rejected lead, reviewer, auto or mcp decisions can be reversed")
     _update(conn, project_id, approval_id, status="reversed")
     audit.record(conn, project_id, "reversed approval", "approval", approval_id,
                  {"previous_status": a["status"], "decider_kind": a["decider_kind"],

@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
+import { Md } from '../lib/md'
 import { api, type Approval, type Challenge, type Discovery as Disc, type DiscoveryMessage, type DocBlock, type Estimate, type Section } from '../api'
 import { useAsync } from '../hooks'
 import { Avatar, Icon, RoleTag, specFor, stateOf } from '../lib/avatar'
 import { SourcesCard } from './Sources'
 import { useProject } from '../Shell'
-import { Bar, Confirm, Empty, ErrorBox, Guard, PageHead, ago, useAction } from '../ui'
+import { Bar, Confirm, Empty, ErrorBox, Guard, NoteDialog, PageHead, ago, useAction } from '../ui'
 
 type Tab = 'brief' | 'architecture' | 'estimate' | 'challenge' | 'verdict'
 const TABS: [Tab, string][] = [['brief', 'Brief'], ['architecture', 'Architecture'], ['estimate', 'Estimate'], ['challenge', 'Challenge'], ['verdict', 'Verdict']]
@@ -37,7 +38,7 @@ function SectionView({ s, pid, onSaved }: { s: Section; pid: string; onSaved: ()
             <button className="btn btn-line btn-sm" onClick={() => setEdit(false)}>Cancel</button></div>
           {act.error && <ErrorBox error={act.error} />}
         </div>
-      ) : s.text ? <div className="txt">{s.text}</div> : <div className="txt empty-t">Nothing written yet. The {s.required ? 'agent fills this in as you chat' : 'agent may add this'}.</div>}
+      ) : s.text ? <Md className="txt" text={s.text} /> : <div className="txt empty-t">Nothing written yet. The {s.required ? 'agent fills this in as you chat' : 'agent may add this'}.</div>}
     </div>
   )
 }
@@ -108,7 +109,7 @@ function ChallengeNote({ title, c }: { title: string; c?: Challenge | string | n
   return (
     <div className="sec">
       <h4>{title}{note?.verdict && <span className={`pill ${note.verdict === 'ok' ? 'ok' : 'warn'}`} style={{ marginLeft: 8 }}>{note.verdict}</span>}</h4>
-      <div className="txt">{note?.text || 'Not written yet.'}</div>
+      {note?.text ? <Md className="txt" text={note.text} /> : <div className="txt">Not written yet.</div>}
     </div>
   )
 }
@@ -124,7 +125,8 @@ export default function Discovery() {
   const [text, setText] = useState('')
   const [to, setTo] = useState<'both' | 'analyst' | 'architect'>('both')
   const [signAsk, setSignAsk] = useState(false)
-  const send = useAction(), sign = useAction(), attach = useAction()
+  const [backAsk, setBackAsk] = useState(false)
+  const send = useAction(), sign = useAction(), attach = useAction(), back = useAction()
   const file = useRef<HTMLInputElement>(null)
   const log = useRef<HTMLDivElement>(null)
   const items = m.data?.items ?? []
@@ -142,6 +144,8 @@ export default function Discovery() {
   const bothReady = sections.filter((s) => s.required).every((s) => s.complete)
   const failing = (c.data?.checks ?? []).filter((x) => !x.ok && !x.warning)
   const warnings = (c.data?.checks ?? []).filter((x) => !x.ok && x.warning)
+  const notBest = stage === 'ready' && disc?.verdict?.best === false
+  const doBack = async (note: string) => { setBackAsk(false); if (await back.run(() => api.discoverySendBack(pid, note)) !== undefined) reload() }
   const doSign = async () => { setSignAsk(false); if (await sign.run(() => api.discoverySign(pid)) !== undefined) nav(`/p/${pid}/approvals`) }
 
   const who = (msg: DiscoveryMessage) => {
@@ -172,7 +176,7 @@ export default function Discovery() {
                     {!me && <Avatar spec={specFor(role, ag)} size={40} state={ag ? stateOf(ag.status, ag.started_at, ag.step) : undefined} />}
                     <div>
                       <div className="who">{me ? 'You' : <>{ag?.stage_name ?? msg.role ?? 'Agent'}{role && <RoleTag role={role} />}</>}<span style={{ fontWeight: 400 }}>{ago(msg.ts)}</span></div>
-                      <div className="bub">{msg.type === 'question' && msg.questions?.length ? msg.questions.map((q, i) => <div key={i}>{q.text}</div>) : msg.text}{msg.attachment && <div className="plain" style={{ marginTop: 4 }}>Attached: {msg.attachment.name}</div>}</div>
+                      <div className="bub">{msg.type === 'question' && msg.questions?.length ? msg.questions.map((q, i) => <div key={i}>{q.text}</div>) : <Md text={msg.text} />}{msg.attachment && <div className="plain" style={{ marginTop: 4 }}>Attached: {msg.attachment.name}</div>}</div>
                     </div>
                   </div>
                 )
@@ -217,7 +221,7 @@ export default function Discovery() {
               {disc && tab === 'verdict' && (
                 disc.verdict ? (
                   <div className="doc">
-                    <div className="sec"><h4><span className={`pill ${disc.verdict.best ? 'ok' : 'warn'}`}>{disc.verdict.best ? 'Best we can ship: yes' : 'Best we can ship: no'}</span></h4><div className="txt">{disc.verdict.summary}</div></div>
+                    <div className="sec"><h4><span className={`pill ${disc.verdict.best ? 'ok' : 'warn'}`}>{disc.verdict.best ? 'Best we can ship: yes' : 'Best we can ship: no'}</span></h4><Md className="txt" text={disc.verdict.summary} /></div>
                     {(disc.verdict.tradeoffs?.length ?? 0) > 0 && <div className="sec"><h4>Open trade-offs</h4><ul style={{ margin: 0, paddingLeft: 18 }}>{disc.verdict.tradeoffs!.map((t, i) => <li key={i}>{t}</li>)}</ul></div>}
                   </div>
                 ) : <Empty icon="crown" title="No verdict yet">After the challenge round the lead agent says whether this is the best we can ship, with the trade-offs still open.</Empty>
@@ -237,14 +241,18 @@ export default function Discovery() {
                   <b>Sign the brief and architecture</b>
                   <div className="muted" style={{ fontSize: 13 }}>{bothReady ? 'Both documents have their required sections.' : 'Some required sections are still open. Signing then is possible once both documents are complete.'}{failing.length > 0 && ` ${failing.length} check${failing.length > 1 ? 's' : ''} failing; the gate shows them.`}{warnings.length > 0 && ` ${warnings.length} warning${warnings.length > 1 ? 's' : ''}.`}{stage !== 'ready' && stage !== 'not_started' && bothReady ? ' The challenge or verdict step is not finished and will be skipped.' : ''}</div>
                 </div>
-                <button className="btn btn-go btn-big" disabled={!bothReady || sign.busy} onClick={() => setSignAsk(true)}><Icon name="pen" />Sign it</button>
+                {stage !== 'not_started' && <button className={`btn ${notBest ? 'btn-go btn-big' : 'btn-line'}`} disabled={back.busy} onClick={() => setBackAsk(true)}><Icon name="undo" />Send back to fix</button>}
+                <button className={`btn ${notBest ? 'btn-line' : 'btn-go btn-big'}`} disabled={!bothReady || sign.busy} onClick={() => setSignAsk(true)}><Icon name="pen" />{notBest ? 'Sign anyway' : 'Sign it'}</button>
               </div>
+              {notBest && <div className="note" style={{ marginTop: 8 }}>The verdict says this is not the best we can ship yet. Send it back with what to fix: the analyst and the architect update their documents and challenge each other again.</div>}
               {sign.error && <div style={{ marginTop: 8 }}><ErrorBox error={sign.error} /></div>}
+              {back.error && <div style={{ marginTop: 8 }}><ErrorBox error={back.error} /></div>}
               <div className="plain" style={{ marginTop: 6 }}>Signing raises a backstage pass in <Link to={`/p/${pid}/approvals`}>Approvals</Link>. Approving it moves the project to Design.</div>
             </section>
           </div>
         </div>
       </Guard>
+      {backAsk && <NoteDialog title="Send Discovery back to fix" ok="Send back" required text="Both roles get your note, update their documents and run the challenge again. Nothing is signed." onCancel={() => setBackAsk(false)} onOk={doBack} />}
       {signAsk && <Confirm title="Sign the brief and architecture?" ok="Raise the pass" text={`This raises the phase approval. ${failing.length ? `${failing.length} check${failing.length > 1 ? 's are' : ' is'} failing (${failing.map((f) => f.id).join(', ')}). ` : ''}You decide on it in Approvals.`} onCancel={() => setSignAsk(false)} onOk={doSign} />}
     </>
   )
