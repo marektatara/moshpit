@@ -153,6 +153,10 @@ def bash_reads_denied(command: str, deny_read: tuple[str, ...]) -> str | None:
     return None
 
 
+MAIN_CHECKOUT_DENY = ("You work in the project's main checkout, which only reviewed changes may touch. Bash here "
+                      "may only read, and the edit tools are off. Write through your moshpit tools.")
+
+
 def sandbox_settings(deny_read: tuple[str, ...], hosts: tuple[str, ...] | None = None) -> tuple[dict | None, str | None]:
     """The CLI sandbox for Bash and the Read deny rules (they hold for the tools and for sandboxed Bash).
     Fails closed: when the sandbox is wanted and cannot run, the CLI would run Bash without it, so no run starts."""
@@ -314,7 +318,8 @@ class ClaudeAdapter:
             permission_mode="default",
             # Edit tools stay out: the SDK would approve them before can_use_tool checks the path.
             # The callback applies the role's allow list for them instead.
-            allowed_tools=[*(t for t in spec.allowed_tools if t.split("(")[0] not in GATED_TOOLS), *moshpit_tools],
+            allowed_tools=[*(t for t in spec.allowed_tools if t.split("(")[0] not in GATED_TOOLS
+                             and not (spec.main_checkout and t.split("(")[0] == "Bash")), *moshpit_tools],
             disallowed_tools=[*spec.disallowed_tools, *(READ_ONLY_DENY if spec.mode == "plan" else ())],
             can_use_tool=lambda tool, tool_input, ctx: self._can_use_tool(sess, tool, tool_input),
             hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[keepalive])]},
@@ -512,6 +517,9 @@ class ClaudeAdapter:
             return PermissionResultDeny(message="Connector tools are read only, and only for the source fetcher.")
         if sess.spec.connectors is not None and tool.startswith("mcp__") and not tool.startswith("mcp__moshpit__"):
             return PermissionResultDeny(message="The source fetcher may use only moshpit and the connector read tools.")
+        if sess.spec.main_checkout and (tool in EDIT_TOOLS or (
+                tool == "Bash" and not read_only_bash(str(tool_input.get("command") or "")))):
+            return PermissionResultDeny(message=MAIN_CHECKOUT_DENY)  # L-39
         if tool in EDIT_TOOLS:
             path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
             if path and not inside(sess.spec.workdir, path):

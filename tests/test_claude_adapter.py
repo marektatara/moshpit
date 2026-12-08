@@ -404,3 +404,25 @@ def test_sandbox_hosts_come_from_the_project(monkeypatch):
     assert cl.sandbox_settings(())[0]["network"]["allowedDomains"] == cl.SANDBOX_DOMAINS
     assert cl.sandbox_settings((), ())[0]["network"]["allowedDomains"] == []
     assert cl.sandbox_settings((), ("pypi.org",))[0]["network"]["allowedDomains"] == ["pypi.org"]
+
+
+def test_main_checkout_runs_only_read(tmp_path):
+    """L-39: a run in the main checkout (no task worktree) may read with Bash but not write, and has no edit tools."""
+    sdk = FakeSDK()
+    a = ClaudeAdapter(sdk)
+
+    async def go():
+        h = await a.start(spec(tmp_path, main_checkout=True, allowed_tools=["Read", "Bash", "Bash(pytest*)", "Write"]))
+        await collect(a, h)
+        c = sdk.clients[0]
+        out = {cmd: await c.call_tool_gate("Bash", {"command": cmd})
+               for cmd in ("git status", "cat brief.md", "python3 - <<'E'\nopen('x','w')\nE", "pytest -q")}
+        out["Write"] = await c.call_tool_gate("Write", {"file_path": str(tmp_path / "x.md")})
+        await a.stop(h)
+        return c.options, out
+
+    o, out = asyncio.run(go())
+    assert not any(t.startswith("Bash") for t in o.allowed_tools)
+    assert isinstance(out["git status"], PermissionResultAllow) and isinstance(out["cat brief.md"], PermissionResultAllow)
+    for k in ("python3 - <<'E'\nopen('x','w')\nE", "pytest -q", "Write"):
+        assert isinstance(out[k], PermissionResultDeny) and "main checkout" in out[k].message

@@ -55,6 +55,9 @@ class RunSpec:
     deny_read: tuple[str, ...] = ()
     # Hosts sandboxed Bash may reach; None: the moshpit default (D-29).
     sandbox_hosts: tuple[str, ...] | None = None
+    # The run works in the project's main checkout (no task worktree): phase, planning and lead runs. They change
+    # files only through moshpit tools; Bash that writes and the edit tools are refused (L-39).
+    main_checkout: bool = False
 
 
 @dataclass

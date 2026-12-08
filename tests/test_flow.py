@@ -723,3 +723,34 @@ def test_merge_request_refuses_attribution(build_flow):
     r = f.post(f"/tasks/{tid}/merge-request")
     assert r.status_code == 409 and r.json()["error"]["code"] == "MERGE_HYGIENE"
     assert "AI attribution" in r.json()["error"]["message"]
+
+
+def test_a_replan_that_changes_a_spec_opens_a_gate_and_holds_its_tasks(build_flow):
+    """L-38: a changed approved spec goes back to a gate; its ready tasks wait until the gate is approved."""
+    import asyncio
+    import threading
+    f = build_flow
+    changed = {"milestones": [{"id": "M1", "name": "Core", "items": [dict(PLAN["milestones"][0]["items"][0],
+                                                                      spec="1. add(1, 2) returns 3.\n2. add(2, 2) returns 4.")]}]}
+    go, done = threading.Event(), []
+
+    async def planner(client, text, tools):
+        await tools.plan_write(PLAN)
+        while not go.is_set():
+            await asyncio.sleep(0.02)
+        done.append(await tools.plan_write(changed))
+
+    f.script.on["planner"] = planner
+    f.ok(f.post("/planning/start"), 201)
+    first = f.until(lambda: [a["id"] for a in f.approvals("spec")], "spec gate")
+    f.ok(f.decide(first[0]))
+    tid = f.get("/tasks").json()["items"][0]["id"]
+    assert f.task(tid)["status"] == "ready" and f.get("/specs/R-1").json()["status"] == "approved"
+    go.set()
+    f.until(lambda: done, "replan written")
+    gates = f.approvals("spec")
+    assert len(gates) == 1 and gates[0]["payload"]["changed"] and gates[0]["payload"]["held_tasks"] == [tid]
+    assert "changed spec R-1" in gates[0]["title"]
+    assert f.task(tid)["status"] == "spec" and f.get("/specs/R-1").json()["status"] == "draft"
+    f.ok(f.decide(gates[0]["id"]))
+    assert f.task(tid)["status"] == "ready" and f.get("/specs/R-1").json()["status"] == "approved"

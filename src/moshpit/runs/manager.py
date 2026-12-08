@@ -597,7 +597,8 @@ class RunManager:
             resume_session_id=e.resume_session_id, seat=seat, moshpit_server=build_server(tools, e.lead, role["id"]),
             mcp_servers=extra, cost_baseline_usd=baseline,
             connectors=source_rules(repo) if role["id"] in CONNECTOR_ROLES else None, deny_read=denied,
-            sandbox_hosts=None if project["sandbox_hosts"] is None else tuple(json.loads(project["sandbox_hosts"])))
+            sandbox_hosts=None if project["sandbox_hosts"] is None else tuple(json.loads(project["sandbox_hosts"])),
+            main_checkout=task is None)
         with self._db() as c:
             n_def = c.execute("SELECT synced_commit FROM project WHERE id = ?", (e.project_id,)).fetchone()[0]
             c.execute(

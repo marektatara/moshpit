@@ -1,4 +1,4 @@
-"""Build: the planner's output. roadmap.yaml, specs, tasks, and one spec gate per new task."""
+"""Build: the planner's output. roadmap.yaml, specs, tasks, one spec gate per new task and one per changed spec."""
 
 import json
 import re
@@ -138,9 +138,36 @@ def write_plan(conn: sqlite3.Connection, bus, project: dict, plan: dict, *, agen
                                    payload={"item_id": item, "spec_path": f".moshpit/specs/{item}.md", "task_role": role})
         gates.append({"task_id": tid, "approval_id": res.approval["id"] if res.approval else None,
                       "outcome": res.outcome})
+    new_items = {t[1] for t in new_tasks}
+    for item in specs_changed:
+        if item in new_items:
+            continue
+        gates.append(_changed_spec_gate(conn, bus, pid, item, agent_id, actor_type, agent_id or actor_id))
     publish(bus, pid, "plan", event="written", tasks=[t[0] for t in new_tasks])
     return {"tasks": [{"task_id": t[0], "item_id": t[1], "title": t[2], "role": t[3]} for t in new_tasks],
             "spec_gates": gates, "specs_changed": specs_changed, "commit": commit}
+
+
+def _changed_spec_gate(conn, bus, pid: str, item: str, agent_id, actor_type: str, actor_id) -> dict:
+    """A replan changed the spec of an item with tasks already planned (L-38): its ready tasks wait again, and the
+    changed spec goes to a gate like a new one."""
+    title = conn.execute("SELECT title FROM roadmap_item WHERE project_id = ? AND id = ?", (pid, item)).fetchone()[0]
+    held = []
+    for t in conn.execute("SELECT id FROM task WHERE project_id = ? AND item_id = ? AND status = 'ready' ORDER BY rowid",
+                          (pid, item)).fetchall():
+        conn.execute("UPDATE task SET status = 'spec' WHERE project_id = ? AND id = ?", (pid, t["id"]))
+        audit.record(conn, pid, "changed task status", "task", t["id"],
+                     {"from": "ready", "to": "spec", "note": "spec changed by a replan", "via": "plan"},
+                     actor_type=actor_type, actor_id=actor_id)
+        held.append(t["id"])
+    conn.commit()
+    res = approvals.raise_gate(conn, bus, pid, "spec", f"Approve changed spec {item}: {title}",
+                               task_id=held[0] if held else None, agent_id=agent_id,
+                               role=None if agent_id else "planner",
+                               payload={"item_id": item, "spec_path": f".moshpit/specs/{item}.md", "changed": True,
+                                        "held_tasks": held})
+    return {"task_id": held[0] if held else None, "item_id": item,
+            "approval_id": res.approval["id"] if res.approval else None, "outcome": res.outcome}
 
 
 def get_roadmap(conn: sqlite3.Connection, pid: str) -> dict:

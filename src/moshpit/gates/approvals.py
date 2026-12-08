@@ -154,6 +154,14 @@ def raise_gate(conn: sqlite3.Connection, bus, project_id: str, gate: str, title:
 def _side_effects_approved(conn, bus, a: dict, actor_type: str, actor_id: str) -> None:
     if a["gate"] == "phase":
         phases.on_approved(conn, a, actor_type, actor_id)
+    elif a["gate"] == "spec" and _payload(a).get("changed"):  # a replan changed the spec (L-38)
+        p = _payload(a)
+        for tid in p.get("held_tasks") or []:
+            if tasks.get(conn, a["project_id"], tid)["status"] == "spec":
+                out = tasks.apply_transition(conn, a["project_id"], tid, "ready", actor_type=actor_type,
+                                             actor_id=actor_id, note=f"changed spec approved in {a['id']}", via="gate")
+                tasks.publish_task(bus, a["project_id"], out)
+        _approve_spec(conn, a["project_id"], p["item_id"])
     elif a["gate"] == "spec" and a["task_id"]:
         t = tasks.get(conn, a["project_id"], a["task_id"])
         if t["status"] == "spec":
@@ -161,9 +169,18 @@ def _side_effects_approved(conn, bus, a: dict, actor_type: str, actor_id: str) -
                                          actor_id=actor_id, note=f"spec approved in {a['id']}", via="gate")
             tasks.publish_task(bus, a["project_id"], out)
             if t["item_id"]:  # the spec of the item is approved at the current commit
-                repo = conn.execute("SELECT repo_path FROM project WHERE id = ?", (a["project_id"],)).fetchone()[0]
-                conn.execute("UPDATE spec SET status = 'approved', approved_commit = ? WHERE project_id = ? AND item_id = ?",
-                             (_head(repo), a["project_id"], t["item_id"]))
+                _approve_spec(conn, a["project_id"], t["item_id"])
+
+
+def _payload(a: dict) -> dict:
+    p = a.get("payload")
+    return json.loads(p) if isinstance(p, str) else (p or {})
+
+
+def _approve_spec(conn, pid: str, item: str) -> None:
+    repo = conn.execute("SELECT repo_path FROM project WHERE id = ?", (pid,)).fetchone()[0]
+    conn.execute("UPDATE spec SET status = 'approved', approved_commit = ? WHERE project_id = ? AND item_id = ?",
+                 (_head(repo), pid, item))
 
 
 def _head(repo: str) -> str | None:
