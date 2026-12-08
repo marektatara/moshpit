@@ -99,7 +99,9 @@ def compute(conn: sqlite3.Connection, project_id: str, mgr=None) -> dict:
     running = conn.execute("SELECT COUNT(*) FROM agent WHERE project_id = ? AND status IN ('starting', 'running')",
                            (pid,)).fetchone()[0]
     queued = sum(1 for e in mgr.queue if e.project_id == pid) if mgr is not None else 0
-    busy = running + queued
+    flow = getattr(mgr, "flow", None) if mgr is not None else None
+    checking = sorted((t, k) for (p_, t), k in dict(getattr(flow, "checking", None) or {}).items() if p_ == pid)
+    busy = running + queued + len(checking)  # L-56: moshpit running tests or a merge check is work in progress
     st = discovery.state(conn, p)
     versions = design.current_version(conn, pid)
 
@@ -163,6 +165,9 @@ def compute(conn: sqlite3.Connection, project_id: str, mgr=None) -> dict:
         if ready:
             return act("dispatch", f"Send {_plural(ready, 'ready task', 'ready tasks')} to the crew",
                        "Ready tasks have no agent yet.", "home", "Send", ready)
+        if busy and not running + queued:
+            return act("wait", "Nothing for you. moshpit is running " + ", ".join(f"the {k} for {t}" for t, k in checking)
+                       + ".", "You will see a card here when the crew needs you.", "home", "Open", busy, "agents")
         if busy:
             return act("wait", f"Nothing for you. {_plural(busy, 'agent is', 'agents are')} on it.",
                        "You will see a card here when the crew needs you.", "home", "Open", busy, "agents")

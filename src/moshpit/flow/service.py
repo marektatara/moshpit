@@ -59,6 +59,7 @@ class FlowService:
         self.review_queue: list[tuple[str, str]] = []  # (project, task) waiting for a free reviewer (L-31)
         self.review_poll_s = 5.0
         self.auto_merge_request = True  # L-47: an approving review asks for the merge gate by itself
+        self.checking: dict[tuple[str, str], str] = {}  # (project, task) -> "tests" or "merge check" running (L-56)
         self._review_drain: asyncio.Task | None = None
 
     # helpers ---------------------------------------------------------------------------------
@@ -854,7 +855,11 @@ class FlowService:
                 if t["status"] not in ("review", "building"):
                     raise GateError(409, "BAD_TASK_STATE", f"task {tid} is {t['status']}; checks run in building or review")
                 return checks.run_checks(c, self.bus, p, t, mgr.data_dir, timeout=self.check_timeout)
-        results = await asyncio.to_thread(work)
+        self.checking[(pid, tid)] = "tests"
+        try:
+            results = await asyncio.to_thread(work)
+        finally:
+            self.checking.pop((pid, tid), None)
         passed = all(r["outcome"] == "pass" for r in results)
         restarted = None
         if not passed and auto:
@@ -1044,7 +1049,11 @@ class FlowService:
             c.commit()
             raise GateError(409, "MERGE_HYGIENE", f"task {tid}: {hygiene.message(found)}")
         if t.get("worktree_path") and Path(t["worktree_path"]).is_dir():
-            merged = checks.merged_with_main(p, t, timeout=self.check_timeout)
+            self.checking[(pid, tid)] = "merge check"
+            try:
+                merged = checks.merged_with_main(p, t, timeout=self.check_timeout)
+            finally:
+                self.checking.pop((pid, tid), None)
             if not merged["ok"]:  # L-41: a clash with the current main never reaches a human
                 audit.record(c, pid, "merge check failed", "task", tid,
                              {k: v for k, v in merged.items() if k != "log_tail"}, actor_type="moshpit",

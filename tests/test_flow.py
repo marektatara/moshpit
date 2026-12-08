@@ -1050,3 +1050,17 @@ def test_the_merge_gate_names_files_outside_the_task_owns(build_flow):
     a = f.ok(f.post(f"/tasks/{tid}/merge-request"), 201)["approval"]
     assert a["payload"]["outside_owns"] == ["add.py"]
     assert "1 file(s) outside its owns" in a["title"]
+
+
+def test_home_counts_a_running_merge_check_as_busy(build_flow):
+    """L-56: while moshpit ran the merge check, home said "All quiet". A running check is work in progress."""
+    f = build_flow
+    flow = f.c.app.state.flow
+    flow.checking[("demo", "T-1")] = "merge check"
+    try:
+        nxt = f.get("/next").json()
+        assert nxt["action"]["kind"] == "wait" and "the merge check for T-1" in nxt["action"]["title"]
+        assert nxt["waiting_on"] == "agents" and nxt["stalled"] == []
+    finally:
+        flow.checking.clear()
+    assert f.get("/next").json()["action"]["kind"] != "wait"
