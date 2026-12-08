@@ -396,6 +396,9 @@ def test_next_design_review_and_planning(flow):
     f.ok(f.post("/design/start"), 201)
     n = f.until(lambda: next_of(f)["action"]["kind"] == "review_design" and next_of(f), "review_design")
     assert n["action"]["title"] == "Review design v1"
+    # the architect's feasibility check starts shortly after the last screen: wait for it, or "idle" can be seen
+    # in the gap before it starts and the next step reads "wait" (L-12)
+    f.until(lambda: any(r == "architect" and t.startswith("Design feasibility") for r, t in f.script.calls), "feasibility")
     f.until(lambda: not [r for r in f.sql("SELECT status FROM agent WHERE status IN ('starting', 'running')")], "agents idle")
     f.ok(f.decide(f.ok(f.post("/design/approve"), 201)["approval"]["id"]))
     n = next_of(f)
