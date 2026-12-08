@@ -857,3 +857,26 @@ def test_tasks_of_one_item_that_share_files_run_one_after_another(build_flow):
     import yaml
     doc = yaml.safe_load((f.repo / ".moshpit/roadmap.yaml").read_text())
     assert doc["milestones"][0]["items"][0]["tasks"][1]["owns"] == ["app/store.py", "app/roles.py"]
+
+
+def test_the_reviewer_judges_only_the_task_part_of_a_shared_spec(build_flow):
+    """L-42: with several tasks per item, the reviewer gets this task's scope and the sibling tasks, so it does not
+    send the task back for criteria another task owns."""
+    f = build_flow
+    seen = []
+
+    async def reviewer(client, text, tools):
+        seen.append(text)
+        await tools.review_report("approve", "ok", [])
+
+    f.script.on["reviewer"] = reviewer
+    f.script.on["docs-writer"] = noop
+    plan = {"milestones": [{"id": "M1", "name": "Core", "items": [
+        {"id": "R-1", "title": "Add", "spec": "1. add works.\n2. add is documented.", "tasks": [
+            {"title": "Implement add()", "owns": ["add.py"], "description": "Covers 1.", "role": "backend-dev"},
+            {"title": "Document add()", "owns": ["docs/add.md"], "description": "Covers 2.", "role": "docs-writer"}]}]}]}
+    tid = build_one(f, plan=plan)[0]
+    f.until(lambda: seen, "review prompt")
+    assert "This task's scope: Covers 1." in seen[0]
+    assert "Document add()" in seen[0] and "Covers 2." in seen[0] and "do not ask this task for their criteria" in seen[0]
+    assert tid in seen[0]

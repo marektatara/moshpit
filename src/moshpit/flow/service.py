@@ -924,11 +924,19 @@ class FlowService:
             res = checks.latest(c, pid, tid)
             summary = ", ".join(f"{k}: {v['outcome']}" for k, v in res.items()) or "no check results"
             spec = f"Spec: .moshpit/specs/{t['item_id']}.md\n" if t["item_id"] else ""
+            desc = (t["description"] or "").split("\n\nSpec: ")[0].strip()
+            siblings = [f"{s['id']} ({s['title']}): {(s['description'] or '').split(chr(10))[0][:160]}" for s in c.execute(
+                "SELECT id, title, description FROM task WHERE project_id = ? AND item_id = ? AND id != ?"
+                " AND status != 'cancelled' ORDER BY rowid", (pid, t["item_id"], tid))] if t["item_id"] else []
             builder = t["agent_id"]
         main_map = codemap.code_map(p["repo_path"], p["main_branch"])
         prompt = (f"Review task {tid}: {t['title']}\nBranch {t['branch']} against {p['main_branch']}. "
                   f"See the diff with `git diff {p['main_branch']}...{t['branch']}`.\n{spec}Checks: {summary}.\n\n"
-                  "Check the diff against the spec and the rules. Always also check, as blocking findings: AI "
+                  + (f"This task's scope: {desc}\n" if desc else "")
+                  + (("Other tasks of the same item own the rest of the spec; do not ask this task for their "
+                      "criteria:\n" + "\n".join(f"- {s}" for s in siblings) + "\n") if siblings else "")
+                  + "\nCheck the diff against this task's part of the spec and the rules. Always also check, as "
+                  "blocking findings: AI "
                   f"attribution in commit messages (`git log {p['main_branch']}..{t['branch']}`: Co-Authored-By, "
                   "\"Generated with\"), committed build output (__pycache__, .pyc, .venv, caches), absolute home paths "
                   "or real names in committed files, and new or changed dependency files (pyproject.toml, lockfiles, "
