@@ -938,3 +938,41 @@ def test_reads_do_not_take_the_write_lock(env):
         assert not conn.in_transaction
     finally:
         conn.close()
+
+
+def test_newer_windows_keeps_the_reading_of_the_newest_window():
+    """L-46: after a reset, a session that started earlier still reports the old window. It must not overwrite the
+    fresh reading, or the meter flips between 56% and 0%."""
+    from moshpit.runs.manager import newer_windows
+    fresh = {"five_hour": {"utilization": 0.0, "resets_at": 2000.0, "status": "allowed"}}
+    stale = {"five_hour": {"utilization": 0.56, "resets_at": 1000.0, "status": "allowed"},
+             "seven_day": {"utilization": 0.37, "resets_at": 9000.0, "status": "allowed"}}
+    out = newer_windows(fresh, stale)
+    assert out["five_hour"]["utilization"] == 0.0 and out["seven_day"]["utilization"] == 0.37
+    later = {"five_hour": {"utilization": 0.1, "resets_at": 2000.0, "status": "allowed"}}
+    assert newer_windows(out, later)["five_hour"]["utilization"] == 0.1      # same window: the latest reading wins
+    assert newer_windows({}, stale) == stale
+
+
+def test_a_stale_run_report_after_a_reset_does_not_overwrite_the_poll(env):
+    """L-46 end to end: the poll saw the new window; a run still reports the old one."""
+    async def behavior(client, text):
+        yield init_msg()
+        yield rate_limit_msg(five=0.56, seven=0.37, resets=int(env.now) - 10)   # the window that already reset
+        await client._gate.wait()
+        yield result_msg()
+
+    env.sdk.behavior = behavior
+    t1 = env.task("a")
+    env.mgr.seats["default"] = {"windows": {"five_hour": {"utilization": 0.0, "resets_at": env.now + 18000,
+                                                          "status": "allowed"}}}
+
+    async def go():
+        await env.mgr.start_run("demo", "A-05", t1)
+        await env.until(lambda: env.mgr.seats["default"].get("source") == "run")
+        meter = env.mgr.meter()
+        await env.mgr.stop_all()
+        return meter
+
+    meter = run(go())
+    assert meter[0]["five_hour"]["utilization"] == 0.0

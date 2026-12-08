@@ -258,6 +258,19 @@ class _Live:
         return self.entry.agent_id
 
 
+
+def newer_windows(old: dict, new: dict) -> dict:
+    """Merge usage windows, keeping per window the reading of the newest window (L-46). A session that started before
+    a window reset can still report the old window (higher use, an earlier resets_at); it must not overwrite the
+    fresh reading of the new window, or the meter flips between the two."""
+    out = dict(old)
+    for name, w in new.items():
+        cur = out.get(name)
+        if cur and cur.get("resets_at") and w.get("resets_at") and w["resets_at"] < cur["resets_at"]:
+            continue  # an older window than the one already known
+        out[name] = w
+    return out
+
 class RunManager:
     def __init__(self, db_path: Path | str, bus: EventBus | None, adapter: WorkerAdapter,
                  gate: GateClient, data_dir: Path | str, *,
@@ -757,7 +770,7 @@ class RunManager:
     async def _on_rate_limit(self, live: _Live, d: dict) -> None:
         seat = self.seats.setdefault(live.seat_key, {"windows": {}})
         if d.get("windows"):
-            seat["windows"] = d["windows"]
+            seat["windows"] = newer_windows(seat.get("windows") or {}, d["windows"])
         seat["updated_at"] = db.now()
         seat["source"] = "run"
         if d.get("status") == "rejected":
@@ -779,12 +792,10 @@ class RunManager:
         windows = await fn(self.known_seats.get(seat_key) or Seat(seat_key, None))
         if not windows:
             return
-        merged = dict(seat.get("windows") or {})
-        for name, w in windows.items():
-            old = merged.get(name) or {}
-            merged[name] = {**w, "status": "rejected" if old.get("status") == "rejected" and
-                            self.seat_paused(seat_key) else w["status"]}
-        seat["windows"] = merged
+        old_windows = seat.get("windows") or {}
+        fresh = {name: {**w, "status": "rejected" if (old_windows.get(name) or {}).get("status") == "rejected" and
+                        self.seat_paused(seat_key) else w["status"]} for name, w in windows.items()}
+        seat["windows"] = newer_windows(old_windows, fresh)
         seat["updated_at"] = db.now()
         seat["source"] = "poll"
         if not await self._check_thresholds(seat_key):
