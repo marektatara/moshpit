@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 _ULID_CHARS = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 
@@ -60,13 +60,14 @@ def init_db(path: Path | str) -> None:
 def _add_columns(conn: sqlite3.Connection) -> None:
     """Bring older databases up to the current tables. v2 added three columns; v3 adds project.share,
     design_version.feasibility, and brief_section.doc (the section check is gone, so it is rebuilt).
-    v5 adds project.mcp_can_decide and approval.draft_answer."""
+    v5 adds project.mcp_can_decide and approval.draft_answer. v7 adds after_items to milestone and roadmap_item."""
     cols = lambda t: {r["name"] for r in conn.execute(f"PRAGMA table_info({t})")}  # noqa: E731
     for table, column, decl in (("project", "test_command", "TEXT"), ("role", "eval_command", "TEXT"),
                                 ("task", "role_id", "TEXT"), ("project", "share", "REAL NOT NULL DEFAULT 1"),
                                 ("design_version", "feasibility", "TEXT"),
                                 ("project", "mcp_can_decide", "INTEGER NOT NULL DEFAULT 0"),
-                                ("approval", "draft_answer", "TEXT")):
+                                ("approval", "draft_answer", "TEXT"), ("milestone", "after_items", "TEXT"),
+                                ("roadmap_item", "after_items", "TEXT")):
         if column not in cols(table):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
     if "doc" not in cols("brief_section"):

@@ -303,6 +303,7 @@ CREATE TABLE IF NOT EXISTS milestone (
   id TEXT NOT NULL,
   name TEXT NOT NULL,
   position INTEGER NOT NULL,
+  after_items TEXT,  -- JSON list of item ids that must be done before any task of this milestone starts (schema 7)
   PRIMARY KEY (project_id, id)
 );
 
@@ -313,6 +314,7 @@ CREATE TABLE IF NOT EXISTS roadmap_item (
   title TEXT NOT NULL,
   position INTEGER NOT NULL,
   spec_path TEXT NOT NULL,
+  after_items TEXT,  -- JSON list of item ids that must be done before any task of this item starts (schema 7)
   PRIMARY KEY (project_id, id)
 );
 

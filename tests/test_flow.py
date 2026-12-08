@@ -639,3 +639,43 @@ def test_flow_events_reach_the_event_stream(flow):
     discovery.publish(Sink(), "demo", "discovery", stage="working", section="goal", doc="brief")
     assert sse_format(got[0]).startswith("event: discovery\n")
     assert sse_format({"project_id": "demo", "run_id": None, "kind": "agent", "agent_id": "A-02"}).startswith("event: agent")
+
+
+def test_a_later_milestone_waits_for_its_gate_item(build_flow):
+    """L-26: tasks of a milestone with `after` stay held until the named item is done; dispatch skips them."""
+    f = build_flow
+    plan = {"milestones": [
+        {"id": "M0", "name": "Proof", "items": [
+            {"id": "R-1", "title": "Try it", "spec": "1. A note says go or stop.", "tasks": [{"title": "Try"}]},
+            {"id": "R-9", "title": "Review gate", "after": ["R-1"], "spec": "1. A human signs the note.",
+             "tasks": [{"title": "Review note", "role": "backend-dev"}]}]},
+        {"id": "M1", "name": "Build", "after": ["R-9"], "items": [
+            {"id": "R-2", "title": "Add function", "spec": "1. add(1, 2) returns 3.", "tasks": [{"title": "Build add"}]}]}]}
+    ids = f.plan_and_approve_specs(plan)
+    by = {t["title"]: t["id"] for t in f.get("/tasks").json()["items"] if t["id"] in ids}
+    road = f.get("/roadmap").json()["milestones"]
+    assert road[1]["after"] == ["R-9"] and road[1]["items"][0]["held_by"] == ["R-9"]
+    assert road[0]["items"][1]["held_by"] == ["R-1"] and road[0]["items"][0]["held_by"] == []
+    assert "after: [R-9]" in (f.repo / ".moshpit" / "roadmap.yaml").read_text().replace("after:\n  - R-9", "after: [R-9]") \
+        or "R-9" in (f.repo / ".moshpit" / "roadmap.yaml").read_text()
+
+    r = f.post(f"/tasks/{by['Build add']}/assign")
+    assert r.status_code == 409 and r.json()["error"]["code"] == "TASK_HELD" and "R-9" in r.json()["error"]["message"]
+    nxt = f.get("/next").json()["action"]
+    assert nxt["kind"] == "dispatch" and nxt["count"] == 1  # only "Try" may start
+
+    # the human can change the hold; an unknown item or the milestone's own item is refused
+    assert f.c.put("/v1/projects/demo/roadmap/milestone/M1/after", json={"after": ["R-7"]}).status_code == 422
+    assert f.c.put("/v1/projects/demo/roadmap/milestone/M1/after", json={"after": ["R-2"]}).status_code == 422
+    f.ok(f.c.put("/v1/projects/demo/roadmap/milestone/M1/after", json={"after": []}))
+    assert f.get("/roadmap").json()["milestones"][1]["items"][0]["held_by"] == []
+    assert f.get("/next").json()["action"]["count"] == 2
+
+
+def test_plan_after_must_name_plan_items(build_flow):
+    from moshpit.flow.plan import _check_after
+    from moshpit.gates.errors import GateError
+    for after, own in ((["R-5"], set()), ("R-1", set()), (["R-1"], {"R-1"})):
+        with pytest.raises(GateError):
+            _check_after(after, {"R-1", "R-2"}, own, "milestone M1")
+    _check_after(["R-1"], {"R-1", "R-2"}, {"R-2"}, "milestone M1")

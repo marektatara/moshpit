@@ -71,6 +71,10 @@ class ApproveDesign(BaseModel):
     version: int | None = None
 
 
+class SetAfter(BaseModel):
+    after: list[str] = Field(default_factory=list, max_length=50)
+
+
 class Assign(BaseModel):
     agent_id: str | None = None
 
@@ -336,6 +340,13 @@ def approve_design(pid: str, request: Request, body: ApproveDesign | None = None
 @router.post("/planning/start", status_code=201)
 async def start_planning(pid: str, request: Request):
     return await _flow(request).start_planning(pid)
+
+
+@router.put("/roadmap/{kind}/{target}/after")
+def set_after(pid: str, kind: Literal["milestone", "item"], target: str, body: SetAfter, request: Request,
+              c: sqlite3.Connection = Conn):
+    """L-26: tasks of this milestone or item start only after the named items are done (a review gate)."""
+    return plan.set_after(c, _proj(request, c, pid), kind, target, body.after, actor_id=request.app.state.actor)
 
 
 @router.get("/roadmap")

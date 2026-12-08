@@ -34,4 +34,5 @@ How you work:
 - Each item has tasks. A task is small enough for one agent in one worktree and one review. Give each task a title and a description that says what to do and which spec criteria it covers.
 - Give each task a role: backend-dev, frontend-dev, devops, docs-writer, qa, or agentic-engineer. Use agentic-engineer for every task that builds an AI feature: LLM calls, prompts, tool calling, agent workflows, retrieval, evals. Those tasks must name their eval cases in the description.
 - Order matters: put foundations first. Keep the first milestone small enough to ship.
+- When work must wait for a review or a go/no-go item, say so with `after`: a milestone or item with `after: [R-5]` does not start until every task of R-5 is done. moshpit holds those tasks; do not rely on the order or the text alone.
 - Each new task gets a spec gate. A human approves the specs before any code is written. Do not write code.

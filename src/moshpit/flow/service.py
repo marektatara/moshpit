@@ -775,6 +775,9 @@ class FlowService:
             t = tasks.get(c, pid, tid)
             if t["status"] != "ready":
                 raise GateError(409, "TASK_NOT_READY", f"task {tid} is {t['status']}; only ready tasks are assigned")
+            held = plan.task_hold(c, pid, t)
+            if held:  # L-26: a later milestone waits for a review gate item
+                raise GateError(409, "TASK_HELD", f"task {tid} waits for {', '.join(held)} to be done")
             agent_id = agent_id or self.pick_agent(c, pid, t["role_id"] or DEFAULT_ROLE)
         try:
             return await self.get_mgr().start_run(pid, agent_id, tid, actor_id=self.actor)

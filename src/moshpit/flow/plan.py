@@ -1,5 +1,6 @@
 """Build: the planner's output. roadmap.yaml, specs, tasks, and one spec gate per new task."""
 
+import json
 import re
 import sqlite3
 from pathlib import Path
@@ -53,6 +54,24 @@ def _check(plan: dict, roles: dict[str, str]) -> None:
                                     f"of this project (use one of {sorted(r for r in roles if r not in NOT_BUILDERS)})")
     if not n_items or n_items > MAX_ITEMS:
         raise GateError(422, "BAD_PLAN", f"the plan needs 1 to {MAX_ITEMS} items")
+    for m in ms:
+        own = {str(it.get("id")) for it in m.get("items") or []}
+        _check_after(m.get("after"), seen_i, own, f"milestone {m['id']}")
+        for it in m.get("items") or []:
+            _check_after(it.get("after"), seen_i, {str(it["id"])}, f"item {it['id']}")
+
+
+def _check_after(after, items: set[str], own: set[str], where: str) -> None:
+    """`after` lists item ids that must be done first (L-26: a review gate before the next milestones)."""
+    if after is None:
+        return
+    if not isinstance(after, list) or not all(isinstance(x, str) for x in after):
+        raise GateError(422, "BAD_PLAN", f"{where}: after must be a list of item ids")
+    for x in after:
+        if x not in items:
+            raise GateError(422, "BAD_PLAN", f"{where}: after names {x}, which is not an item of the plan")
+        if x in own:
+            raise GateError(422, "BAD_PLAN", f"{where}: after cannot name its own item {x}")
 
 
 def write_plan(conn: sqlite3.Connection, bus, project: dict, plan: dict, *, agent_id: str | None,
@@ -68,13 +87,14 @@ def write_plan(conn: sqlite3.Connection, bus, project: dict, plan: dict, *, agen
     conn.execute("DELETE FROM roadmap_item WHERE project_id = ?", (pid,))
     new_tasks, specs_changed = [], []
     for mi, m in enumerate(plan["milestones"]):
-        conn.execute("INSERT INTO milestone (project_id, id, name, position) VALUES (?,?,?,?)",
-                     (pid, m["id"], m["name"].strip(), mi))
+        conn.execute("INSERT INTO milestone (project_id, id, name, position, after_items) VALUES (?,?,?,?,?)",
+                     (pid, m["id"], m["name"].strip(), mi, json.dumps(m["after"]) if m.get("after") else None))
         items = []
         for ii, it in enumerate(m.get("items") or []):
             spec_rel = f"specs/{it['id']}.md"
-            conn.execute("INSERT INTO roadmap_item (project_id, id, milestone_id, title, position, spec_path)"
-                         " VALUES (?,?,?,?,?,?)", (pid, it["id"], m["id"], it["title"].strip(), ii, spec_rel))
+            conn.execute("INSERT INTO roadmap_item (project_id, id, milestone_id, title, position, spec_path, after_items)"
+                         " VALUES (?,?,?,?,?,?,?)", (pid, it["id"], m["id"], it["title"].strip(), ii, spec_rel,
+                                                     json.dumps(it["after"]) if it.get("after") else None))
             body = it["spec"].strip() + "\n"
             (repo / ".moshpit" / spec_rel).write_text(body)
             old = conn.execute("SELECT body FROM spec WHERE project_id = ? AND item_id = ?", (pid, it["id"])).fetchone()
@@ -83,7 +103,8 @@ def write_plan(conn: sqlite3.Connection, bus, project: dict, plan: dict, *, agen
                              " ON CONFLICT(project_id, item_id) DO UPDATE SET body = excluded.body, status = 'draft',"
                              " approved_commit = NULL", (pid, it["id"], body))
                 specs_changed.append(it["id"])
-            items.append({"id": it["id"], "title": it["title"].strip(), "spec": spec_rel})
+            items.append({"id": it["id"], "title": it["title"].strip(), "spec": spec_rel,
+                          **({"after": it["after"]} if it.get("after") else {})})
             for t in it["tasks"]:
                 role = t.get("role") or DEFAULT_ROLE
                 title = t["title"].strip()
@@ -102,7 +123,8 @@ def write_plan(conn: sqlite3.Connection, bus, project: dict, plan: dict, *, agen
                 tasks.apply_transition(conn, pid, tid, "spec", actor_type=actor_type, actor_id=agent_id or actor_id,
                                        note="spec written", via="plan")
                 new_tasks.append((tid, it["id"], title, role))
-        doc["milestones"].append({"id": m["id"], "name": m["name"].strip(), "items": items})
+        doc["milestones"].append({"id": m["id"], "name": m["name"].strip(),
+                                  **({"after": m["after"]} if m.get("after") else {}), "items": items})
     (repo / ".moshpit" / "roadmap.yaml").write_text(yaml.safe_dump(doc, sort_keys=False))
     commit = commit_paths(repo, [".moshpit/roadmap.yaml", ".moshpit/specs"], "Write roadmap and specs")
     audit.record(conn, pid, "wrote plan", "roadmap", "roadmap",
@@ -138,8 +160,64 @@ def get_roadmap(conn: sqlite3.Connection, pid: str) -> dict:
                       "building" if states & {"building", "review", "stuck"} else "spec")
             sp = specs.get(it["id"])
             items.append({"id": it["id"], "title": it["title"], "status": status, "spec_path": it["spec_path"],
-                          "spec_status": sp["status"] if sp else None, "tasks": ts})
+                          "spec_status": sp["status"] if sp else None, "tasks": ts,
+                          "after": json.loads(it["after_items"] or "[]"), "held_by": item_hold(conn, pid, it["id"])})
         done = items and all(i["status"] == "done" for i in items)
-        out.append({"id": m["id"], "name": m["name"], "status": "done" if done else
+        out.append({"id": m["id"], "name": m["name"], "after": json.loads(m["after_items"] or "[]"),
+                    "status": "done" if done else
                     "active" if any(i["status"] != "backlog" for i in items) else "planned", "items": items})
     return {"milestones": out}
+
+
+# Holds (L-26) ---------------------------------------------------------------------------------
+
+def item_done(conn: sqlite3.Connection, pid: str, item_id: str) -> bool:
+    """An item is done when it has tasks and every task that is not cancelled is done."""
+    states = [r["status"] for r in conn.execute(
+        "SELECT status FROM task WHERE project_id = ? AND item_id = ? AND status != 'cancelled'", (pid, item_id))]
+    return bool(states) and all(s == "done" for s in states)
+
+
+def item_hold(conn: sqlite3.Connection, pid: str, item_id: str | None) -> list[str]:
+    """The items that must be done before tasks of this item start: its own `after` and its milestone's."""
+    if not item_id:
+        return []
+    it = conn.execute("SELECT r.after_items AS a, m.after_items AS b FROM roadmap_item r LEFT JOIN milestone m"
+                      " ON m.project_id = r.project_id AND m.id = r.milestone_id WHERE r.project_id = ? AND r.id = ?",
+                      (pid, item_id)).fetchone()
+    if not it:
+        return []
+    need = list(dict.fromkeys(json.loads(it["a"] or "[]") + json.loads(it["b"] or "[]")))
+    return [x for x in need if not item_done(conn, pid, x)]
+
+
+def task_hold(conn: sqlite3.Connection, pid: str, task: dict) -> list[str]:
+    return item_hold(conn, pid, task.get("item_id"))
+
+
+def set_after(conn: sqlite3.Connection, project: dict, kind: str, target: str, after: list[str], *, actor_id: str) -> dict:
+    """The human sets what a milestone or an item waits for. Writes the DB and roadmap.yaml, and commits."""
+    pid, repo = project["id"], Path(project["repo_path"])
+    table = {"milestone": "milestone", "item": "roadmap_item"}[kind]
+    if not conn.execute(f"SELECT 1 FROM {table} WHERE project_id = ? AND id = ?", (pid, target)).fetchone():
+        raise GateError(404, "NOT_FOUND", f"no {kind} {target}")
+    items = {r["id"]: r["milestone_id"] for r in conn.execute("SELECT id, milestone_id FROM roadmap_item WHERE project_id = ?", (pid,))}
+    own = {i for i, m in items.items() if m == target} if kind == "milestone" else {target}
+    _check_after(after, set(items), own, f"{kind} {target}")
+    conn.execute(f"UPDATE {table} SET after_items = ? WHERE project_id = ? AND id = ?",
+                 (json.dumps(after) if after else None, pid, target))
+    path = repo / ".moshpit" / "roadmap.yaml"
+    doc = yaml.safe_load(path.read_text()) if path.exists() else None
+    if doc:
+        for m in doc.get("milestones") or []:
+            for node in ([m] if kind == "milestone" and m.get("id") == target else
+                         [i for i in m.get("items") or [] if kind == "item" and i.get("id") == target]):
+                if after:
+                    node["after"] = after
+                else:
+                    node.pop("after", None)
+        path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    commit = commit_paths(repo, [".moshpit/roadmap.yaml"], f"Set {target} to wait for {', '.join(after) or 'nothing'}")
+    audit.record(conn, pid, "set hold", kind, target, {"after": after, "commit": commit}, actor_type="human", actor_id=actor_id)
+    conn.commit()
+    return {"kind": kind, "id": target, "after": after, "commit": commit}

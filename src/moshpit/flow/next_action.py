@@ -8,7 +8,7 @@ import sqlite3
 import time
 from datetime import datetime
 
-from moshpit.flow import design, discovery
+from moshpit.flow import design, discovery, plan
 
 FUN = {"discovery": "Soundcheck", "design": "Album art", "build": "The tour"}
 WORKING = ("starting", "running")
@@ -125,7 +125,9 @@ def compute(conn: sqlite3.Connection, project_id: str, mgr=None) -> dict:
                 "SELECT 1 FROM roadmap_item WHERE project_id = ? LIMIT 1", (pid,)).fetchone() and not conn.execute(
                 "SELECT 1 FROM task WHERE project_id = ? LIMIT 1", (pid,)).fetchone():
             return act("plan", "Start planning", "The planner turns the brief and the design into a roadmap.", "home", "Plan")
-        ready = conn.execute("SELECT COUNT(*) FROM task WHERE project_id = ? AND status = 'ready'", (pid,)).fetchone()[0]
+        ready_rows = [dict(r) for r in conn.execute("SELECT id, item_id FROM task WHERE project_id = ? AND status = 'ready'",
+                                                    (pid,))]
+        ready = sum(1 for t in ready_rows if not plan.task_hold(conn, pid, t))
         if ready:
             return act("dispatch", f"Send {_plural(ready, 'ready task', 'ready tasks')} to the crew",
                        "Ready tasks have no agent yet.", "home", "Send", ready)

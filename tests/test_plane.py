@@ -50,9 +50,9 @@ def env(tmp_path):
     db.init_db(path)
     c = db.connect(path)
     c.execute("INSERT INTO project (id, uid, name, repo_path, created_at) VALUES ('mock', 'u', 'Mock', '/r', 't')")
-    c.execute("INSERT INTO milestone VALUES ('mock', 'M1', 'Core', 0)")
+    c.execute("INSERT INTO milestone VALUES ('mock', 'M1', 'Core', 0, NULL)")
     for i, (iid, title) in enumerate([("R-1", "Add"), ("R-2", "Sub")]):
-        c.execute("INSERT INTO roadmap_item VALUES ('mock', ?, 'M1', ?, ?, 'specs/x.md')", (iid, title, i))
+        c.execute("INSERT INTO roadmap_item VALUES ('mock', ?, 'M1', ?, ?, 'specs/x.md', NULL)", (iid, title, i))
         c.execute("INSERT INTO spec (project_id, item_id, body, status) VALUES ('mock', ?, '1. works', 'draft')", (iid,))
     for tid, item, status in (("T-1", "R-1", "ready"), ("T-2", "R-1", "building"), ("T-3", "R-2", "stuck")):
         c.execute("INSERT INTO task (project_id, id, uid, item_id, phase_id, title, status, branch, created_by, created_at)"
@@ -216,4 +216,5 @@ def test_schema_6_adds_plane_link(tmp_path):
     c = db.connect(path)
     assert {r["name"] for r in c.execute("PRAGMA table_info(plane_link)")} >= {
         "project_id", "kind", "local_id", "plane_id", "updated_at"}
-    assert c.execute("SELECT MAX(version) v FROM schema_version").fetchone()["v"] == 6
+    assert c.execute("SELECT MAX(version) v FROM schema_version").fetchone()["v"] == db.SCHEMA_VERSION
+    assert "after_items" in {r["name"] for r in c.execute("PRAGMA table_info(milestone)")}  # schema 7 (L-26)
